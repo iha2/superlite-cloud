@@ -1,0 +1,91 @@
+---
+title: Quickstart
+description: From a running server to your first cloud run, in order.
+sidebar:
+  order: 3
+---
+
+import { Steps } from "@astrojs/starlight/components";
+
+:::tip[TL;DR]
+With the server running, export the URL and token, store a provider key, connect Claude, log in with `superlite-cli cloud login`, then say "run this in the cloud". Approve the plan and fetch the branch.
+:::
+
+```mermaid
+flowchart LR
+  Y(["You"]) --> A["Set SLCLOUD_URL and SLCLOUD_TOKEN"]
+  A --> B["slcloud key set anthropic"]
+  B --> C["slcloud connect claude"]
+  C --> D["superlite-cli cloud login"]
+  D --> E["Ask for a cloud run"]
+  E --> F{"You approve the plan"}
+  F --> G(["Branch on origin"])
+```
+
+## How it works
+
+The server needs three things before it can run a task: a provider key for the agent, a member the task belongs to, and a client that can reach it. You set up the first two with `slcloud` commands. Your Claude session is the client, and it reaches the server through MCP.
+
+This page assumes you finished [Install](/superlite-cloud/start/install/) and still have the admin token.
+
+## Set up
+
+<Steps>
+
+1. Point the client commands at the server. Use the admin token from `slcloud init`.
+
+   ```sh
+   export SLCLOUD_URL=http://localhost:8787
+   export SLCLOUD_TOKEN=slc_…
+   ```
+
+2. Store a provider key. It is read from stdin, so it stays out of your shell history. Only the last 4 characters are ever shown back.
+
+   ```sh
+   slcloud key set anthropic
+   ```
+
+3. Print the command that connects your agent, and run it in your agent.
+
+   ```sh
+   slcloud connect claude
+   ```
+
+4. On your machine, log in from superlite.
+
+   ```sh
+   superlite-cli cloud login
+   ```
+
+   Login looks for the address and token on the command line, in the project `.env`, in `~/.superlite/.env`, and last on your clipboard (token only). See [Log in](/superlite-cloud/use/login/).
+
+</Steps>
+
+To add a teammate, create a token with `slcloud token create <workspace> <role> --member <handle> --email <email>`, or hand them an invite with `slcloud invite <handle>`.
+
+## Example: your first cloud run
+
+```text
+you        Run this in the cloud: fix the login redirect
+claude     calls submit_task; the run starts queued
+server     a worker claims it; the agent writes a plan and waits
+you        approve
+agent      builds in its sandbox and the server pushes the branch
+```
+
+![Claude submits a task to the cloud and the run is queued](../../../assets/screens/submit-task.png)
+
+*Claude submits the task. The server answers with the run and its status.*
+
+The plan ends with the line `Reply approve to start`. Answer `approve` and the run goes on. Until you answer, it waits. When the run ends, its branch is pushed to origin. If the push fails, you get a bundle and the command to fetch it.
+
+## Good to know
+
+- Only an approved run builds. A run that is not waiting for you cannot be approved.
+- You do not need the master key on the client. It stays on the server.
+- To see your runs, type `/superlite:runs`. The [Using it](/superlite-cloud/use/asking/) pages cover watching and steering.
+
+## Next
+
+- Read the [Concepts](/superlite-cloud/start/concepts/) map.
+- Learn how to [ask for a run](/superlite-cloud/use/asking/).

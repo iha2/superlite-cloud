@@ -1,0 +1,103 @@
+---
+title: Install
+description: Start the superlite cloud server and worker with Docker Compose or Podman, and create the first workspace.
+sidebar:
+  order: 2
+---
+
+import { Steps, Tabs, TabItem, Aside } from "@astrojs/starlight/components";
+
+:::tip[TL;DR]
+Copy `.env.example` to `.env`, set a master key, run `docker compose up -d --build`, then run `slcloud init` inside the server container. It prints your admin token once. Save it.
+:::
+
+```mermaid
+flowchart LR
+  Y(["You"]) --> A["Set SLCLOUD_MASTER_KEY in .env"]
+  A --> B["docker compose up -d --build"]
+  B --> C["Server on localhost:8787, worker builds sandbox image"]
+  C --> D["slcloud init in the server container"]
+  D --> E(["Admin token and invite, shown once"])
+```
+
+## How it works
+
+Compose starts two services from one repository. The `server` serves the REST API, the setup page and the MCP app at `/mcp`. The `worker` claims queued tasks and starts a sandbox container for each one, so it mounts the Docker socket. The server port is published on loopback only (`127.0.0.1:8787`).
+
+You need Docker with Compose, and a git repository your tasks can clone.
+
+## Install
+
+<Steps>
+
+1. Create the env file and set the master key. The master key encrypts the provider keys you store later.
+
+   ```sh
+   cp .env.example .env
+   openssl rand -hex 32
+   ```
+
+   Put that output in `.env` as `SLCLOUD_MASTER_KEY`. Store it somewhere safe: backups do not contain it.
+
+2. Build and start the server and the worker.
+
+   ```sh
+   docker compose up -d --build
+   ```
+
+   The server listens on http://localhost:8787. The worker builds the sandbox image `slcloud-worker:0.1.0`.
+
+3. Create the first workspace. Run this inside the server container.
+
+   ```sh
+   docker compose exec server slcloud init
+   ```
+
+</Steps>
+
+![slcloud init prints the admin token and an invite code](../../../assets/screens/slcloud-init.png)
+
+*`slcloud init` prints `token:` and `invite:`. The token is shown once.*
+
+The workspace is called `team` and its admin member `team-admin`. Pass a name and `--member <handle>` to choose your own: `slcloud init acme --member chris`.
+
+## Choose your container runtime
+
+<Tabs>
+  <TabItem label="Docker">
+    Docker is the default. Nothing to set: `SLCLOUD_DOCKER_BIN` is `docker` unless you change it.
+  </TabItem>
+  <TabItem label="Podman">
+    Set the container CLI and point `DOCKER_HOST` at the Podman API socket in `.env`:
+
+    ```sh
+    SLCLOUD_DOCKER_BIN=podman
+    DOCKER_HOST=unix:///run/user/1000/podman/podman.sock
+    ```
+
+    `podman info` prints the socket path on your machine. The worker passes `DOCKER_HOST` and the other `DOCKER_*` variables through to the container CLI, and nothing else from the host. See [Podman](/superlite-cloud/server/podman/).
+  </TabItem>
+</Tabs>
+
+## Example: check the install
+
+```text
+you        docker compose up -d --build
+compose    starts server and worker; the worker builds slcloud-worker:0.1.0
+you        docker compose exec server slcloud init
+slcloud    prints token: slc_… and invite: <code>
+you        copies the token somewhere safe
+```
+
+If `slcloud init` exits with `handle taken`, a member with that handle already exists. Handles are unique across all workspaces.
+
+## Good to know
+
+- The server refuses to start without `SLCLOUD_MASTER_KEY`.
+- Provider keys never go in `.env`. You store them with `slcloud key set`, in the [Quickstart](/superlite-cloud/start/quickstart/).
+- An invite code lasts 7 days.
+- Every setting has a home in [Configuration](/superlite-cloud/server/configuration/).
+
+## Next
+
+Finish a first run in the [Quickstart](/superlite-cloud/start/quickstart/).

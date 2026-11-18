@@ -1,0 +1,73 @@
+---
+title: Concepts
+description: The map of superlite cloud's vocabulary, with a line per idea and a link to where it is explained.
+sidebar:
+  order: 4
+---
+
+:::tip[TL;DR]
+You ask for a run. The server queues it and a worker runs it in a sandbox on its own branch. You approve the plan, watch live and fetch the branch. Each idea below links to its full page.
+:::
+
+```mermaid
+flowchart LR
+  Y(["You"]) -->|"login, ask"| S["Server: REST and MCP"]
+  S --> Q[("Queue")]
+  Q --> W["Worker"]
+  W --> C["Repo cache"]
+  C --> X["Sandbox: agent CLI and keys"]
+  X -->|"live events"| S
+  S -->|"watch, nudge"| Y
+  Y -->|"approve the plan"| S
+  X --> B(["Branch on origin"])
+```
+
+## How it works
+
+Each idea has one home page. This page maps them and does not explain them.
+
+## The map
+
+| Idea | In one line | Home |
+|---|---|---|
+| Run | One task from submit to branch | [Lifecycle](/superlite-cloud/run/lifecycle/) |
+| Repo cache | A bare copy of your repository, so a run starts fast | [Repo cache](/superlite-cloud/run/repo-cache/) |
+| Names | One name for the run, the session and the branch | [Names](/superlite-cloud/run/names/) |
+| Sandbox and keys | A container per run, with only the key it needs | [Sandbox and keys](/superlite-cloud/run/sandbox-and-keys/) |
+| Live events | The stream you watch and steer | [Live events](/superlite-cloud/run/live-events/) |
+| Login and tokens | How your machine proves who you are | [Log in](/superlite-cloud/use/login/) |
+| Asking | Submit a task and approve the plan | [Ask for a run](/superlite-cloud/use/asking/) |
+| Commands | `/superlite:runs`, `watch`, `attach`, `detach`, `give` | [Commands](/superlite-cloud/use/commands/) |
+| Ownership | One owner per run, and giving it away | [Ownership](/superlite-cloud/use/ownership/) |
+| Server commands | `slcloud init`, `token`, `member` and the rest | [Server commands](/superlite-cloud/server/commands/) |
+| Settings | Every `SLCLOUD_*` setting | [Configuration](/superlite-cloud/server/configuration/) |
+| Podman | Run the worker with Podman | [Podman](/superlite-cloud/server/podman/) |
+| Backup | Save and restore the database | [Back up and restore](/superlite-cloud/server/backup/) |
+| HTTPS | The optional Caddy front door | [HTTPS](/superlite-cloud/server/https/) |
+| Security | What the server protects and what it does not | [Security](/superlite-cloud/server/security/) |
+
+Lookups live in the Reference group: the [CLI](/superlite-cloud/reference/cli/), the [MCP tools](/superlite-cloud/reference/mcp/) and the [REST routes](/superlite-cloud/reference/rest/).
+
+## Example: following one run through the map
+
+```text
+you        superlite-cli cloud login            Log in
+you        Run this in the cloud: fix the login redirect     Ask for a run
+server     queues it; a worker claims it        Lifecycle
+worker     clones from the repo cache           Repo cache
+agent      builds in its sandbox                Sandbox and keys
+you        /superlite:watch login_fix           Commands, Live events
+you        approve                              Ask for a run
+server     pushes branch superlite/sessions/login-fix      Names
+```
+
+The branch name matches the run name. If someone else pushes a branch with that name first, the run is renamed, for example to `login_fix_2`.
+
+## Good to know
+
+- The people side is members, tokens and ownership. The machine side is the server, worker and sandbox.
+- A concept explained twice is a bug in these docs. If a page repeats another, follow the link.
+
+## Next
+
+Start with [Install](/superlite-cloud/start/install/), or jump to [Log in](/superlite-cloud/use/login/) if a server already runs for your team.
