@@ -65,7 +65,8 @@ def real_names(main_dir):
     else:
         body = mcp_src.split("def tools(", 1)[-1].split("def build_mcp", 1)[0]
         mcp = set(re.findall(r"^    def (\w+)\(", body, re.M)) - {"guard", "ws"}
-    routes = {_norm_route(r) for r in re.findall(r"""@app\.\w+\(\s*["'](/api[^"']*)["']""", _read(src / "api.py"))}
+    route_re = r"""@\w+\.(?:get|post|put|delete|patch|head|options|api_route)\(\s*["'](/api[^"']*)["']"""
+    routes = {_norm_route(r) for f in sorted(src.glob("*.py")) for r in re.findall(route_re, _read(f))}
     return {"slcloud": cmds, "settings": settings, "mcp": mcp, "routes": routes,
             "superlite": set(SUPERLITE_COMMANDS), "superlite_cli": set(SUPERLITE_CLI)}
 

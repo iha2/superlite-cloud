@@ -10,6 +10,9 @@ def test_real_names():
     n = cp.real_names(MAIN)
     assert {"init", "token", "key", "connect", "sync", "serve", "worker"} <= n["slcloud"]
     assert "SLCLOUD_MASTER_KEY" in n["settings"] and "submit_task" in n["mcp"]
+def test_routes_outside_api_py():
+    routes = cp.real_names(MAIN)["routes"]
+    assert "/api/keys" in routes and "/api/runs/{}/nudge" in routes
 def test_clean_page(tmp_path):
     assert cp.check(page(tmp_path, GOOD), MAIN) == []
 def test_unknown_slcloud_cmd(tmp_path):
