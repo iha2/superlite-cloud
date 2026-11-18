@@ -1,0 +1,71 @@
+---
+title: Sign in and tokens
+description: Log the superlite client in to your server with one command, and see where it looks for the URL and token.
+sidebar:
+  order: 1
+---
+
+:::tip[TL;DR]
+Run `superlite-cli cloud login`. It finds the server URL and your token, checks them with the server, and saves them. Every other cloud command then works without flags.
+:::
+
+```mermaid
+flowchart LR
+  A["Command line: --url, --token"] --> B[".env in the project"]
+  B --> C["~/.superlite/.env"]
+  C --> D["Clipboard (token only)"]
+  D --> E["GET /api/me"]
+  E -->|"ok"| F["cloud.json saved"]
+  E -->|"401"| G["login failed"]
+```
+
+## How it works
+
+A token is the password of one member. The server hands out tokens that start with `slc_`. The first one comes from `slcloud init` when you [install the server](/superlite-cloud/start/install/). More come from `slcloud token create`.
+
+The client needs two values: the server URL and the token. They are stored under the keys `SUPERLITE_CLOUD_URL` and `SUPERLITE_CLOUD_TOKEN`. For each key, the first source that has a value wins:
+
+1. The command line: `--url` and `--token`.
+2. A `.env` file in the project.
+3. `~/.superlite/.env`, or `$SUPERLITE_HOME/.env` when that is set.
+4. The clipboard, for the token only.
+
+The clipboard counts only when it holds a whole token: `slc_` followed by 20 or more characters with no spaces. Copy the token, run `superlite-cli cloud login --url`, and you do not have to paste it.
+
+Login calls `GET /api/me`. If the server accepts the token, the client saves url and token in `cloud.json` in the superlite home (mode 0600) and prints who you are. It also installs `superlite-cli cloud statusline` as the Claude status line, so you see your runs at the bottom of the screen. Logout puts your old status line back.
+
+![Terminal after a login: the client prints the handle and email of the signed-in member.](../../../assets/screens/cloud-login.png)
+
+*The login prints `logged in as <handle> (<email>)` once the server accepts the token.*
+
+## Example: log in with the token on your clipboard
+
+```text
+you        slcloud token create        (on the server; copy the token it prints)
+you        superlite-cli cloud login --url http://localhost:8080
+client     reads the token from the clipboard: slc_…
+client     asks the server who you are
+client     logged in as pat (pat@example.com)
+```
+
+Check your login later:
+
+```text
+you        superlite-cli cloud runs
+client     lists your runs, or says: no runs
+```
+
+To sign out, run `superlite-cli cloud logout`. It prints `logged out`, forgets the attachment and deletes `cloud.json`.
+
+## Good to know
+
+- Any cloud command without a saved login prints `not logged in: run superlite-cli cloud login` and exits 2.
+- With no URL or token anywhere, login stops and asks for `--url` and `--token`. A server that refuses prints `login failed: <error>`. The token shows as `***` in errors.
+- A warning appears if the project `.env` holds a token that git does not ignore, or if the URL is plain `http` to a non-local address. `localhost`, `127.0.0.1` and `::1` count as local.
+- A locked member's tokens stop working at once. The server answers `401 unauthorized` to any token it does not know. Only `/api/health` and `/setup` are public.
+- The `slcloud` commands you run on the server read `SLCLOUD_URL` and `SLCLOUD_TOKEN` instead.
+
+## Next
+
+- [Ask for a run](/superlite-cloud/use/asking/)
+- [The commands you type](/superlite-cloud/use/commands/)
