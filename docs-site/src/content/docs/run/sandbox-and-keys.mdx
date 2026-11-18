@@ -1,0 +1,69 @@
+---
+title: The sandbox and provider keys
+description: Each run works in a locked-down container that gets one provider key and nothing else from the host.
+sidebar:
+  order: 4
+---
+
+import { Aside } from "@astrojs/starlight/components";
+
+:::tip[TL;DR]
+Each step of a run happens in a container with its run folder at `/work` and one provider key. Keys are stored encrypted and shown as their last 4 characters only.
+:::
+
+```mermaid
+flowchart LR
+  K[("key vault<br/>encrypted with SLCLOUD_MASTER_KEY")] -- "one key, as an env var" --> S
+  F["run folder"] -- "mounted at /work" --> S
+  S["sandbox<br/>docker run --rm"] --> A["agent CLI"]
+  A -- "events, masked" --> E["server"]
+```
+
+## How it works
+
+The worker does not run agents itself. It starts a container from the worker image (`SLCLOUD_WORKER_IMAGE`, default `slcloud-worker:0.1.0`). `SLCLOUD_SANDBOX` is `docker` by default, or `process` to run without containers. Setting `SLCLOUD_GVISOR` to `1` adds `--runtime runsc`.
+
+The container runs as `docker run --rm -i` with 2 CPUs, 4 GB of memory, `--pids-limit 512`, `--cap-drop ALL` and `--security-opt no-new-privileges`. The run folder is mounted at `/work`. The agent CLIs in the image are pinned by version.
+
+Each step is its own container: the agent turn, creating the session, committing, renaming. They share the run folder and the agent's state folders, which sit beside the checkout, never inside it, so they are never committed.
+
+The Claude command is `claude -p --bare --plugin-dir /opt/superlite --output-format stream-json --verbose --permission-mode acceptEdits`. `--bare` skips hooks, plugin sync and project auto-discovery, so a run uses only what the server gives it.
+
+<Aside type="caution">
+A sandbox has network access, so an agent can reach any host the worker can reach. Run the server on a network you trust. See [security](/superlite-cloud/server/security/).
+</Aside>
+
+### Provider keys
+
+A key belongs to a workspace and a provider. Only an admin can store one.
+
+| Agent | Provider | Variable in the sandbox |
+|---|---|---|
+| `claude` | `anthropic` | `ANTHROPIC_API_KEY` |
+| `codex` | `openai` | `OPENAI_API_KEY` |
+| `gemini` | `gemini` | `GEMINI_API_KEY` |
+| `cursor` | `cursor` | `CURSOR_API_KEY` |
+
+Keys are encrypted at rest with a key derived from `SLCLOUD_MASTER_KEY`. The worker passes the one key for the run's agent by name (`-e NAME`), so the value never appears on a command line. It is the only secret the sandbox gets.
+
+## Example: store a key
+
+```text frame="terminal" title="server shell"
+$ slcloud key set anthropic
+(paste the key, then end the input)
+anthropic key ending 1a2b stored; works: True
+```
+
+The server tests the key with the provider first. If the provider refuses it, you see `anthropic key rejected by provider; nothing stored` and nothing is saved.
+
+## Good to know
+
+- **Last 4 only.** Anything that shows a key shows `***` and its last 4 characters. A key of 4 characters or fewer shows none.
+- **Masked everywhere.** Events and errors are masked with the run's key. Strings that look like `sk-`, `key-`, `AIza` or `ghp_` keys become `[redacted]`.
+- **No key, no run.** If the workspace has no key for the agent's provider, the run fails with `no <provider> key` before any container starts.
+- **Lost master key.** Without `SLCLOUD_MASTER_KEY`, stored keys cannot be read: `cannot decrypt key: wrong master key`. Set them again.
+
+## Next
+
+- [Live events](/superlite-cloud/run/live-events/): what the masked output looks like.
+- [The life of a run](/superlite-cloud/run/lifecycle/): when the sandbox starts and stops.

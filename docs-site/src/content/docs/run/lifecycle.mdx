@@ -1,0 +1,76 @@
+---
+title: The life of a run
+description: A run moves through six states, from queued to done, and you decide at the plan.
+sidebar:
+  order: 1
+---
+
+:::tip[TL;DR]
+A run is queued, claimed by the worker, plans, waits for your approval, builds, and ends as `done`, `failed` or `cancelled`. You decide at the plan.
+:::
+
+```mermaid
+stateDiagram-v2
+  [*] --> queued: submit_task
+  queued --> running: worker claims
+  queued --> cancelled: cancel
+  running --> waiting: plan ready
+  running --> done: branch handed back
+  running --> failed: error, timeout
+  running --> cancelled: cancel
+  waiting --> queued: you approve
+  waiting --> cancelled: cancel
+  done --> [*]
+  failed --> [*]
+  cancelled --> [*]
+```
+
+## How it works
+
+A run is one task on the server. It has a status, and the server only allows the moves in the diagram. Any other move is refused with a message like `done -> cancelled`.
+
+When you submit a task it is `queued`. The worker is the process that runs tasks. It takes the oldest queued run and sets it `running`. Only one worker can win a given run.
+
+The agent plans first. When its final message contains the line `Reply approve to start`, the worker saves the plan and sets the run `waiting`. The run folder stays on disk. This is the point where you decide.
+
+You approve with `/approve` (in a watch pane or attach mode, see [the commands](/superlite-cloud/use/commands/)) or with the `respond` tool. The run goes back to `queued` with your answer. The worker resumes the same agent session in the same folder and builds.
+
+When the build ends, the worker commits the work, hands the branch back, and sets the run `done`. The result holds `branch`, `sha`, `pushed`, `bundle` and `fetch`.
+
+![The run branch fetched after a run is done](../../../assets/screens/run-branch.png)
+
+*The branch a finished run hands back: `superlite/sessions/login-fix`.*
+
+### Hand-back
+
+If the push to origin works, `pushed` is `true` and `fetch` is `git fetch origin <branch>`. If it fails, or origin is unreachable, the worker writes a bundle file instead. `pushed` is `false` and `fetch` reads `git fetch <bundle-url> refs/runs/<id>:refs/heads/<branch>`. The `fetch_command` tool fills in the bundle URL for you.
+
+Files that look like secrets are never committed: `.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `.npmrc`, `.netrc`, `.pypirc` and `credentials*.json`.
+
+## Example: a run that needs one approval
+
+```text frame="terminal" title="a run, start to finish"
+you        "Run this in the cloud: fix the login redirect"
+agent      submit_task returns the id, status queued
+watch      login_fix  queued
+worker     claims it: login_fix running
+agent      plans, ends with "Reply approve to start"
+watch      login_fix waiting   (the plan is saved)
+you        /approve
+watch      login_fix queued    (your answer is saved)
+worker     resumes the session: login_fix running
+worker     handed back on superlite/sessions/login-fix
+watch      login_fix done
+```
+
+## Good to know
+
+- **Failing.** Any error sets `failed`, with `error` holding the masked message (the last 2000 characters). Common ones are `no <provider> key`, `invalid base`, `timed out` and `agent failed`. One sandbox job may run for 3600 seconds.
+- **Cancelling.** `cancel` works on `queued`, `running` and `waiting` runs. The worker notices, stops the agent and its sandbox, and writes nothing more. A run that is already `done` or `failed` cannot be cancelled.
+- **Housekeeping.** The run folder is deleted unless the run is `waiting`.
+- **Webhooks.** Every status change also notifies the workspace webhooks.
+
+## Next
+
+- [Names](/superlite-cloud/run/names/): what the branch is called, and what happens on a clash.
+- [Live events](/superlite-cloud/run/live-events/): what you see while a run works.

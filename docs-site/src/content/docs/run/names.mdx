@@ -1,0 +1,66 @@
+---
+title: Run names and branches
+description: One name per run: the run login_fix is the session login-fix on the branch superlite/sessions/login-fix.
+sidebar:
+  order: 3
+---
+
+:::tip[TL;DR]
+A run has a short name such as `login_fix`. The same name is the session `login-fix` and the branch `superlite/sessions/login-fix`. If that branch is taken, the run gets the next free name, such as `login_fix_2`.
+:::
+
+```mermaid
+gitGraph
+  commit id: "main"
+  branch "superlite/sessions/login-fix"
+  checkout "superlite/sessions/login-fix"
+  commit id: "teammate pushed first"
+  checkout main
+  branch "superlite/sessions/login-fix-2"
+  checkout "superlite/sessions/login-fix-2"
+  commit id: "your run, renamed"
+```
+
+## How it works
+
+A name is 1 to 3 words of `a-z0-9` joined by `_`. Anything else is refused with `name must be 1-3 words of a-z0-9 joined by _`.
+
+If you give no name, the server makes one from your prompt. It lowercases the words and drops the filler words (`the`, `a`, `an`, `for`, `of`, `to`, `in`, `on`, `and`, `with`, `my`, `our`). If the first word is a verb such as `fix`, `add`, `remove`, `update`, `make`, `build`, `change`, `refactor`, `improve`, `rename`, `delete` or `support`, the name is the next word followed by the verb. Otherwise it is the first two words. An empty prompt gives `run`.
+
+| Prompt | Name |
+|---|---|
+| Fix the login redirect | `login_fix` |
+| Add dark mode | `dark_add` |
+| Dark mode for the settings page | `dark_mode` |
+
+The session name swaps `_` for `-`, and the branch adds the prefix `superlite/sessions/`. So `login_fix` is session `login-fix` on branch `superlite/sessions/login-fix`.
+
+### Two runs, one name
+
+Names are unique among the live runs of one workspace and repo. A second `login_fix` becomes `login_fix_2`, then `login_fix_3`. A three-word name has no room for a fourth word, so the number is glued on: `a_b_c2`. When a run is `done`, `failed` or `cancelled`, its name is free again.
+
+### A clash on origin
+
+The name is checked again when the run hands back. If `superlite/sessions/<name>` already exists on origin, the run is renamed to the next free name. The new name avoids both origin's branches and other live runs, and the session is renamed too.
+
+## Example: someone pushed first
+
+```text frame="terminal" title="watch pane"
+login_fix running
+renamed login_fix to login_fix_2: branch taken on origin
+result: ...
+login_fix_2 done
+```
+
+You fetch `superlite/sessions/login-fix-2`. The teammate's `superlite/sessions/login-fix` is untouched.
+
+## Good to know
+
+- **Never overwritten.** A run does not push over a branch someone else made.
+- **Origin down.** If origin cannot be reached, the work is kept as a bundle and the run notes `origin unreachable, keeping <name> locally`. See [the life of a run](/superlite-cloud/run/lifecycle/).
+- **Other owners.** To name another member's run, write `handle/name`. See [ownership](/superlite-cloud/use/ownership/).
+- **Attached runs.** If you are attached when a rename happens, the client looks the name up again by task id.
+
+## Next
+
+- [Live events](/superlite-cloud/run/live-events/): the `rename` event you just saw.
