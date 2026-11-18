@@ -1,0 +1,53 @@
+---
+title: Back up and restore
+description: Copy the database out with slcloud backup and put a copy back with slcloud restore.
+sidebar:
+  order: 4
+---
+
+import { Aside } from "@astrojs/starlight/components";
+
+:::tip[TL;DR]
+`slcloud backup FILE` copies the database while the server runs. `slcloud restore FILE` needs the server and worker stopped. Store `SLCLOUD_MASTER_KEY` yourself: the backup does not contain it.
+:::
+
+```mermaid
+flowchart LR
+  DB[("slcloud.db")] -- "slcloud backup FILE" --> F["backup file"]
+  F -- "slcloud restore FILE" --> DB
+  Y["You: stop server and worker first"] --> R["restore"]
+  M["SLCLOUD_MASTER_KEY"] -. kept by you, not in the file .-> F
+```
+
+## How it works
+
+The backup uses the SQLite backup API. It writes a private (mode 0600) temp file next to the target and renames it into place, so a half-written backup never replaces a good one. It needs `slcloud.db` in `SLCLOUD_DATA`, or it stops with `database not found`.
+
+Restore is stricter. The server and the worker each hold a shared lock on `slcloud.db.maint` for as long as they run. Restore needs the exclusive lock, so it is refused while either runs, even from another container that shares the data folder. It is also refused if something answers on `127.0.0.1:8787`.
+
+Before it replaces anything, restore checks that the file exists and passes SQLite's integrity check. It then copies the file in and deletes stale `-wal` and `-shm` files, so old journal data cannot replay over the restored database.
+
+## Example: restore after a mistake
+
+```text
+you        docker compose stop server worker
+you        slcloud restore FILE
+slcloud    prints restored
+you        docker compose up -d
+```
+
+If something still runs, you see `refused: stop the server before restoring` or `refused: stop the server and worker before restoring`, and the exit code is 2. A file that is not a SQLite backup gives `refused: not a valid backup`.
+
+<Aside type="caution">
+The master key is not in the backup. After a restore, the server needs the same `SLCLOUD_MASTER_KEY`, or the stored provider keys cannot be decrypted. The server logs a reminder at every start.
+</Aside>
+
+## Good to know
+
+- A restore that is in progress stops the server and worker from starting: they report `a restore is in progress`.
+- The repo does not document where to put the backup file in the Compose setup. Pick a path your container can write, and check it exists on the host.
+
+## Next
+
+- [Settings](/superlite-cloud/server/configuration/) for `SLCLOUD_DATA`.
+- [Security](/superlite-cloud/server/security/) for how keys are stored.

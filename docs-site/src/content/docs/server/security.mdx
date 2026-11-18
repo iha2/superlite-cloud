@@ -1,0 +1,62 @@
+---
+title: Server security
+description: How sandboxes, keys, tokens and the Docker socket are handled, and how to harden a public server.
+sidebar:
+  order: 6
+---
+
+import { Aside } from "@astrojs/starlight/components";
+
+:::tip[TL;DR]
+Keys are encrypted, tokens are stored as hashes, and a sandbox sees only its own folder and one key. The worker holds the Docker socket, which equals root on the host, so limit who can reach the server.
+:::
+
+```mermaid
+flowchart LR
+  Y["You"] -- "Bearer token or sign-in" --> S["server"]
+  S --> V[("vault: keys encrypted with SLCLOUD_MASTER_KEY")]
+  W["worker (holds the socket)"] --> X["sandbox: /work + one key"]
+  S --> W
+```
+
+## How it works
+
+**Agent runs.** The Claude adapter always passes `--bare`. Bare mode skips hooks, plugin sync and project auto-discovery, so a run uses only what slcloud gives it.
+
+**Sandboxes.** A sandbox gets its own working directory at `/work` and the one API key for its provider. It gets no other host environment variables and no other host paths. It does have network access, so an agent can reach any host the worker can reach. Run the server on a network you trust for that.
+
+**Docker socket.** Only the `worker` service mounts `/var/run/docker.sock`, so it can start sandboxes. Access to that socket equals root on the host. Sandboxes never mount it.
+
+**API keys.** Keys are encrypted at rest. In 0.1 the vault key is the SHA-256 of the master key, with no salted key derivation, so a weak master key can be brute-forced from the stored ciphertext. Use `openssl rand -hex 32`. Lists show the last 4 characters only.
+
+**Tokens.** A token is shown once, when you create it. The server stores only its SHA-256 hash. A locked member's tokens stop working at once.
+
+**Requests.** Every REST and MCP request needs a Bearer token, except `/api/health` and `/setup`. Web pages use a cookie session. Passwords need at least 12 characters and are hashed with scrypt.
+
+![The sign-in page members use to register and manage their tokens](../../../assets/screens/signin-page.png)
+
+*The sign-in page. Members register here with an invite code.*
+
+## Example: harden a public server
+
+```text
+you        serve the server behind HTTPS and set SLCLOUD_URL to the https address
+you        give each member their own token with the member role
+you        keep admin tokens for people who run the workspace
+you        limit who can reach the server's network
+```
+
+<Aside type="caution">
+Report a vulnerability privately through the repository's security advisory page, not a public issue. Fixes go to the newest 0.1.x release.
+</Aside>
+
+## Good to know
+
+- Keep `.env` out of version control.
+- If the master key is lost, you set the stored provider keys again.
+- Keys never appear in logs, events, errors or API output.
+
+## Next
+
+- [Serve over HTTPS](/superlite-cloud/server/https/).
+- [The sandbox and keys](/superlite-cloud/run/sandbox-and-keys/) for the run side.
