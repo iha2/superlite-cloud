@@ -229,6 +229,31 @@ def test_publish_requires_waiting_inside_lock(penv, monkeypatch):
     assert filestore.get(penv.store, t.id)["state"] != "ready"
 
 
+@pytest.mark.parametrize("inside_lock", [False, True])
+def test_publish_skips_question_wait(penv, monkeypatch, inside_lock):
+    t = gated(penv)
+    filestore.request_publish(penv.store, t.id)
+
+    def ask():
+        penv.eng.respond("w1", t.id, "answer")
+        penv.eng.transition(t.id, "running")
+        penv.eng.transition(t.id, "waiting", waiting_on="question")
+
+    if inside_lock:
+        real = worker.filestore.require_waiting
+
+        def ask_then_check(store, tid):
+            ask()
+            return real(store, tid)
+        monkeypatch.setattr(worker.filestore, "require_waiting", ask_then_check)
+    else:
+        ask()
+    assert worker.publish_pending(penv.deps) is False
+    assert BRANCH not in branches(penv.origin)
+    assert filestore.get(penv.store, t.id)["state"] != "ready"
+    assert not [e for e in penv.eng.events(t.id) if e["kind"] == "published"]
+
+
 def test_fresh_path_drops_stale_edits_and_refs(penv):
     t = gated(penv)
     _edit(penv, t)

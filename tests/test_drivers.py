@@ -199,7 +199,8 @@ def test_note_ai_unchanged():
 def test_note_human():
     from slcloud.drivers.claude import headless_note
     n = headless_note("login-fix", "/work", "human")
-    assert n.startswith(_AI_NOTE)
+    assert "nobody can answer questions mid-run" not in n
+    assert _AI_NOTE.split("The superlite session", 1)[1] in n
     for s in ("A human answers questions", "Reply to answer", "never use AskUserQuestion",
               "superlite-cli orchestrator set human"):
         assert s in n

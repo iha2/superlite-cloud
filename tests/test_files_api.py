@@ -82,6 +82,37 @@ def test_not_waiting_409(world):
         assert w["c"].post("/api/tasks/login_fix/files", json={"sha": NEW}).status_code == 409
 
 
+@pytest.mark.parametrize("waiting_on", ["plan", None, "question"])
+def test_files_wait_reason(world, waiting_on):
+    w = world
+    w["eng"].transition(w["task"].id, "running")
+    w["eng"].transition(w["task"].id, "waiting", waiting_on=waiting_on)
+    filestore.set_gate(w["st"], w["task"].id, "superlite/sessions/login-fix", GATE, True, [PLAN])
+    expected = 409 if waiting_on == "question" else 200
+    assert w["c"].post("/api/tasks/login_fix/publish").status_code == expected
+    assert w["c"].get("/api/tasks/login_fix/files").status_code == expected
+    assert w["c"].get("/api/tasks/login_fix/files/bundle").status_code == expected
+    assert w["c"].post("/api/tasks/login_fix/files", json={"sha": NEW}).status_code == expected
+    if waiting_on == "question":
+        assert filestore.get(w["st"], w["task"].id)["edits"] is None
+
+
+def test_upload_rechecks_question_wait(world, monkeypatch):
+    w = world
+    ready(w)
+    real = files.accept_remote
+
+    def racing(*a, **kw):
+        w["eng"].respond("w_ab12", w["task"].id, "answer")
+        w["eng"].transition(w["task"].id, "running")
+        w["eng"].transition(w["task"].id, "waiting", waiting_on="question")
+        return real(*a, **kw)
+
+    monkeypatch.setattr(files, "accept_remote", racing)
+    assert w["c"].post("/api/tasks/login_fix/files", json={"sha": NEW}).status_code == 409
+    assert filestore.get(w["st"], w["task"].id)["edits"] is None
+
+
 def test_other_member_404(world):
     w = world
     ready(w)

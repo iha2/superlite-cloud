@@ -14,11 +14,13 @@ def _row(store, task_id):
 
 
 def require_waiting(store, task_id: str) -> None:
-    """Fresh read of the run status; raise unless it is still waiting."""
-    rows = store.query("SELECT status FROM tasks WHERE id=?", (task_id,))
+    """Fresh read of the run status; raise unless files are available."""
+    rows = store.query("SELECT status, waiting_on FROM tasks WHERE id=?", (task_id,))
     status = rows[0]["status"] if rows else "missing"
     if status != "waiting":
         raise BadTransition(f"run is {status}, not waiting")
+    if rows[0]["waiting_on"] == "question":
+        raise BadTransition("files are unavailable while waiting for an answer")
 
 
 def mark_gated(store, task_id: str) -> None:

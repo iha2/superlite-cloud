@@ -277,6 +277,13 @@ def test_orchestrator_rejected(eng):
         eng.submit("w1", "https://g/r.git", "add x", "claude", "HEAD", owner="m_1", orchestrator="robot")
 
 
+@pytest.mark.parametrize("agent", ["codex", "gemini", "cursor"])
+def test_human_requires_claude(eng, agent):
+    with pytest.raises(ValueError, match="human orchestration requires claude"):
+        eng.submit("w1", "r", "p", agent, "HEAD", owner="m_1", orchestrator="human")
+    assert eng.submit("w1", "r", "p", agent, "HEAD", owner="m_1").agent == agent
+
+
 def test_public_has_fields(eng):
     d = sub(eng).public()
     assert d["orchestrator"] == "ai" and d["waiting_on"] is None

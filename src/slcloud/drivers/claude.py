@@ -20,13 +20,16 @@ HUMAN_NOTE = (
 def headless_note(slug: str | None, workdir: str = "/work", orchestrator: str = "ai") -> str:
     """System-prompt note: keep superlite in the run's working directory, where the worker opened its
     session and hands back from (/work in a container, the run directory under the process runner)."""
-    note = _ai_note(slug, workdir)
+    opening = ("This is a headless superlite-cloud run inside a sandbox; "
+               + ("a human can answer questions between turns. " if orchestrator == "human"
+                  else "nobody can answer questions mid-run. "))
+    note = _ai_note(slug, workdir, opening)
     return note + " " + HUMAN_NOTE if orchestrator == "human" else note
 
 
-def _ai_note(slug: str | None, workdir: str) -> str:
+def _ai_note(slug: str | None, workdir: str, opening: str) -> str:
     session = f"`{slug}`" if slug else f"the one already open in {workdir}"
-    return ("This is a headless superlite-cloud run inside a sandbox; nobody can answer questions mid-run. "
+    return (opening +
             f"The superlite session for this run is already open in {workdir} on its branch: its slug is {session}. "
             f"Build everything in {workdir} on that branch. Never create, enter or switch to a git worktree or "
             f"another session (no `session create`, no `--worktree`), because only {workdir} is handed back. "

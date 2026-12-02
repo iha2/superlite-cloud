@@ -91,6 +91,8 @@ class Engine:
         if orchestrator not in ("ai", "human"):
             raise ValueError("orchestrator must be ai or human")
         get_adapter(agent)  # raises ValueError for an unknown agent
+        if orchestrator == "human" and agent != "claude":
+            raise ValueError("human orchestration requires claude")
         name = names.check_name(name) if name is not None else names.make_name(prompt)
         tid = "t_" + secrets.token_hex(6)
         now = _now()

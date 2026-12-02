@@ -41,7 +41,8 @@ elif a[1] == "rename":
     g("branch", "-m", "superlite/sessions/" + a[a.index("--slug") + 1], "superlite/sessions/" + a[a.index("--to") + 1])
 """
 PROMPT = ("Create greeting.txt in the repo. Before you write anything, ask me exactly one question: "
-          "should it say hello or goodbye? Then follow my answer.")
+          "should it say hello or goodbye? After my answer, present a plan ending with the exact line "
+          "`Reply approve to start` and wait for approval before building. Then follow my answer.")
 
 
 def git(*a, cwd=None):
@@ -77,6 +78,7 @@ def test_live_human_orchestrated_run(tmp_path):
         assert r.status_code == 200, r.text
         tid = r.json()["id"]
         questions = 0
+        plan_approved = False
         deadline = time.monotonic() + 480
         while time.monotonic() < deadline:
             if loop_once(app.state.worker_deps):
@@ -92,8 +94,10 @@ def test_live_human_orchestrated_run(tmp_path):
                 assert client.post(f"/api/tasks/{tid}/respond", headers=h, json={"answer": answer}).status_code == 200
             elif t["status"] == "waiting" and t["waiting_on"] == "plan":
                 assert client.post(f"/api/tasks/{tid}/respond", headers=h, json={"answer": "approve"}).status_code == 200
+                plan_approved = True
             else:
                 time.sleep(0.5)
         t = wait_for(client, tid, lambda t: t["status"] in ("done", "failed", "cancelled"), 10, headers=h)
         assert t["status"] == "done", t.get("error")
         assert questions >= 1
+        assert plan_approved

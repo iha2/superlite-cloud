@@ -96,8 +96,8 @@ def publish_pending(deps: Deps) -> bool:
         try:
             task = eng._load(tid)
             cache = repocache.cache_for(st.data_dir, task.ws, task.repo)
-            if task.status != "waiting":
-                # Cancelled, finished or approved since the request: never push a stale gate.
+            if task.status != "waiting" or task.waiting_on == "question":
+                # Never push a stale gate or publish a question wait.
                 if task.status in _TERMINAL:
                     with cache.lock():
                         files.drop_refs(cache, tid)

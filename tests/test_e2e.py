@@ -150,6 +150,15 @@ def test_flow_approve(env):
     assert not loop_once(app.state.worker_deps)
 
 
+@pytest.mark.parametrize("agent", ["codex", "gemini", "cursor"])
+def test_submit_human_unsupported(env, agent):
+    client, app, remote, h, *_ = env
+    r = client.post("/api/tasks", headers=h, json={"repo": remote, "prompt": "p",
+                                                   "agent": agent, "orchestrator": "human"})
+    assert r.status_code == 400
+    assert r.json()["error"] == "human orchestration requires claude"
+
+
 def test_flow_human_question_then_plan(env):
     client, app, remote, h, *_ = env
     row = app.state.store.query("SELECT id, workspace FROM members WHERE handle='chris'")[0]

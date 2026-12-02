@@ -518,8 +518,19 @@ def test_plan_wins_over_question_marker(env):
 
 
 def test_question_text_masks_secret(env):
+    from slcloud import mcp_server
+    from slcloud.auth import Principal
+
     t = submit_as(env, f"leakq {KEY}", "human")
     r = worker.run_task(t, env.deps)
     assert r.waiting_on == "question", r.error
     q = [e["data"]["text"] for e in env.eng.events(t.id) if e["kind"] == "question"]
     assert q and KEY not in q[0]
+    who = {"p": Principal("w1", "member", env.chris, "chris")}
+    tools = mcp_server.tools(env.eng, env.store, env.deps.settings, lambda: who["p"])
+    assert tools["get_question"](task_id=t.id) == {"question": q[0]}
+    who["p"] = Principal("w1", "member", "someone_else", "other")
+    assert tools["get_question"](task_id=t.id) == {"error": "not found"}
+    who["p"] = Principal("w1", "member", env.chris, "chris")
+    tools["respond"](task_id=t.id, answer="web")
+    assert tools["get_question"](task_id=t.id) == {"question": None}
