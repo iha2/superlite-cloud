@@ -136,7 +136,11 @@ def live_runs(store: Store, who: Principal) -> list[dict]:
             except ValueError:
                 continue
             if isinstance(data, dict) and isinstance(data.get("step"), int):
-                step, doing = data["step"], _doing(ev["kind"], data)
+                if step is None:
+                    step = data["step"]
+                doing = _doing(ev["kind"], data)
+                if ev["kind"] == "agent" and doing is None:
+                    continue
                 break
         out.append({"name": r["name"], "status": r["status"], "step": step, "doing": doing, "agent": r["agent"]})
     return out

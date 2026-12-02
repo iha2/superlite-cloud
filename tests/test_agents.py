@@ -73,7 +73,8 @@ def test_stopped_is_failed():
         "tier": "sonnet", "task": "T1 · x", "state": "start", "tokens": 0}]
     r = t.feed({"type": "system", "subtype": "task_notification", "tool_use_id": "toolu_A",
                 "status": "stopped", "usage": {"total_tokens": 900}})
-    assert r == [{"kind": "agent", "id": "toolu_A", "state": "failed", "tokens": 900}]
+    assert r == [{"kind": "agent", "id": "toolu_A", "parent": None, "type": "implementer",
+                  "tier": "sonnet", "task": "T1 · x", "state": "failed", "tokens": 900}]
 
 
 def sub(msg_id, parent, i=10, o=5):
@@ -88,13 +89,15 @@ def test_update_throttle():
     s = t.feed(started("toolu_A"))
     assert s[0]["tier"] == "?"
     u0 = t.feed(sub("m1", "toolu_A"))
-    assert u0 == [{"kind": "agent", "id": "toolu_A", "state": "update", "tokens": 15}]
+    assert u0 == [{"kind": "agent", "id": "toolu_A", "parent": None, "type": "implementer",
+                   "tier": "opus", "task": "T1 · x", "state": "update", "tokens": 15}]
     now[0] = 1.0
     assert t.feed(sub("m2", "toolu_A")) == []
     assert t.feed(sub("m2", "toolu_A")) == []
     now[0] = 6.0
     u = t.feed(sub("m3", "toolu_A"))
-    assert u == [{"kind": "agent", "id": "toolu_A", "state": "update", "tokens": 45}]
+    assert u == [{"kind": "agent", "id": "toolu_A", "parent": None, "type": "implementer",
+                  "tier": "opus", "task": "T1 · x", "state": "update", "tokens": 45}]
     assert t.feed(sub("m3", "toolu_A")) == []
 
 
@@ -106,10 +109,51 @@ def test_foreground_result_ends_once():
            "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_A"}]},
            "tool_use_result": {"status": "completed", "totalTokens": 77}}
     r = t.feed(res)
-    assert r == [{"kind": "agent", "id": "toolu_A", "state": "done", "tokens": 77}]
+    assert r == [{"kind": "agent", "id": "toolu_A", "parent": None, "type": "implementer",
+                  "tier": "sonnet", "task": "T1 · x", "state": "done", "tokens": 77}]
     assert t.feed({"type": "system", "subtype": "task_notification", "tool_use_id": "toolu_A",
                    "status": "completed", "usage": {"total_tokens": 77}}) == []
     assert t.feed(res) == []
+
+
+def test_missing_input_model_fixture(fixtures_dir):
+    ev = run(load(fixtures_dir, "claude_stream_no_model.jsonl"), clock=lambda: 0.0)
+    assert [(e["state"], e["tier"], e["tokens"]) for e in ev] == [
+        ("start", "?", 0), ("update", "?", 15), ("update", "opus", 15),
+        ("done", "opus", 77)]
+    assert all((e["parent"], e["type"], e["task"]) == ("outer", "implementer", "T1 · x") for e in ev)
+
+
+@pytest.mark.parametrize("status", ["completed", "async_launched"])
+def test_resolved_model_fallback(status):
+    t = AgentTracker(clock=lambda: 0.0)
+    t.feed(agent_line("toolu_A", model=None))
+    t.feed(started("toolu_A"))
+    result = {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_A"}]},
+              "tool_use_result": {"status": status, "resolvedModel": "claude-sonnet-5", "totalTokens": 77}}
+    event = t.feed(result)[0]
+    assert event == {"kind": "agent", "id": "toolu_A", "parent": None, "type": "implementer",
+                     "tier": "sonnet", "task": "T1 · x",
+                     "state": "done" if status == "completed" else "update",
+                     "tokens": 77 if status == "completed" else 0}
+    if status == "async_launched":
+        assert t.feed(result) == []
+        end = t.feed({"type": "system", "subtype": "task_notification", "tool_use_id": "toolu_A",
+                      "status": "completed", "usage": {"total_tokens": 77}})
+        assert end[0]["tier"] == "sonnet"
+
+
+def test_learned_tier_with_duplicate_message_and_no_usage():
+    t = AgentTracker(clock=lambda: 0.0)
+    t.feed(agent_line("toolu_A", model=None))
+    t.feed(started("toolu_A"))
+    first = sub("m1", "toolu_A")
+    first["message"].pop("model")
+    assert t.feed(first)[0]["tokens"] == 15
+    update = t.feed({"type": "assistant", "parent_tool_use_id": "toolu_A",
+                     "message": {"id": "m1", "model": "claude-haiku-5"}})
+    assert update[0]["tier"] == "haiku" and update[0]["tokens"] == 15
+    assert t.feed(first) == []
 
 
 def test_garbage_lines():
