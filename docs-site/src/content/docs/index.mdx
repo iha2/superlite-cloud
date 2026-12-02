@@ -1,0 +1,43 @@
+---
+title: superlite cloud
+description: Your team's superlite runs on one server. Send a task, watch it live, get a branch back.
+template: splash
+hero:
+  tagline: Your team's superlite runs on one server. Send a task, watch it live, get a branch back.
+  image:
+    file: ../../assets/logo.svg
+  actions:
+    - text: Run your first task
+      link: /superlite-cloud/start/quickstart/
+      icon: right-arrow
+    - text: Learn the concepts
+      link: /superlite-cloud/start/concepts/
+      icon: open-book
+      variant: minimal
+---
+
+import { CardGrid, LinkCard } from "@astrojs/starlight/components";
+
+```mermaid
+flowchart LR
+  A(["You: ask in Claude"]) --> B["Server queues the task"]
+  B --> C["Worker runs it in a sandbox"]
+  C --> D{"You approve the plan"}
+  D --> E["Agent builds on its own branch"]
+  E --> F(["You fetch the branch"])
+```
+
+superlite cloud (`slcloud`) is the server side of superlite. It queues agent tasks, runs each one in its own sandbox with the agent CLI you chose, and hands the result back as a git branch. You watch and steer the run from your own Claude session, and your local Claude spends no tokens doing it.
+
+You decide twice: what to build, and whether the plan is right. Everything in between runs on the server.
+
+## Where to go
+
+<CardGrid>
+  <LinkCard title="Quickstart" description="Start the server and finish a first cloud run." href="/superlite-cloud/start/quickstart/" />
+  <LinkCard title="Install" description="Docker Compose or Podman, in one pass." href="/superlite-cloud/start/install/" />
+  <LinkCard title="Concepts" description="The map: runs, owners, sandboxes, names." href="/superlite-cloud/start/concepts/" />
+  <LinkCard title="Using it" description="Log in, ask for a run, watch and steer it." href="/superlite-cloud/use/login/" />
+  <LinkCard title="How a run works" description="Lifecycle, repo cache, names and live events." href="/superlite-cloud/run/lifecycle/" />
+  <LinkCard title="Running the server" description="Settings, backup, HTTPS and security." href="/superlite-cloud/server/configuration/" />
+</CardGrid>

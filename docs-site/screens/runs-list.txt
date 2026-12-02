@@ -1,0 +1,15 @@
+title: Claude Code · ~/demo
+ins: 1
+mark: 2
+words: running
+---
+> /superlite:runs
+m_e278244f/login_fix  running  claude
+m_e278244f/sl_inplace  done  claude
+m_e278244f/sl_headless2  done  claude
+m_e278244f/sl_headless  done  claude
+m_e278244f/sl_live_two  done  claude
+m_e278244f/sl_run  done  claude
+m_e278244f/cancel_me  cancelled  claude
+m_e278244f/long_run  done  claude
+m_e278244f/live_smoke  done  claude

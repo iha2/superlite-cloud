@@ -1,0 +1,13 @@
+title: Watch pane · logout_add
+mark: 3,5,9
+words: nudge from|waiting|done
+---
+logout_add queued
+logout_add running
+nudge from team-admin: keep the redirect inside the site
+result: … ## Plan: logout redirect … Reply approve to start
+logout_add waiting
+logout_add queued
+logout_add running
+result: I added `redirect_after_logout` to `login.py`, and it only ever sends the user to a page on your own site. …
+logout_add done

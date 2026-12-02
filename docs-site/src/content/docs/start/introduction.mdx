@@ -1,0 +1,55 @@
+---
+title: Introduction
+description: What superlite cloud is, who it is for and what you get from it.
+sidebar:
+  order: 1
+---
+
+:::tip[TL;DR]
+superlite cloud is one server that runs your team's superlite tasks in sandboxes. You ask from Claude, approve a plan, and get a git branch back. You can watch and steer the run live without spending local tokens.
+:::
+
+```mermaid
+flowchart LR
+  Y(["You in Claude"]) -->|"submit task"| S["Server: REST and MCP"]
+  S --> Q[("Queue")]
+  Q --> W["Worker"]
+  W --> X["Sandbox with agent CLI"]
+  X -->|"live events"| Y
+  X --> B(["Branch on origin"])
+```
+
+## How it works
+
+superlite is a plugin that runs agent work on your own machine. superlite cloud moves that work to a server your team shares. The server (`slcloud`) accepts tasks over REST and MCP and queues them. A worker picks each task up and runs it in a sandbox: a container of its own, with the agent CLI you chose.
+
+A run is one task from submit to branch. The agent plans first and stops. You read the plan and approve it. Then the agent builds, and the result lands as a git branch on your origin. If the push fails, you get a bundle and the command to fetch it.
+
+Your local Claude session stays in charge. It shows the run live in a pane, takes your nudges, and answers the approval. None of that goes through the model, so it costs no tokens.
+
+## Example: one task, start to finish
+
+```text
+you        Run this in the cloud: fix the login redirect
+claude     submits the task; the run is named, for example, login_fix
+server     queues it; a worker claims it and the agent writes a plan
+you        approve
+agent      builds in its sandbox, on its own branch
+you        watch the run live, or just wait
+server     pushes the branch to origin when the run ends
+```
+
+Every step after "approve" happens without you at the keyboard. You decide at the plan and, at the end, whether to merge the branch.
+
+## Good to know
+
+- Each run gets its own sandbox. It sees only its working directory and the one API key for its provider.
+- Four agent CLIs work with it: Claude, Codex, Gemini and Cursor.
+- The server is self-hosted. You run it with Docker Compose, or with Podman.
+- Every run has one owner. Only the owner and admins can watch, steer or hand it over.
+
+## Next
+
+- [Install](/superlite-cloud/start/install/) the server.
+- Finish a first run in the [Quickstart](/superlite-cloud/start/quickstart/).
+- See the [Concepts](/superlite-cloud/start/concepts/) map.

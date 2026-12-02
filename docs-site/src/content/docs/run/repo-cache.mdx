@@ -1,0 +1,68 @@
+---
+title: The repo cache
+description: The server keeps one bare copy of each repository, so every run starts from a fast local clone.
+sidebar:
+  order: 2
+---
+
+import { FileTree } from "@astrojs/starlight/components";
+
+:::tip[TL;DR]
+The server keeps one bare copy of each repo. A run fetches only the new commits, then makes a light clone of that copy. A repo the server has seen before starts fast.
+:::
+
+```mermaid
+flowchart LR
+  O[("origin")] -- "fetch new commits" --> C[("repo cache<br/>one per repo")]
+  C -- "git clone --shared" --> R["run folder<br/>/work in the sandbox"]
+  R -- "hand back" --> C
+  C -- "push" --> O
+```
+
+## How it works
+
+A bare repo is a git repository with no checked-out files, only history. The cache is one bare repo for each workspace and repo. Think of it as a local mirror: cloning from it is fast because nothing crosses the network.
+
+Before a run starts, the worker takes the cache lock and fetches from origin. It fetches every branch (`+refs/heads/*:refs/heads/*`, with `--prune`), so only commits it does not have travel. It then points the cache's `HEAD` at origin's default branch, so the base `HEAD` resolves.
+
+The run folder is a light clone: `git clone --shared --no-checkout` of the cache, then a checkout of the base you asked for. A shared clone borrows objects from the cache instead of copying them. This is why the sandbox mounts the cache read-only at its own path.
+
+### Where it lives
+
+<FileTree>
+
+- data folder
+  - repos
+    - `<workspace>`
+      - `<16 hex>.git` the cache of one repo
+      - `<16 hex>.git.lock` the file lock
+  - work
+    - `<task id>` the run folder
+
+</FileTree>
+
+The folder name is the first 16 hex characters of the SHA-256 of the repo URL.
+
+## Example: two runs on one repo
+
+```text
+run 1   cache is empty: git init --bare, add origin, fetch everything
+run 1   light clone, checkout HEAD, agent works, branch handed back
+run 2   cache exists: fetch only the commits pushed since run 1
+run 2   light clone, checkout HEAD, agent works
+```
+
+The second run starts in seconds because the history is already local.
+
+## Good to know
+
+- **One at a time.** Fetch, clone and hand-back for one repo run under a lock: a thread lock plus a file lock. Two runs on the same repo take turns at these steps.
+- **No hooks.** Git runs with `core.hooksPath=/dev/null` and `core.fsmonitor=` and never prompts, so a repo cannot run its own hooks on the server.
+- **Timeouts.** Each git call stops after 600 seconds.
+- **Safe push.** The hand-back push uses `--force-with-lease`. If another client created or moved the branch after the check, the push is refused and the worker picks a new name. See [names](/superlite-cloud/run/names/).
+- **Cleanup.** After each run the worker removes caches that no live run uses and that have been idle for more than 14 days, with their lock files.
+
+## Next
+
+- [Names](/superlite-cloud/run/names/): the branch the hand-back pushes.
+- [The sandbox](/superlite-cloud/run/sandbox-and-keys/): where the clone runs.

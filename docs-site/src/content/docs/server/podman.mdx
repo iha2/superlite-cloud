@@ -1,0 +1,64 @@
+---
+title: Use Podman for sandboxes
+description: Point the worker at Podman instead of Docker with two settings.
+sidebar:
+  order: 3
+---
+
+import { Steps, Aside } from "@astrojs/starlight/components";
+
+:::tip[TL;DR]
+Set `SLCLOUD_DOCKER_BIN=podman` and point `DOCKER_HOST` at the Podman API socket. The worker then starts each sandbox with `podman`.
+:::
+
+```mermaid
+flowchart LR
+  W["worker"] -- "SLCLOUD_DOCKER_BIN=podman" --> P["podman CLI"]
+  P -- "DOCKER_HOST socket" --> A["Podman API"]
+  A --> S["sandbox container"]
+```
+
+## How it works
+
+The worker starts one container per run through a container CLI. By default that CLI is `docker`. `SLCLOUD_DOCKER_BIN` swaps it for `podman`.
+
+The CLI also needs to find its daemon. The worker passes five client settings through to it: `DOCKER_HOST`, `DOCKER_CONTEXT`, `DOCKER_CONFIG`, `DOCKER_CERT_PATH` and `DOCKER_TLS_VERIFY`. It passes nothing else from the host environment. Job secrets reach the CLI only as `-e NAME` for the sandbox.
+
+## Example: switch to Podman
+
+<Steps>
+
+1. Find the socket path.
+
+   ```sh
+   podman info
+   ```
+
+2. Set both values in `.env`. The path below is the README's example for user 1000.
+
+   ```sh
+   SLCLOUD_DOCKER_BIN=podman
+   DOCKER_HOST=unix:///run/user/1000/podman/podman.sock
+   ```
+
+3. Start the server and worker as usual.
+
+   ```sh
+   docker compose up -d --build
+   ```
+
+</Steps>
+
+<Aside type="caution">
+`compose.yaml` mounts `/var/run/docker.sock` into the worker, and the repo documents no Podman-specific change to that mount. The only documented Podman setup is the two settings above.
+</Aside>
+
+## Good to know
+
+- The sandbox image is still `slcloud-worker:0.1.0`, set by `SLCLOUD_WORKER_IMAGE`.
+- `SLCLOUD_DOCKER_BIN` is read by the sandbox code from the worker's environment. Compose supplies it through `env_file: .env`.
+
+## Next
+
+- [Settings](/superlite-cloud/server/configuration/) for the full list.
+- [Security](/superlite-cloud/server/security/) for why the worker holds a container socket.

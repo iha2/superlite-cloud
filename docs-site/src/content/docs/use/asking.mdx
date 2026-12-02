@@ -1,0 +1,76 @@
+---
+title: Ask for a run
+description: Submit a task from your agent, answer the plan, and fetch the branch when the run is done.
+sidebar:
+  order: 2
+---
+
+import { Steps } from "@astrojs/starlight/components";
+
+:::tip[TL;DR]
+Your agent submits the task with `submit_task`. The run plans first and stops. You approve, it builds, and you fetch its branch.
+:::
+
+```mermaid
+sequenceDiagram
+  actor You
+  participant Agent as Your agent
+  participant S as Server
+  participant W as Worker
+  You->>Agent: ask for a change
+  Agent->>S: submit_task(repo, prompt)
+  S-->>Agent: task_id, queued
+  W->>S: claim the run
+  W->>S: plan ready, run waits
+  You->>S: approve (your decision)
+  W->>S: build, push the run branch
+  You->>S: fetch_command, fetch the branch
+```
+
+## How it works
+
+You do not call the server yourself. You tell your agent what you want, and it calls the MCP tool `submit_task(repo, prompt, agent="claude", base="HEAD")`. The reply holds a `task_id` and the status `queued`. The same call exists as `POST /api/tasks` for scripts.
+
+- `repo` and `prompt` are required. A missing one is `400 missing field: <f>`.
+- `agent` is `claude`, `codex`, `gemini` or `cursor`. The default is `claude`.
+- `base` is the git ref the run starts from. The default is `HEAD`. An empty ref, one that starts with `-`, or one with spaces fails the run with `invalid base`.
+- The owner is always you. An `owner` in the body is ignored.
+
+The worker claims the oldest queued run. The agent then plans and ends its turn with the line `Reply approve to start`. The server spots that line, saves the plan, and moves the run to `waiting`. Nothing is built until you answer. The full path of a run is in [the life of a run](/superlite-cloud/run/lifecycle/).
+
+You approve in one of three ways: the `respond` tool with `approve`, the line `/approve` in a [watch pane or attach mode](/superlite-cloud/use/commands/), or `POST /api/tasks/<run>/respond`. Approve works only on a `waiting` run. Otherwise you get `respond needs waiting, task is <status>`. After approval the run goes back to `queued`, and the worker resumes the same agent session.
+
+## Example: ask, approve, fetch
+
+<Steps>
+
+1. **You ask.** Tell your agent: "run the login fix in the cloud".
+
+   ```text
+   agent      submit_task(repo, prompt)
+   server     task_id t_…, status queued
+   ```
+
+2. **You wait for the plan.** List your runs with `/superlite:runs`. The run shows `waiting` when the plan is ready.
+
+3. **You approve.** Say yes to your agent, or type `/approve` in the watch pane.
+
+   ```text
+   agent      respond(run, "approve")
+   server     the run is queued again; the worker resumes it
+   ```
+
+4. **You fetch.** When the run is `done`, ask for `fetch_command`. It returns the git command that fetches the run branch. For a run that is not done it returns `task is not done`.
+
+</Steps>
+
+## Good to know
+
+- A prompt that begins with `-` is passed after `--`, so it cannot act as an option.
+- `cancel_task` stops a run you own. `get_task` and `list_tasks` read its state.
+- Other tools: `list_runs`, `give_run`, `status` and `team_lessons`. They are listed on [the MCP page](/superlite-cloud/reference/mcp/).
+
+## Next
+
+- [Commands you type while a run works](/superlite-cloud/use/commands/)
+- [Who owns a run](/superlite-cloud/use/ownership/)
