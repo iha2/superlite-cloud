@@ -1,0 +1,67 @@
+---
+title: Settings
+description: Every SLCLOUD_ setting, its default in the code, and where to set it.
+sidebar:
+  order: 2
+---
+
+import { Aside } from "@astrojs/starlight/components";
+
+:::tip[TL;DR]
+You set `SLCLOUD_MASTER_KEY` in `.env` and leave the rest alone until you need them. Provider keys never go in `.env`; you store them with `slcloud key set`.
+:::
+
+```mermaid
+flowchart LR
+  E[".env"] --> C["compose.yaml"]
+  C --> S["server"]
+  C --> W["worker"]
+  Y["Your shell"] --> L["slcloud key set, connect, sync"]
+  S --> D[("SLCLOUD_DATA: slcloud.db")]
+```
+
+## How it works
+
+The server and the worker read their settings from the environment. Compose copies `.env` into both containers. The client commands (`key set`, `connect`, `sync`) read `SLCLOUD_URL` and `SLCLOUD_TOKEN` from the shell you run them in.
+
+| Setting | Default in the code | What it does |
+|---|---|---|
+| `SLCLOUD_MASTER_KEY` | none; start-up fails without it | Encrypts stored provider keys. Generate it with `openssl rand -hex 32`. |
+| `SLCLOUD_DATA` | `/data` in the code and image; `/srv/slcloud/data` in `compose.yaml` | The data folder. It holds `slcloud.db` and `bundles/`. |
+| `SLCLOUD_URL` | `http://localhost:8787` | The public URL agents and browsers use. An `https://` URL turns on the Secure cookie flag. |
+| `SLCLOUD_TOKEN` | none | Client only: the token for `key set`, `connect` and `sync`. |
+| `SLCLOUD_DOMAIN` | empty | The host name for the optional [https profile](/superlite-cloud/server/https/). |
+| `SLCLOUD_WORK` | `<SLCLOUD_DATA>/work` in the code; `/srv/slcloud/work` in `.env.example` and Compose | The task workdir root. Use the same path on the host and in the worker. |
+| `SLCLOUD_SANDBOX` | `docker` | `docker`, or `process` to run without containers. Any other value stops the server. |
+| `SLCLOUD_GVISOR` | off | `1`, `true` or `yes` runs sandboxes under gVisor (`runsc`). |
+| `SLCLOUD_DOCKER_BIN` | `docker` | The container CLI for sandboxes: `docker` or `podman`. See [Podman](/superlite-cloud/server/podman/). |
+| `SLCLOUD_WORKER_IMAGE` | `slcloud-worker:0.1.0` | The sandbox image. |
+| `SLCLOUD_OUTBOX` | `~/.superlite/learning/outbox.jsonl` | Client only: the learning outbox that `sync` reads. |
+
+<Aside type="caution">
+Keep `.env` out of version control. If you lose `SLCLOUD_MASTER_KEY`, the stored provider keys cannot be decrypted and you set them again.
+</Aside>
+
+## Example: the first `.env`
+
+```sh
+cp .env.example .env
+openssl rand -hex 32
+```
+
+```text
+you        paste the printed value after SLCLOUD_MASTER_KEY= in .env
+you        docker compose up -d --build
+server     listens on http://localhost:8787
+```
+
+## Good to know
+
+- Compose forces `SLCLOUD_SANDBOX: docker` on the worker.
+- Compose keeps the data folder at the same path on the host, the server and the worker, so shared clones resolve inside sandboxes.
+- The backup does not include the master key. The server logs a warning at start-up to remind you.
+
+## Next
+
+- [Server commands](/superlite-cloud/server/commands/) to create the workspace.
+- [Back up and restore](/superlite-cloud/server/backup/) to protect `slcloud.db`.

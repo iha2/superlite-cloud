@@ -1,0 +1,108 @@
+---
+title: Commands you type
+description: List runs, watch one in a pane, attach to it, nudge it, and give it away, all from your agent prompt.
+sidebar:
+  order: 3
+---
+
+import { Steps } from "@astrojs/starlight/components";
+
+:::tip[TL;DR]
+`/superlite:runs` lists your runs. `/superlite:watch` opens a pane that follows one. `/superlite:attach` sends your next lines to a run, and `>>` nudges it for free.
+:::
+
+```mermaid
+flowchart TD
+  A(["You"]) --> B["/superlite:runs"]
+  B --> C{"What now?"}
+  C -->|"follow"| D["/superlite:watch run"]
+  C -->|"talk to it"| E["/superlite:attach run"]
+  C -->|"hand it over"| F["/superlite:give run email"]
+  E --> G["plain line: nudge or answer"]
+  E --> H[">> text: nudge"]
+  E --> I["/superlite:detach"]
+```
+
+## How it works
+
+These commands run in your agent session. A hook catches them before the model sees them, so none of them costs tokens. The server must know your [login](/superlite-cloud/use/login/).
+
+| Command | What it does |
+|---|---|
+| `/superlite:runs [all]` | One line per run: `<owner>/<name>  <status>  <agent>`, where `<owner>` is the owner's member id (for example `m_e278244f`), not the handle. Prints `no runs` when empty. |
+| `/superlite:watch <run>` | Follows a run in a pane. |
+| `/superlite:attach <run>` | Prints `attached <name>`. Your lines now go to the run. |
+| `/superlite:detach` | Prints `detached`. |
+| `/superlite:give <run> <email>` | Hands the run to another member. |
+
+### List: `/superlite:runs`
+
+`all` asks for every run in the workspace, which only an admin may do (`403 admin only`). Without it you see your own runs, newest first. A run you have just been given carries the mark `new · given by <who>`. Listing also adds one `attach` and one `watch` entry per run, such as `superlite:attach-login_fix`.
+
+![The run list: one line per run with its status and agent.](../../../assets/screens/runs-list.png)
+
+*Each line shows the run name, its status and the agent that works on it.*
+
+### Watch: `/superlite:watch <run>`
+
+Inside herdr (`HERDR_ENV=1`) the command splits a pane on the right and prints `watching <run> in a pane on the right`. Elsewhere it prints `run this in another terminal: bash <cli> cloud watch <run>`.
+
+The pane replays the run from its first event and ends after a final status. It prints only five kinds of event: a nudge (`nudge from <by>: <text>`), a rename (`renamed <from> to <to>: <why>`), a hand-over, a status change (`<run> <to>`) and the result (`result: <text>`). It does not print the agent's text or tool calls.
+
+![The watch pane: status changes and the result of one run.](../../../assets/screens/watch-pane.png)
+
+*The pane lists status changes and the result, and takes your typing at the bottom.*
+
+What you type in the pane: `/approve` approves the plan, `/cancel` cancels the run, and any other line is a nudge. A dropped connection reconnects by itself and gives up after 8 tries with `<run>: stream lost after 8 retries`.
+
+### Attach and nudge
+
+`/superlite:attach <run>` ties your prompt to a run. A finished run prints `<name> has ended` and does not attach. While attached, a plain line goes to the run: a nudge when it is `running`, an answer otherwise. The hook prints `→ <run>` for each line sent. `/approve` approves, `/cancel` prints `cancelled <run>`, and other `/` commands go to Claude as usual. Start a line with a backslash to send it to Claude instead; the first character is dropped.
+
+`>> text` nudges the current run: the attached one, or your newest running run. `>>name text` targets a named run when the first word is a run you can see.
+
+![An attached prompt: a line typed after >> and the arrow that confirms it was sent.](../../../assets/screens/attach-nudge.png)
+
+*The arrow `→ <run>` confirms the nudge reached the run.*
+
+## Example: steer a run
+
+<Steps>
+
+1. **You look.**
+
+   ```text
+   you        /superlite:runs
+   hook       pat/login_fix  running  claude
+   ```
+
+2. **You attach and nudge.**
+
+   ```text
+   you        /superlite:attach login_fix
+   hook       attached login_fix
+   you        >> keep the old cookie name
+   hook       → login_fix
+   ```
+
+3. **You let go.**
+
+   ```text
+   you        /superlite:detach
+   hook       detached
+   ```
+
+</Steps>
+
+## Good to know
+
+- If the run ends while you are attached, your next line prints `<run> has ended; detached`.
+- If the run is no longer yours, for example after a give, it prints `<run> is no longer available to you; detached`.
+- Errors: `no run to nudge: attach one with /superlite:attach <run>`, `nothing to send: write the message after >>`, `nudge not sent: <error>`.
+- In a terminal you can use `superlite-cli cloud runs [--all]`, which prints `<name>  <status>`.
+- The status line shows `ATTACHED <run>`, a new notice, the first running run with its step, or the newest run's status.
+
+## Next
+
+- [Who owns a run, and giving it away](/superlite-cloud/use/ownership/)
+- [What the pane shows, event by event](/superlite-cloud/run/live-events/)

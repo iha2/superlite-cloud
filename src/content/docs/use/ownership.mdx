@@ -1,0 +1,80 @@
+---
+title: Who owns a run
+description: Each run has one owner. Only the owner or an admin sees it, and you can give a run to another member.
+sidebar:
+  order: 4
+---
+
+import { Steps } from "@astrojs/starlight/components";
+
+:::tip[TL;DR]
+A run belongs to one member. Everyone else gets `not found`. Admins see every run. Use `/superlite:give <run> <email>` to hand a run to a teammate.
+:::
+
+```mermaid
+sequenceDiagram
+  actor You
+  participant CLI as Client
+  participant S as Server
+  You->>CLI: any action on a run
+  CLI->>S: request with your token
+  S->>S: token gives member and role
+  alt you own the run, or you are admin
+    S-->>CLI: the run, action allowed
+  else anyone else
+    S-->>CLI: 404 not found
+  end
+```
+
+## How it works
+
+A member has a handle and an email. A handle is lowercase `a-z`, `0-9` and `-`, and it is unique across all workspaces. An email must look like `x@y.z` and is unique too. A member is an `admin` or a `member`, and every token carries that role.
+
+Every run has one owner. Before the server does anything on a run, it checks the token: the owner and admins pass. Anyone else gets `not found` with HTTP 404, the same answer as for a run that does not exist. So a member cannot tell that another member's run exists. This check covers watch, nudge, attach, approve, cancel, give and reading the task.
+
+You name a run three ways: its name (your newest run of that name, a live one first), `handle/name` for another owner's run, or a task id starting with `t_`. An admin sees other owners' runs as `<owner>.<name>` in the entry names.
+
+## Give a run away
+
+`/superlite:give <run> <email>` moves the run to another member. The target must be an unlocked member of your workspace; otherwise you get `no such member`. Giving a run to its current owner changes nothing.
+
+In one step the server changes the owner, records a `given` event, and leaves a notice for the new owner. If the new owner's workspace and repo already hold a live run with that name, the name gets a number suffix.
+
+![The give command and its answer.](../../../assets/screens/give-run.png)
+
+*The giver sees `<name> given to <handle> (<email>)`.*
+
+## Example: hand a run to a teammate
+
+<Steps>
+
+1. **Chris gives the run.**
+
+   ```text
+   chris      /superlite:give login_fix pat@example.com
+   hook       login_fix given to pat (pat@example.com)
+   ```
+
+2. **Pat sees a notice.** The status line shows:
+
+   ```text
+   new: given by chris to pat (pat@example.com)
+   ```
+
+   In `/superlite:runs` the run carries `new · given by chris (…)`. The notice clears when Pat lists runs, watches, attaches or nudges it.
+
+3. **Chris loses access.** A line typed while attached prints `login_fix is no longer available to you; detached`.
+
+</Steps>
+
+## Good to know
+
+- If two gives race, the loser gets `not found`, because it no longer owns the run.
+- Locking a member deletes their tokens, sessions and invites. They cannot receive a run, and their open stream closes.
+- A new member signs in on the server page with an invite code from `slcloud invite <handle>`. A code lasts 7 days.
+- Admins can list, watch, nudge, approve, cancel and give every run in the workspace.
+
+## Next
+
+- [The life of a run](/superlite-cloud/run/lifecycle/)
+- [Server security](/superlite-cloud/server/security/)

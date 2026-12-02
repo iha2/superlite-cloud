@@ -1,0 +1,82 @@
+---
+title: Server commands
+description: The slcloud commands you run to set up and look after the server.
+sidebar:
+  order: 1
+---
+
+import { Steps } from "@astrojs/starlight/components";
+
+:::tip[TL;DR]
+You run `slcloud init` once inside the server container, then use `token create`, `invite`, `key set` and `connect` to add people, keys and agents. `serve` and `worker` are what Compose starts for you.
+:::
+
+```mermaid
+flowchart LR
+  I["slcloud init"] --> K["slcloud key set"]
+  K --> T["slcloud token create / invite"]
+  T --> C["slcloud connect"]
+  C --> Y["You: run it in your agent"]
+  S["slcloud serve + worker"] -. Compose starts these .-> I
+```
+
+## How it works
+
+`slcloud` is one program with two kinds of commands. Admin commands (`init`, `token`, `member`, `invite`, `backup`, `restore`) open the database in the data folder, so you run them where that folder is, for example `docker compose exec server slcloud init`. Client commands (`key set`, `connect`, `sync`) call the server over REST, so they need `SLCLOUD_URL` and `SLCLOUD_TOKEN`. Without both, they stop with `set SLCLOUD_URL and SLCLOUD_TOKEN`.
+
+| Command | What it does |
+|---|---|
+| `slcloud init [name] [--member <handle>]` | Creates a workspace (default name `team`) and its admin member. Prints `token:` and `invite:`. Without `--member` the handle is `<name>-admin`. |
+| `slcloud token create <workspace> <role> --member <handle> [--email <email>]` | Prints a new token. The role is `admin` or `member`. A new handle needs `--email`. |
+| `slcloud member list` | Prints handle, email and role for each member. |
+| `slcloud member rename`, `email`, `role` | Changes one member. Add `--workspace` when more than one workspace exists. |
+| `slcloud invite <handle> [--email <email>]` | Prints an invite code. It lasts 7 days. |
+| `slcloud key set <provider>` | Reads a provider key from stdin and stores it if the provider accepts it. |
+| `slcloud connect <agent>` | Prints the command that connects an agent: `claude`, `codex`, `gemini` or `cursor`. |
+| `slcloud sync` | Sends new learning rows. It keeps an offset per server URL. |
+| `slcloud backup FILE`, `slcloud restore FILE` | See [Back up and restore](/superlite-cloud/server/backup/). |
+| `slcloud serve`, `slcloud worker` | Run the server on port 8787, or the worker loop. |
+
+The full table with every flag lives in [the CLI reference](/superlite-cloud/reference/cli/).
+
+## Example: set up a team
+
+<Steps>
+
+1. Create the workspace. The token is shown once, so save it.
+
+   ```text
+   you        docker compose exec server slcloud init
+   slcloud    prints token: and invite:
+   ```
+
+2. Store the provider key. It stays out of your shell history because it comes from stdin.
+
+   ```sh
+   export SLCLOUD_URL=http://localhost:8787
+   export SLCLOUD_TOKEN=slc_…
+   slcloud key set anthropic
+   ```
+
+3. Add a teammate, then connect your agent.
+
+   ```sh
+   slcloud token create team member --member pat --email pat@example.com
+   slcloud invite pat
+   slcloud connect claude
+   ```
+
+</Steps>
+
+A rejected key is never stored. You see `anthropic key rejected by provider; nothing stored`. A stored key prints only its last 4 characters: `anthropic key ending <last4> stored; works: True`.
+
+## Good to know
+
+- `token create` for an existing handle must use that member's role, or it refuses.
+- Errors print the exception type only, never a secret.
+- `restore` is refused while the server or worker runs.
+
+## Next
+
+- [Settings](/superlite-cloud/server/configuration/) for what goes in `.env`.
+- [Security](/superlite-cloud/server/security/) before you expose the server.
