@@ -20,6 +20,7 @@ dist/
 work/
 
 # superlite: dependency, build and cache folders
+.superlite/sandboxes/
 node_modules/
 coverage/
 docs-site/node_modules/
