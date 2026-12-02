@@ -1,6 +1,9 @@
+import json
+
 import pytest
 
 from slcloud.capture import Capture
+from slcloud.drivers.claude import ClaudeDriver
 
 
 def make(secrets=(), t=None):
@@ -311,3 +314,78 @@ def test_agent_keeps_ints_and_none():
             "task": "T7", "state": "done", "tokens": 17875})
     assert ev[0][2]["tokens"] == 17875 and isinstance(ev[0][2]["tokens"], int)
     assert ev[0][2]["parent"] is None
+
+
+@pytest.mark.parametrize("first_kind", ["thinking", "text"])
+def test_claude_agent_update_does_not_expose_split_secret(first_kind):
+    c, ev, _ = make(["zzsecretvalue123"])
+    driver = ClaudeDriver(lambda _: None)
+    start = {"type": "system", "subtype": "task_started", "tool_use_id": "agent1"}
+    first = {"type": "assistant", "parent_tool_use_id": "agent1",
+             "message": {"id": "msg1", "usage": {"input_tokens": 1},
+                         "content": [{"type": first_kind, first_kind: "key zzsecret"}]}}
+    second = {"type": "assistant", "parent_tool_use_id": "agent1",
+              "message": {"id": "msg1", "usage": {"input_tokens": 1},
+                          "content": [{"type": "text", "text": "value123 end"}]}}
+    for event in driver.events(json.dumps(start)):
+        c.feed(event)
+    for event in driver.events(json.dumps(first)):
+        c.feed(event)
+    assert [e[1] for e in ev] == ["agent"]
+    for event in driver.events(json.dumps(second)):
+        c.feed(event)
+    assert [(e[1], e[2].get("text")) for e in ev] == [
+        ("agent", None), (first_kind, "key ***"), ("agent", None), ("text", "*** end")]
+    assert [e[2]["step"] for e in ev] == [1, 2, 3, 4]
+    c.flush()
+    assert len(ev) == 4
+
+
+def test_pending_agent_events_follow_resolved_prefix_and_flush_in_order():
+    c, ev, _ = make(["zzsecretvalue123"])
+    c.feed({"kind": "text", "text": "Plan A"})
+    c.feed({"kind": "agent", "task": "zzsecretvalue123", "state": "update"})
+    c.feed({"kind": "agent", "state": "done"})
+    c.feed({"kind": "thinking", "text": "Next A"})
+    assert [e[1] for e in ev] == ["text", "agent", "agent"]
+    assert ev[1][2]["task"] == "***e123"
+    c.flush()
+    assert [e[1] for e in ev] == ["text", "agent", "agent", "thinking"]
+    assert [e[2]["step"] for e in ev] == [1, 2, 3, 4]
+
+
+def test_flush_emits_held_text_before_queued_agent():
+    c, ev, _ = make()
+    c.feed({"kind": "text", "text": "Plan A"})
+    c.feed({"kind": "agent", "state": "update"})
+    assert ev == []
+    c.flush()
+    assert [e[1] for e in ev] == ["text", "agent"]
+    assert [e[2]["step"] for e in ev] == [1, 2]
+    c.flush()
+    assert len(ev) == 2
+
+
+def test_crossing_secret_stays_masked_with_agent_before_held_tail():
+    c, ev, _ = make(["zzsecretvalue123"])
+    c.feed({"kind": "text", "text": "key zzsecret"})
+    c.feed({"kind": "agent", "state": "update"})
+    c.feed({"kind": "thinking", "text": "value123 end A"})
+    assert ev == []
+    c.feed({"kind": "text", "text": "Next A"})
+    assert [(e[1], e[2].get("text")) for e in ev] == [
+        ("text", "key ***"), ("agent", None), ("thinking", "*** end A")]
+    c.flush()
+    assert ev[-1][2]["text"] == "Next A"
+    assert [e[2]["step"] for e in ev] == [1, 2, 3, 4]
+
+
+@pytest.mark.parametrize("kind", ["tool", "file", "status"])
+def test_non_agent_event_flushes_pending_agent_in_order(kind):
+    c, ev, _ = make()
+    c.feed({"kind": "thinking", "text": "Plan A"})
+    c.feed({"kind": "agent", "state": "update"})
+    assert ev == []
+    c.feed({"kind": kind})
+    assert [e[1] for e in ev] == ["thinking", "agent", kind]
+    assert [e[2]["step"] for e in ev] == [1, 2, 3]
