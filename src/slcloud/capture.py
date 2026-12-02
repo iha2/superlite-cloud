@@ -17,7 +17,7 @@ def rel(path):
     if isinstance(path, str) and path.startswith(SANDBOX_ROOT) and len(path) > len(SANDBOX_ROOT):
         return path[len(SANDBOX_ROOT):]
     return path
-_KINDS = {"text", "thinking", "tool", "file", "status"}
+_KINDS = {"text", "thinking", "tool", "file", "status", "agent"}
 _TEXTY = ("text", "thinking")
 # A trailing key that may still grow, or a trailing start of a key marker.
 _OPEN_KEY = re.compile(r"\b(?:sk-|key-|AIza|ghp_)[A-Za-z0-9_\-]*\Z")
@@ -30,7 +30,7 @@ class Capture:
         self.task_id, self.add_event = task_id, add_event
         self.secrets, self.clock, self.min_gap = list(secrets), clock, min_gap
         self.step = 0
-        self._pending: list[tuple[str, str]] = []
+        self._pending: list[tuple[str, str | dict]] = []
 
     def _held(self, data: str) -> int:
         """Length of the tail of data that could still grow into a secret."""
@@ -83,12 +83,13 @@ class Capture:
         if not self._pending:
             return
         pending = self._pending
-        joined = "".join(raw for _, raw in pending)
+        joined = "".join(raw for kind, raw in pending if kind in _TEXTY)
         merged = self._spans(joined)
         boundaries, offset = [], 0
-        for _, raw in pending[:-1]:
-            offset += len(raw)
-            boundaries.append(offset)
+        for kind, raw in pending[:-1]:
+            if kind in _TEXTY:
+                offset += len(raw)
+                boundaries.append(offset)
         crossing = [(start, end) for start, end in merged
                     if any(start < boundary < end for boundary in boundaries)]
 
@@ -96,6 +97,9 @@ class Capture:
         count = len(pending) if count is None else count
         self._pending = pending[count:]
         for kind, raw in pending[:count]:
+            if kind == "agent":
+                self._emit(kind, raw)
+                continue
             end = offset + len(raw)
             pieces, cursor = [], offset
             for start, stop in crossing:
@@ -112,7 +116,7 @@ class Capture:
             return
         if kind in _TEXTY:
             self._pending.append((kind, str(event.get("text", ""))))
-            joined = "".join(raw for _, raw in self._pending)
+            joined = "".join(raw for pending_kind, raw in self._pending if pending_kind in _TEXTY)
             held = self._held(joined)
             if not held:
                 self._flush_pending()
@@ -120,8 +124,9 @@ class Capture:
                 limit = len(joined) - held
                 spans = self._spans(joined)
                 offset, count = 0, 0
-                for i, (_, raw) in enumerate(self._pending):
-                    offset += len(raw)
+                for i, (pending_kind, raw) in enumerate(self._pending):
+                    if pending_kind in _TEXTY:
+                        offset += len(raw)
                     if 0 < offset <= limit and not any(
                         start < offset < end for start, end in spans
                     ):
@@ -129,9 +134,12 @@ class Capture:
                 if count:
                     self._flush_pending(count)
             return
-        self._flush_pending()
         data = {k: self._clean(rel(v) if k in ("target", "path") else v, 500)
                 for k, v in event.items() if k != "kind"}
+        if kind == "agent" and self._pending:
+            self._pending.append((kind, data))
+            return
+        self._flush_pending()
         self._emit(kind, data)
 
     def flush(self) -> None:
