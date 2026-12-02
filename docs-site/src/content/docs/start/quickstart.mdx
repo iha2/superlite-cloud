@@ -8,7 +8,7 @@ sidebar:
 import { Steps } from "@astrojs/starlight/components";
 
 :::tip[TL;DR]
-With the server running, export the URL and token, store a provider key, connect Claude, log in with `superlite-cli cloud login`, then say "run this in the cloud". Approve the plan and fetch the branch.
+With the server running, export the URL and token, store a provider key, connect Claude, log in with `superlite-cli cloud login`, then say "run this in the cloud". If the agent stops with a plan, approve it, then fetch the branch.
 :::
 
 ```mermaid
@@ -18,7 +18,7 @@ flowchart LR
   B --> C["slcloud connect claude"]
   C --> D["superlite-cli cloud login"]
   D --> E["Ask for a cloud run"]
-  E --> F{"You approve the plan"}
+  E --> F{"Plan to approve?"}
   F --> G(["Branch on origin"])
 ```
 
@@ -68,8 +68,8 @@ To add a teammate, create a token with `slcloud token create <workspace> <role> 
 ```text
 you        Run this in the cloud: fix the login redirect
 claude     calls submit_task; the run starts queued
-server     a worker claims it; the agent writes a plan and waits
-you        approve
+server     a worker claims it and the agent starts (it may stop with a plan and wait)
+you        approve, if it waited
 agent      builds in its sandbox and the server pushes the branch
 ```
 
@@ -77,11 +77,11 @@ agent      builds in its sandbox and the server pushes the branch
 
 *Claude submits the task. The server answers with the run and its status.*
 
-The plan ends with the line `Reply approve to start`. Answer `approve` and the run goes on. Until you answer, it waits. When the run ends, its branch is pushed to origin. If the push fails, you get a bundle and the command to fetch it.
+The agent may stop with a plan that ends with the line `Reply approve to start`. Then the run waits until you answer `approve`. A small task can go straight from running to done with no plan step. When the run ends, its branch is pushed to origin. If the push fails, you get a bundle and the command to fetch it.
 
 ## Good to know
 
-- Only an approved run builds. A run that is not waiting for you cannot be approved.
+- A run that stopped with a plan builds only after you approve. A run that is not waiting for you cannot be approved.
 - You do not need the master key on the client. It stays on the server.
 - To see your runs, type `/superlite:runs`. The [Using it](/superlite-cloud/use/asking/) pages cover watching and steering.
 

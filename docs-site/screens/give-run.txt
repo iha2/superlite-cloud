@@ -1,0 +1,7 @@
+title: Claude Code · ~/demo
+ins: 1
+mark: 2
+words: given to
+---
+> /superlite:give login_fix tester@example.test
+login_fix given to tester (tester@example.test)

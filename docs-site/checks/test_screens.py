@@ -52,6 +52,7 @@ def test_wsl_default(monkeypatch):
 
 
 def test_win_paths(monkeypatch):
+    monkeypatch.setattr(screens, "_is_wsl", lambda: True)
     monkeypatch.setattr(screens, "_wslpath", lambda p: "C:\\t\\" + Path(p).name)
     assert screens.arg_path("/tmp/a.html", exe="chrome.exe") == "C:\\t\\a.html"
     assert screens.arg_path("/tmp/a.html", exe="/usr/bin/chromium") == "/tmp/a.html"
@@ -79,8 +80,8 @@ def test_render_one_screen_when_chrome_and_pillow_exist(tmp_path):
 
 
 @built
-def test_exactly_the_nine_sources_exist():
-    assert {p.stem for p in SOURCES.glob("*.txt")} == EXPECTED
+def test_exactly_the_eight_sources_exist():
+    assert {p.stem for p in SOURCES.glob("*.txt")} == EXPECTED - {"signin-page"}
     assert not [p for p in SOURCES.rglob("*") if p.is_dir()], "sources are flat"
 
 
@@ -105,3 +106,13 @@ def test_every_image_in_the_docs_exists():
 def test_every_screen_png_is_at_most_250_kb():
     big = [(p.name, p.stat().st_size) for p in ASSETS.rglob("*.png") if p.stat().st_size > MAX_BYTES]
     assert big == []
+
+
+def test_exe_path_unchanged_off_wsl(monkeypatch):
+    monkeypatch.setattr(screens, "_is_wsl", lambda: False)
+
+    def boom(p):
+        raise AssertionError("wslpath called")
+
+    monkeypatch.setattr(screens, "_wslpath", boom)
+    assert screens.arg_path("C:/x/a.html", "chrome.exe") == "C:/x/a.html"

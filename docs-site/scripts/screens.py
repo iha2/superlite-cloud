@@ -3,7 +3,7 @@
     python3 scripts/screens.py render            # screens/*.txt -> src/assets/screens/*.png
     python3 scripts/screens.py render slcloud-init # just one
 
-Run from site/. Needs Google Chrome (CHROME=<path> to override) and Pillow.
+Run from docs-site/. Needs Google Chrome (CHROME=<path> to override) and Pillow.
 Screens are real output captured from a real run, not typed up. Ordinary terminal
 output stays in the pages as text frames; a screen is only for a moment worth seeing.
 A screen source is a small header, a `---` line, then the lines exactly as the terminal showed them:
@@ -65,7 +65,7 @@ def _wslpath(p: str) -> str:
 
 def arg_path(path: str, exe: str) -> str:
     """A .exe Chrome (Windows) needs Windows paths; anything else takes the path as is."""
-    return _wslpath(path) if exe.lower().endswith(".exe") else str(path)
+    return _wslpath(path) if _is_wsl() and exe.lower().endswith(".exe") else str(path)
 
 COLS = 92          # wrap width in characters
 CHAR_W = 8.43      # SF Mono at 14px

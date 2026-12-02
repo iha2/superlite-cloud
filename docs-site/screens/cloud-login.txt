@@ -1,0 +1,7 @@
+title: Terminal · ~/app
+ins: 1
+mark: 2
+words: logged in as
+---
+$ superlite-cli cloud login --url http://localhost:8787 --token slc_…
+logged in as chris (chris@example.com)

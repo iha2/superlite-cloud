@@ -42,7 +42,7 @@ Only facts with a source. Server paths are repo-root relative (`src/slcloud/...`
 
 ## Commands
 
-- `/superlite:runs [all]`: prints one line per run, `<owner>/<name>  <status>  <agent>`, plus a mark: `new · given by <who>` for an unread handed-over run. With no runs it prints `no runs`. (src: plugin:skills/swarm/scripts/cloud_hook.py:208-220; plugin:skills/swarm/scripts/cloud.py:77-82)
+- `/superlite:runs [all]`: prints one line per run, `<owner>/<name>  <status>  <agent>` (`<owner>` is the owner's member id such as `m_e278244f`, not the handle), plus a mark: `new · given by <who>` for an unread handed-over run. With no runs it prints `no runs`. (src: plugin:skills/swarm/scripts/cloud_hook.py:208-220; plugin:skills/swarm/scripts/cloud.py:77-82)
 - The terminal form `superlite-cli cloud runs [--all]` prints `<name>  <status>` plus the same mark. (src: plugin:skills/swarm/scripts/cloud.py:108-111)
 - `all` (or `--all`) calls `GET /api/tasks?all=1`, which is admin only (`403 admin only`); without it only your own runs come back, newest first. (src: src/slcloud/api.py:79-86, 53; src/slcloud/engine.py:142-147)
 - `/superlite:watch <run>`: with `HERDR_ENV=1` it splits a pane to the right and prints `watching <run> in a pane on the right`; otherwise it prints `run this in another terminal: bash <cli> cloud watch <run>`. With no run it prints `usage: /superlite:watch <run>`. (src: plugin:skills/swarm/scripts/cloud_hook.py:228-240)

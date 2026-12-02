@@ -1,0 +1,14 @@
+title: Terminal · ~/demo
+ins: 1,3,6
+mark: 2
+words: superlite/sessions/login-fix
+---
+$ git fetch origin superlite/sessions/login-fix
+ * branch            superlite/sessions/login-fix -> FETCH_HEAD
+$ git log --oneline -2 FETCH_HEAD
+e7348e6 superlite: login_fix
+e8b2e12 add login redirect
+$ git diff --stat main FETCH_HEAD
+ login.py      | 16 +++++++++++++---
+ test_login.py |  8 ++++++++
+ 2 files changed, 21 insertions(+), 3 deletions(-)
