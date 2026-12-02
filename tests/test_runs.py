@@ -220,3 +220,26 @@ def test_t_prefixed_name_resolves_by_name(env):
         runs.get_run(st, who["pat"], "t_fix")
     with pytest.raises(NotFound):
         runs.get_run(st, who["chris"], "t_nothing")
+
+
+def test_doing_agent():
+    assert runs._doing("agent", {"type": "implementer", "task": "T7 · panel"}) == "implementer: T7 · panel"
+    assert runs._doing("agent", {}) is None
+
+
+def test_live_runs_agent_update(env):
+    st, eng, ids, who = env
+    t = sub(eng, ids["chris"])
+    eng.add_event(t.id, "agent", {"step": 1, "id": "a", "state": "start",
+                                  "type": "implementer", "task": "T7 · panel"})
+    eng.add_event(t.id, "agent", {"step": 2, "id": "a", "state": "update",
+                                  "type": "implementer", "task": "T7 · panel", "tokens": 10})
+    row = runs.live_runs(st, who["chris"])[0]
+    assert row["step"] == 2 and row["doing"] == "implementer: T7 · panel"
+    eng.add_event(t.id, "agent", {"step": 3, "id": "a", "state": "update", "tokens": 20})
+    row = runs.live_runs(st, who["chris"])[0]
+    assert row["step"] == 3 and row["doing"] == "implementer: T7 · panel"
+    eng.add_event(t.id, "tool", {"step": 4, "tool": "Read", "target": "a.py"})
+    eng.add_event(t.id, "agent", {"step": 5, "id": "a", "state": "update", "tokens": 30})
+    row = runs.live_runs(st, who["chris"])[0]
+    assert row["step"] == 5 and row["doing"] == "Read a.py"
