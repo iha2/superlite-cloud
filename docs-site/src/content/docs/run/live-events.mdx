@@ -1,0 +1,86 @@
+---
+title: Live events
+description: A run streams short, masked events that you can watch from your own session and replay later.
+sidebar:
+  order: 5
+---
+
+:::tip[TL;DR]
+While a run works, the server records short events: status changes, steps, nudges, renames, results. You watch them live, resume after a drop, and replay a finished run from the start.
+:::
+
+```mermaid
+sequenceDiagram
+  actor You
+  participant W as watch pane
+  participant S as server
+  participant K as worker
+  K->>S: step events (text, tool, file)
+  You->>W: >> run the tests first
+  W->>S: nudge
+  S->>K: nudge queued, then delivered
+  K->>S: nudge event
+  S-->>W: stream, one frame per event
+  K->>S: status done
+  S-->>W: last frame, stream ends
+```
+
+## How it works
+
+Every event has an id, a kind and a JSON body. The worker turns agent output into short events as it arrives. The stream is Server-Sent Events: one frame per event, `id`, `event` (the kind) and `data`, with the run's name first in `data`. After 15 quiet seconds the server sends a `: keep-alive` comment.
+
+| Kind | Body |
+|---|---|
+| `status` | `to`: the new status |
+| `text`, `tool`, `file` | a running `step` number and the content |
+| `result` | `text` |
+| `nudge` | `by`, `text` |
+| `notice` | `text` |
+| `rename` | `from`, `to`, `why` |
+| `handback` | `text` |
+| `given` | `from`, `to`, `to_email`, `name` |
+
+Steps count 1, 2, 3 and so on. Text is cut to 200 characters, other fields to 500, and paths under `/work/` show relative, so `/work/api.py` reads `api.py`. Text is throttled to one event per quarter second and held back while its tail could be the start of a secret.
+
+### Resume and replay
+
+A client reconnects with the last event id, in the `Last-Event-ID` header or the `after` value. The watch command does this on its own, waiting longer after each failure and giving up after 8 retries. Start from `0` and a finished run replays whole.
+
+The stream ends after the first terminal status once the remaining events are sent. It also ends if your member is locked or removed, or the run stops being visible to you. You can read the same events as a list from `/api/tasks/<run>/events`.
+
+### What the watch pane prints
+
+The pane prints only some kinds: nudges, renames, gives, status changes and results. It does not print `text`, `tool`, `file`, `notice` or `handback` events. See [the commands](/superlite-cloud/use/commands/).
+
+## Example: a plan run, in order
+
+```text frame="terminal" title="watch pane"
+login_fix queued
+login_fix running
+result: ... Reply approve to start ...
+login_fix waiting
+```
+
+You type `/approve`. The pane continues:
+
+```text frame="terminal" title="watch pane"
+login_fix queued
+login_fix running
+nudge from chris: run the tests first
+result: ...
+login_fix done
+```
+
+Behind the pane the full order is: `status queued`, `status running`, steps, `result` (the plan), `status waiting`. After approval: `status queued`, `status running`, steps, `handback`, `result`, `status done`.
+
+## Good to know
+
+- **Nudges.** A nudge is `queued`, then `delivered` (a `nudge` event appears) or `unsupported`. If the agent cannot take nudges, a `notice` says `nudges are off`.
+- **Ended runs.** Nudging a finished run is refused: `<name> has ended`. Empty text is `text required`.
+- **Nothing after cancel.** Once a run is `cancelled`, no event is added.
+- **Pinned.** The stream follows the run by id, so a rename or a give does not move it.
+
+## Next
+
+- [The life of a run](/superlite-cloud/run/lifecycle/): the statuses behind the `status` events.
+- [Ownership](/superlite-cloud/use/ownership/): who may watch and nudge.

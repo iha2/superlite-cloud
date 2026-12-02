@@ -1,0 +1,9 @@
+title: Claude Code · ~/demo
+ins: 1
+mark: 2-3
+words: submit_task|queued
+---
+> Run this in the cloud: fix the login redirect
+slcloud - submit_task (repo: "file:///…/repos/demo", prompt: "Fix the login redirect.")
+{"task_id": "t_85d03b4c1c4b", "status": "queued"}
+The cloud run t_85d03b4c1c4b is queued; it will draft a plan first and wait for your approval before making changes.

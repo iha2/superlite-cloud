@@ -1,0 +1,59 @@
+---
+title: Serve over HTTPS
+description: Turn on the optional Caddy service so people reach the server over https.
+sidebar:
+  order: 5
+---
+
+import { Steps } from "@astrojs/starlight/components";
+
+:::tip[TL;DR]
+Set `SLCLOUD_DOMAIN` and an `https://` `SLCLOUD_URL` in `.env`, then start Compose with `--profile https`. Caddy sits in front of the server on ports 80 and 443.
+:::
+
+```mermaid
+flowchart LR
+  B["Browser or agent"] -- "443" --> C["caddy"]
+  C -- "reverse_proxy" --> S["server:8787"]
+  S --- L["127.0.0.1:8787 only"]
+```
+
+## How it works
+
+By default the server port is published on `127.0.0.1:8787` only, so nothing outside the machine can reach it. The `caddy` service is the public front door. It is a `caddy:2` container in the `https` profile, so it does not start unless you ask for it.
+
+The whole `Caddyfile` is one site block: the host name from `SLCLOUD_DOMAIN`, forwarding to `server:8787`. Caddy keeps its data and config in the `caddy-data` and `caddy-config` volumes.
+
+`SLCLOUD_URL` matters too. The web pages refuse a form post unless its `Origin` matches `SLCLOUD_URL`. The session cookie `sid` is HttpOnly, SameSite=Strict and lasts 12 hours. It gets the Secure flag when `SLCLOUD_URL` starts with `https://`.
+
+## Example: put the server on a domain
+
+<Steps>
+
+1. Point a DNS name at the machine, then edit `.env`.
+
+   ```sh
+   SLCLOUD_DOMAIN=slcloud.example.com
+   SLCLOUD_URL=https://slcloud.example.com
+   ```
+
+2. Start Compose with the profile.
+
+   ```sh
+   docker compose --profile https up -d
+   ```
+
+3. Open the sign-in page at your domain and connect agents with the new URL.
+
+</Steps>
+
+## Good to know
+
+- `SLCLOUD_DOMAIN` is used only by the https profile. Leave it empty otherwise.
+- After you change `SLCLOUD_URL`, run `slcloud connect` again so agents get the new address.
+- The repo does not describe certificate handling beyond the Caddy service. Do not assume more.
+
+## Next
+
+- [Security](/superlite-cloud/server/security/) for the rest of the hardening list.
+- [Settings](/superlite-cloud/server/configuration/) for every variable.

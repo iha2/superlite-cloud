@@ -1,0 +1,13 @@
+title: Claude Code · ~/demo
+ins: 1,3,5,7
+mark: 4,6
+words: →
+---
+> /superlite:attach logout_add
+attached logout_add
+> >> keep the redirect inside the site
+→ logout_add
+> /approve
+→ logout_add
+> /superlite:detach
+detached

@@ -21,6 +21,10 @@ work/
 
 # superlite: dependency, build and cache folders
 .superlite/sandboxes/
-
-# superlite: dependency, build and cache folders
 .claude/
+node_modules/
+coverage/
+docs-site/node_modules/
+docs-site/dist/
+docs-site/.astro/
+docs-site/_main/
