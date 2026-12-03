@@ -82,6 +82,37 @@ def test_not_waiting_error(env):
     assert calls["write"] == []
 
 
+def test_question_wait_rejects_files(env):
+    st, eng, t, tools, who, chris, calls, settings = env
+    eng.respond("w_ab12", t.id, "answer")
+    eng.transition(t.id, "running")
+    eng.transition(t.id, "waiting", waiting_on="question")
+    err = {"error": "files are unavailable while waiting for an answer"}
+    assert tools["list_files"](ref=t.id) == err
+    assert tools["read_file"](ref=t.id, path="README.md") == err
+    assert tools["write_file"](ref=t.id, path="README.md", text="x") == err
+    assert calls["write"] == []
+
+
+def test_get_question_latest_and_cleared(env):
+    st, eng, t, tools, who, chris, calls, settings = env
+    eng.respond("w_ab12", t.id, "changes")
+    eng.transition(t.id, "running")
+    eng.add_event(t.id, "question", {"text": "first"})
+    eng.add_event(t.id, "question", {"text": "second"})
+    eng.transition(t.id, "waiting", waiting_on="question")
+    assert tools["get_question"](task_id=t.id) == {"question": "second"}
+    eng.cancel("w_ab12", t.id)
+    assert tools["get_question"](task_id=t.id) == {"question": None}
+
+
+@pytest.mark.parametrize("agent", ["codex", "gemini", "cursor"])
+def test_submit_human_unsupported(env, agent):
+    st, eng, t, tools, who, chris, calls, settings = env
+    assert tools["submit_task"](repo="r", prompt="p", agent=agent, orchestrator="human") == {
+        "error": "human orchestration requires claude"}
+
+
 def test_path_escape_error(env):
     st, eng, t, tools, who, chris, calls, settings = env
     assert tools["write_file"](ref="login_fix", path="../x", text="x") == {"error": "bad path"}

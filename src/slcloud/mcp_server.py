@@ -40,9 +40,13 @@ def tools(engine, store, settings, whoami) -> dict:
         return whoami().workspace
 
     @guard
-    def submit_task(repo: str, prompt: str, agent: str = "claude", base: str = "HEAD"):
-        """Queue a task: the agent plans first and waits for approval."""
-        t = engine.submit(ws(), repo, prompt, agent, base, owner=whoami().member).public()
+    def submit_task(repo: str, prompt: str, agent: str = "claude", base: str = "HEAD",
+                    orchestrator: str = "ai"):
+        """Queue a task: the agent plans first and waits for approval.
+
+        orchestrator "human" makes the run stop on questions and the plan until you reply."""
+        t = engine.submit(ws(), repo, prompt, agent, base, owner=whoami().member,
+                          orchestrator=orchestrator).public()
         return {"task_id": t["id"], "status": t["status"]}
 
     @guard
@@ -54,6 +58,16 @@ def tools(engine, store, settings, whoami) -> dict:
     def list_tasks():
         """List your runs, newest first."""
         return list_runs()
+
+    @guard
+    def get_question(task_id: str):
+        """Return the current masked question for a task waiting for an answer."""
+        t = runs.get_run(store, whoami(), task_id)
+        rows = store.query(
+            "SELECT e.data FROM events e JOIN tasks t ON t.id=e.task "
+            "WHERE t.id=? AND t.status='waiting' AND t.waiting_on='question' AND e.kind='question' "
+            "ORDER BY e.id DESC LIMIT 1", (t.id,))
+        return {"question": json.loads(rows[0]["data"]).get("text") if rows else None}
 
     @guard
     def respond(task_id: str, answer: str):
@@ -110,6 +124,8 @@ def tools(engine, store, settings, whoami) -> dict:
         task = runs.get_run(store, whoami(), ref)
         if task.status != "waiting":
             return None, None, {"error": f"run is {task.status}, not waiting"}
+        if task.waiting_on == "question":
+            return None, None, {"error": "files are unavailable while waiting for an answer"}
         row = filestore.get(store, task.id)
         if row is None or row["state"] != "ready":
             return None, None, {"error": "files not published yet"}
@@ -148,7 +164,7 @@ def tools(engine, store, settings, whoami) -> dict:
             record=lambda s, names: filestore.set_edits(store, task.id, s, names))
         return {"sha": sha, "files": changed}
 
-    fns = (submit_task, get_task, list_tasks, respond, cancel_task, fetch_command, team_lessons,
+    fns = (submit_task, get_task, list_tasks, get_question, respond, cancel_task, fetch_command, team_lessons,
            list_runs, give_run, status, list_files, read_file, write_file)
     return {f.__name__: f for f in fns}
 

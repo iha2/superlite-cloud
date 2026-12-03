@@ -40,6 +40,8 @@ def make_files_router(store, engine, whoami, settings) -> APIRouter:
         task = runs.get_run(store, whoami(), ref)
         if task.status != "waiting":
             raise BadTransition(f"run is {task.status}, not waiting")
+        if task.waiting_on == "question":
+            raise BadTransition("files are unavailable while waiting for an answer")
         return task
 
     def ready_row(task):

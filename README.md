@@ -46,6 +46,10 @@ The settings are `SUPERLITE_CLOUD_URL` and `SUPERLITE_CLOUD_TOKEN`. The token is
 | **Hand it over** | "Give login_fix to pat@example.com" | The run keeps going and Pat becomes its owner. Pat's status line shows `new: login_fix from chris` |
 | **Get the result** | (nothing, it arrives) | When the run ends, its branch is pushed to origin. If the push fails, you get a bundle and the command to fetch it |
 
+MCP callers can submit a Claude run with `orchestrator="human"`. When `get_task` reports
+`waiting_on="question"`, use `get_question(task_id)` to read the masked question and `respond` to answer it.
+Files are available for publication and editing at plan waits, not question waits.
+
 ### Or use a command
 
 | Command | What it does |
