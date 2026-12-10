@@ -11,7 +11,7 @@ Every fact ends with `(src: path:line)`. Paths are relative to the repo root. Ea
 - The `slcloud` script is `slcloud.cli:main`; version 0.1.0; Python 3.12 or newer (src: pyproject.toml:7,9,26).
 - Server image: `python:3.12-slim-bookworm`, exposes 8787, runs `slcloud serve`. It serves the REST API, the setup page and the MCP app at `/mcp` (src: Dockerfile:1-2,18-19).
 - The `server` service publishes `127.0.0.1:8787:8787` only (loopback). It bind-mounts `SLCLOUD_DATA` at the same path on host, server and worker (src: compose.yaml:11-18,52).
-- Worker image pins the agent CLIs: claude 2.1.325, codex 0.169.0, gemini 0.68.0, cursor 2026.11.13-eacade1, superlite v4.2.0 (src: Dockerfile.worker:5-9).
+- Worker image pins the agent CLIs: claude 2.1.325, codex 0.169.0, gemini 0.68.0, cursor 2026.11.13-eacade1, superlite v4.4.0 (src: Dockerfile.worker:5-9).
 - The worker also mounts `SLCLOUD_WORK` at the same host path and `/var/run/docker.sock` (src: compose.yaml:55-57).
 - Dev install: `uv venv --python 3.12 && uv pip install -e '.[dev]'`; fast tests `.venv/bin/python -m pytest -q -m "not slow"` (src: README.md:182-188).
 - Client login on the user's machine: `superlite-cli cloud login`, which looks at `--url`/`--token`, project `.env`, `~/.superlite/.env`, then the clipboard (token only) (src: README.md:26-35).

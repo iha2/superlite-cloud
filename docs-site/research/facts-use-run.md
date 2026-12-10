@@ -1,6 +1,6 @@
 # Facts: using it, and how a run works
 
-Only facts with a source. Server paths are repo-root relative (`src/slcloud/...`). Client paths start with `plugin:` and mean the superlite plugin root (`$SUPERLITE`, v4.2.0), for example `plugin:skills/swarm/scripts/cloud.py:61`. The code wins over the README; where they differ the note says so. Sections map to pages.
+Only facts with a source. Server paths are repo-root relative (`src/slcloud/...`). Client paths start with `plugin:` and mean the superlite plugin root (`$SUPERLITE`, v4.4.0), for example `plugin:skills/swarm/scripts/cloud.py:61`. The code wins over the README; where they differ the note says so. Sections map to pages.
 
 ## Login
 
@@ -169,7 +169,7 @@ stateDiagram-v2
 - The agent's own state (`/root/.claude`, `/root/.codex`, `/root/.gemini`, `/root/.cursor`, `/root/.config/cursor`) is mounted from a folder beside the checkout, never inside it, so it is never committed. It is removed with the run directory. (src: src/slcloud/sandbox.py:221-262, 243-245)
 - Each step (the agent turn, creating the session, committing, renaming) is its own container named `slcloud-<12 hex>`, all sharing the run directory and state. NOTE: the README's "one container per run" is loose; the code comment says "per-turn containers of one run". (src: src/slcloud/sandbox.py:190-193, 221; src/slcloud/worker.py:89-104)
 - The Claude command is `claude -p --bare --plugin-dir /opt/superlite --output-format stream-json --verbose --permission-mode acceptEdits`. `--bare` skips hooks, plugin sync and project auto-discovery. (src: src/slcloud/adapters.py:88-90; SECURITY.md:13)
-- The worker image pins the agent CLIs (Claude 2.1.325, Codex 0.169.0, Gemini 0.68.0, Cursor 2026.11.13-eacade1) and the superlite plugin tag `v4.2.0` as build args. (src: Dockerfile.worker:24-29)
+- The worker image pins the agent CLIs (Claude 2.1.325, Codex 0.169.0, Gemini 0.68.0, Cursor 2026.11.13-eacade1) and the superlite plugin tag `v4.4.0` as build args. (src: Dockerfile.worker:24-29)
 - Providers are `anthropic`, `openai`, `gemini`, `cursor`; agent `claude` uses `anthropic`, `codex` uses `openai`, `gemini` uses `gemini`, `cursor` uses `cursor`. (src: src/slcloud/vault.py:13; src/slcloud/adapters.py:85, 109, 132, 145)
 - Keys are one per workspace and provider, encrypted with a Fernet key derived as the SHA-256 of `SLCLOUD_MASTER_KEY`. (src: src/slcloud/vault.py:23-35; SECURITY.md:19)
 - Only an admin can store a key: `PUT /api/keys/<provider>` with `{"key": ...}`; others get `403 admin only`; an unknown provider is `404 unknown provider`. (src: src/slcloud/setup.py:86-91)
