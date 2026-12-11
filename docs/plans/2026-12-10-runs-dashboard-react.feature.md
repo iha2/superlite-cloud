@@ -197,7 +197,8 @@ These are rough layouts. The prototype decides nav placement, density and colors
 7. `/setup`: agents and masked keys show; saving a key works as an admin.
 8. Sign out from any page returns to `/signin`, and `/runs` then sends you to sign-in.
 9. `superlite-cli cloud` commands and MCP runs work exactly as before (`/superlite:runs`, `/superlite:watch`).
-10. Everything renders in the Astryx theme, in light and dark mode.
+10. Everything renders in the Astryx theme, in light and dark mode. Status badges are square and centered in their column. The top nav (Runs, Tokens, Setup, Members) is visible and clickable at every window width.
+11. **Plan reader.** Open a run that has a plan, with view access or more. Its plan files render as markdown (headings, lists, tables, code) in a Plan card, with one tab per file and an "Open full plan" view. While the run waits on a plan, the Approve bar sits right under the card. Raw HTML in a plan shows as text. Someone without access to the run sees no Plan card.
 
 4b. **Sharing.** On your run, share it with pat as **view**. Pat sees it under **Shared with me**, with full detail and the live feed but no controls; pat's nudge, approve and cancel return 404 or 403. Change pat to **edit**: pat can now nudge, approve and cancel, from the web and from pat's terminal (`/superlite:watch chris/login_fix`, then a nudge). Pat cannot see Sharing, re-share or give the run. Remove pat: the run drops back to a summary for pat, and pat's open live feed closes within about 2 seconds. Give the run to sam: the existing shares are cleared.
 
@@ -254,6 +255,8 @@ So the new paths must be added to `_Front`, or they get a 401: `/web/api/*` goes
 - Ruling: if the Next.js service is down, page paths return a plain 502 "web app unavailable" while `/api` and `/mcp` keep working. In dev, `npm run dev` runs on :3000 with `SLCLOUD_WEB_URL=http://localhost:3000`.
 - Assumption: desktop first; Astryx's responsive layout covers mobile reasonably, with no mobile-specific work.
 - Prototype decides: nav layout (top or side), the table density, and the colors of the theme in light and dark mode.
+- Decided (try-out): a markdown plan reader on the run page, using Astryx `Markdown`, which injects no raw HTML and sanitizes links. In the real build it is served by `GET /web/api/runs/<ref>/plan` as `{plans:[{path, markdown}]}` for view access or more. The files are read from the run's plan-gate commit in the repo cache (`files.py` / `files_api.py` already publish them at plan waits), with masked secrets and a size cap.
+- Decided (try-out): status badges are square and centered. The shell uses Astryx `AppShell`, so the nav collapses into a drawer on narrow widths instead of vanishing.
 
 ## Prototype scope
 
