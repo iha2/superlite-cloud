@@ -40,14 +40,72 @@ def test_bearer_and_mcp_reject_missing_email_before_queueing(setup):
     assert mcp_server.tools(engine, store, settings, lambda: who)["submit_task"]("r", "p")["status"] == "queued"
 
 
-def test_shared_viewer_cannot_read_raw_bearer_task_or_events(setup):
+def _secret_task(engine, ws, owner, secret, name="shared"):
+    task = engine.submit(ws, "r", f"prompt {secret}", "claude", "HEAD", owner=owner, name=name)
+    engine.claim()
+    engine.transition(task.id, "waiting", waiting_on="question", plan=f"plan {secret}",
+                     result={"fetch": f"fetch {secret}"}, error=f"error {secret}")
+    engine.add_event(task.id, "question", {"text": f"question {secret}"})
+    engine.add_event(task.id, "custom", {"nested": [f"event {secret}"]})
+    return task
+
+
+def test_shared_task_and_events_are_redacted_below_owner(setup):
     store, ws, owner, viewer, engine, who, settings = setup
-    task = engine.submit(ws, "r", "secret prompt", "claude", "HEAD", owner=owner)
-    runs.share(store, auth.Principal(ws, "admin", owner), task.id, "viewer", "view")
+    secret = "sk-12345678901234567890"
+    task = _secret_task(engine, ws, owner, secret)
+    owner_who = auth.Principal(ws, "admin", owner)
+    runs.share(store, owner_who, task.id, "viewer", "view")
     with TestClient(create_app(settings, store, engine, lambda: who)) as client:
-        assert client.get(f"/api/tasks/{task.id}").status_code == 404
-        assert client.get(f"/api/tasks/{task.id}/events").status_code == 404
-    assert mcp_server.tools(engine, store, settings, lambda: who)["get_task"](task.id) == {"error": "not found"}
+        response = client.get(f"/api/tasks/{task.id}")
+        assert response.status_code == 200
+        assert secret not in response.text
+        assert secret not in client.get(f"/api/tasks/{task.id}/events").text
+
+        runs.share(store, owner_who, task.id, "viewer", "edit")
+        assert secret not in client.get(f"/api/tasks/{task.id}").text
+        assert secret not in client.get(f"/api/tasks/{task.id}/events").text
+        response = client.post(f"/api/tasks/{task.id}/respond", json={"answer": "answer"})
+        assert response.status_code == 200
+        assert secret not in response.text
+        engine.claim()
+        engine.transition(task.id, "waiting", waiting_on="question")
+        cancelled = client.post(f"/api/tasks/{task.id}/cancel")
+        assert cancelled.status_code == 200
+        assert secret not in cancelled.text
+
+    with TestClient(create_app(settings, store, engine, lambda: owner_who)) as owner_client:
+        assert secret in owner_client.get(f"/api/tasks/{task.id}").text
+        assert secret in owner_client.get(f"/api/tasks/{task.id}/events").text
+
+
+def test_shared_mcp_task_question_and_mutations_redact_secrets(setup):
+    store, ws, owner, viewer, engine, who, settings = setup
+    secret = "sk-12345678901234567890"
+    task = _secret_task(engine, ws, owner, secret)
+    owner_who = auth.Principal(ws, "admin", owner)
+    runs.share(store, owner_who, task.id, "viewer", "view")
+    tools = mcp_server.tools(engine, store, settings, lambda: who)
+
+    for result in (tools["get_task"](task.id), tools["get_question"](task.id)):
+        assert secret not in str(result)
+    assert tools["respond"](task.id, "answer") == {"error": "not found"}
+    assert tools["cancel_task"](task.id) == {"error": "not found"}
+    owner_tools = mcp_server.tools(engine, store, settings, lambda: owner_who)
+    assert owner_tools["get_question"](task.id) == {"question": f"question {secret}"}
+
+    runs.share(store, owner_who, task.id, "viewer", "edit")
+    response = tools["respond"](task.id, "answer")
+    assert response["status"] == "queued"
+    assert secret not in str(response)
+    engine.claim()
+    engine.transition(task.id, "waiting", waiting_on="question")
+    cancelled = tools["cancel_task"](task.id)
+    assert cancelled["status"] == "cancelled"
+    assert secret not in str(cancelled)
+
+    assert secret in str(owner_tools["get_task"](task.id))
+    assert owner_tools["get_question"](task.id) == {"question": None}
 
 
 def test_member_removal_renames_colliding_live_runs(setup):

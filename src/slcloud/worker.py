@@ -4,6 +4,7 @@ and hands the branch back through the shared repo cache."""
 from __future__ import annotations
 
 import dataclasses
+import json
 import os
 import shutil
 import subprocess
@@ -89,6 +90,8 @@ def _gate(task, deps: Deps, cache, sb, branch: str, who: dict | None = None) -> 
         sha = cache.fetch_from(sb.run_dir, branch, into=files.gate_ref(task.id))
         base = _base_sha(cache, task.base, sha)
         names_ = files.changed(cache, base, sha) if base else []
+    files.save_snapshot(cache, task.id, sha, files.gate_ref(task.id), deps.settings.data_dir,
+                        task.base, deps.engine.store)
     plans = [p for p in names_ if _is_plan(p)]
     filestore.set_gate_sha(deps.engine.store, task.id, sha, plans)
     deps.engine.add_live_event(task.id, "plan", {"plans": plans})
@@ -173,6 +176,8 @@ def _keep_final(task, deps: Deps, cache, hb, box: dict) -> None:
                            capture_output=True, timeout=60, check=True)
             base = _base_sha(cache, task.base, hb.sha)
             names_ = files.changed(cache, base, hb.sha) if base else None
+        files.save_snapshot(cache, task.id, hb.sha, files.final_ref(task.id),
+                            deps.settings.data_dir, task.base, deps.engine.store)
         if names_ is not None:
             box["changed"] = len(names_)
         plans = [p for p in names_ or [] if _is_plan(p)]
@@ -479,11 +484,70 @@ def _run_task(task, deps: Deps, run_dir: str, box: dict | None = None):
 def _cleanup(deps: Deps) -> None:
     try:
         st, eng = deps.settings, deps.engine
-        # A run can outlive its worker checkout: Files, Diff and Bundle still resolve commits in
-        # the shared cache after the run is done. Keep caches while any run row can reference them;
-        # deleting a run or purging its workspace releases that retention.
-        rows = eng.store.query("SELECT workspace, repo FROM tasks WHERE repo IS NOT NULL AND repo!=''")
-        in_use = {repocache.cache_for(st.data_dir, r["workspace"], r["repo"]).path for r in rows}
+        rows = eng.store.query(
+            "SELECT t.id, t.workspace, t.repo, t.status, t.base, t.result, f.sha, f.edits_sha "
+            "FROM tasks t LEFT JOIN task_files f ON f.task_id=t.id "
+            "WHERE t.repo IS NOT NULL AND t.repo!=''")
+        in_use = set()
+        for row in rows:
+            cache = repocache.cache_for(st.data_dir, row["workspace"], row["repo"])
+            if row["status"] not in _TERMINAL:
+                in_use.add(cache.path)
+                continue
+            if not os.path.isdir(os.path.join(cache.path, "objects")):
+                continue
+
+            candidates = []
+            if row["sha"]:
+                candidates.append((row["sha"], files.final_ref(row["id"]) if row["status"] == "done"
+                                   else files.gate_ref(row["id"])))
+                if row["status"] == "done":
+                    candidates.append((row["sha"], files.gate_ref(row["id"])))
+            if row["edits_sha"]:
+                candidates.append((row["edits_sha"], files.edits_ref(row["id"])))
+            try:
+                result = json.loads(row["result"] or "{}")
+                if row["status"] == "done" and isinstance(result, dict) and result.get("sha"):
+                    candidates.append((result["sha"], files.final_ref(row["id"])))
+            except (TypeError, ValueError):
+                pass
+            with cache.lock():
+                refs = files._git(cache, ["for-each-ref", "--format=%(objectname) %(refname)",
+                                          f"refs/runs/{row['id']}/"], check=False)
+                for line in refs.stdout.splitlines():
+                    parts = line.split()
+                    if len(parts) == 2 and parts[1].endswith(("/gate", "/edits")):
+                        candidates.append((parts[0], parts[1]))
+                artifact_refs = files._git(
+                    cache, ["for-each-ref", "--format=%(objectname) %(refname)",
+                            f"refs/artifacts/{row['id']}/"], check=False)
+                for line in artifact_refs.stdout.splitlines():
+                    parts = line.split()
+                    if len(parts) == 2 and parts[1] != files.snapshot_base_ref(row["id"]):
+                        candidates.append((parts[0], parts[1]))
+                final = files._git(cache, ["rev-parse", "--verify", "-q",
+                                           f"{files.final_ref(row['id'])}^{{commit}}"], check=False)
+                if final.returncode == 0:
+                    candidates.append((final.stdout.strip(), files.final_ref(row["id"])))
+
+            missing_snapshot = False
+            for sha, ref in dict.fromkeys(candidates):
+                try:
+                    snapshot = files.snapshot_path(st.data_dir, row["id"], sha)
+                    if os.path.isfile(snapshot):
+                        continue
+                    with cache.lock():
+                        present = files._has(cache, ref)
+                    if present:
+                        files.save_snapshot(cache, row["id"], sha, ref, st.data_dir,
+                                            row["base"], eng.store)
+                    elif not os.path.isfile(snapshot):
+                        missing_snapshot = True
+                except (OSError, RuntimeError, ValueError):
+                    if eng.store.query("SELECT 1 FROM tasks WHERE id=?", (row["id"],)):
+                        missing_snapshot = True
+            if missing_snapshot and eng.store.query("SELECT 1 FROM tasks WHERE id=?", (row["id"],)):
+                in_use.add(cache.path)
         repocache.cleanup(st.data_dir, in_use, deps.clock())
     except Exception:  # noqa: BLE001 - housekeeping only
         pass

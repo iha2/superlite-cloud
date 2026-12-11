@@ -87,10 +87,16 @@ def test_metrics_on_every_end(env, keys_fake, recorded):
     assert [r[0] for r in recorded].count(bad.id) == 1
 
 
-@pytest.mark.parametrize("name,email", [("a\nb", "x@y.z"), ("ok", "x@y.z\nGIT_X"), ("a=b", "x@y.z"),
-                                        ("ok", "x=1@y.z"), ("ok", ""), ("a\x00", "x@y.z")])
+@pytest.mark.parametrize("name,email", [("a\nb", "x@y.z"), ("ok", "x@y.z\nGIT_X"),
+                                        ("a\rb", "x@y.z"), ("ok", "x@y.z\rGIT_X"),
+                                        ("ok", ""), ("a\x00", "x@y.z"), ("ok", "x@y.z\x00")])
 def test_env_injection(name, email):
     with pytest.raises(Rejected):
         gitops.author_env(name, email)
     assert gitops.author_env("chris", "chris@example.com") == {
         "GIT_AUTHOR_NAME": "chris", "GIT_AUTHOR_EMAIL": "chris@example.com"}
+
+
+@pytest.mark.parametrize("name,email", [("a=b", "x@y.z"), ("ok", "x=1@y.z")])
+def test_env_values_allow_equals(name, email):
+    assert gitops.author_env(name, email) == {"GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email}

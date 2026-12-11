@@ -13,6 +13,7 @@ export type Me = {
   email: string;
   role: "admin" | "member";
   workspace: string;
+  workspace_id?: string;
   operator?: boolean;
 };
 

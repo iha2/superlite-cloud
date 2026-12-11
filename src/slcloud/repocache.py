@@ -53,6 +53,18 @@ class RepoCache:
                 finally:
                     fcntl.flock(fh, fcntl.LOCK_UN)
 
+    @contextmanager
+    def pin(self):
+        """Keep cleanup from evicting this cache during a lock-free snapshot operation."""
+        with self.lock():
+            fh = open(self.path + ".pin", "a+")
+            fcntl.flock(fh, fcntl.LOCK_SH)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+            fh.close()
+
     def _touch(self) -> None:
         try:
             os.utime(self.path, None)
@@ -111,9 +123,10 @@ class RepoCache:
             return False
         return p.returncode == 0
 
-    def bundle(self, ref: str, out: str) -> str:
+    def bundle(self, ref: str | list[str], out: str) -> str:
         os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
-        _git(["-C", self.path, "bundle", "create", out, ref])
+        refs = [ref] if isinstance(ref, str) else ref
+        _git(["-C", self.path, "bundle", "create", out, *refs])
         return out
 
     def drop_ref(self, ref: str) -> None:
@@ -139,11 +152,24 @@ def cleanup(data_dir: str, in_use: set[str], now: float, idle_days: int = 14) ->
             p = os.path.join(wdir, ent)
             if not ent.endswith(".git") or not os.path.isdir(p) or p in in_use:
                 continue
-            if os.path.getmtime(p) < cutoff:
-                shutil.rmtree(p, ignore_errors=True)
-                try:
-                    os.remove(p + ".lock")
-                except OSError:
-                    pass
-                removed.append(p)
+            cache = RepoCache(p, "")
+            try:
+                # The lock file is deliberately left in place: unlinking a locked inode can
+                # let another process lock a new inode while this eviction is in progress.
+                with cache.lock():
+                    if not os.path.isdir(p) or os.path.getmtime(p) >= cutoff:
+                        continue
+                    with open(p + ".pin", "a+") as pin_fh:
+                        try:
+                            fcntl.flock(pin_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            continue
+                        try:
+                            shutil.rmtree(p, ignore_errors=True)
+                            if not os.path.exists(p):
+                                removed.append(p)
+                        finally:
+                            fcntl.flock(pin_fh, fcntl.LOCK_UN)
+            except OSError:
+                continue
     return removed

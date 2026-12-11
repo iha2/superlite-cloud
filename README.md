@@ -217,8 +217,15 @@ different sandbox images, the page reflects the most recent report, not a guaran
 every worker.
 
 Repository access checks ignore global Git and SSH configuration to prevent URL rewrites and
-proxy settings from bypassing network safeguards. Credential helpers, custom SSH identities,
-and custom CA settings configured there are therefore unavailable to these checks.
+other Git settings from bypassing network safeguards. HTTPS checks honor the process
+`HTTPS_PROXY`/`NO_PROXY` environment: when a proxy is selected, the check asks it to tunnel to
+the already-resolved, globally routable IP while Git keeps the repository hostname for TLS
+certificate verification. A proxy that disallows CONNECT to IP literals cannot be used for
+these checks. `NO_PROXY` routes directly, still to the verified IP. Internal repositories can
+be added, but verification fails and records the SSRF-policy reason until the destination
+resolves only to publicly routable addresses. HTTPS proxy TLS certificates must chain to the
+system trust store. Credential helpers, custom SSH identities, and custom CA settings configured
+in global Git/SSH configuration are unavailable to these checks.
 
 ### Using Podman
 

@@ -128,6 +128,9 @@ def view_run(store: Store, who: Principal, ref: str) -> dict:
 def _plans_of(cache, task: Task, sha: str) -> list[str]:
     """Plan documents the commit adds on top of the run's base."""
     p = files._git(cache, ["merge-base", task.base, sha], check=False)
+    if p.returncode != 0 and files._has(cache, files.snapshot_base_ref(task.id)):
+        base_ref = files.snapshot_base_ref(task.id)
+        p = files._git(cache, ["merge-base", base_ref, sha], check=False)
     base = p.stdout.strip() if p.returncode == 0 else ""
     if not base:
         return []
@@ -141,28 +144,49 @@ def plan_docs(store: Store, data_dir: str, who: Principal, ref: str) -> list[dic
     cache = repocache.cache_for(data_dir, task.ws, task.repo)
     if row and row["sha"]:
         sha, plans = (row["edits"]["sha"] if row["edits"] else row["sha"]), row["plans"]
+        ref = files.edits_ref(task.id) if row["edits"] else (
+            files.final_ref(task.id) if task.status == "done" else files.gate_ref(task.id))
+        bundle = files.snapshot_path(data_dir, task.id, sha)
+        if not os.path.isfile(bundle):
+            bundle = row["bundle"] or ""
     else:
         # The gate row is deleted when the run resumes: read the handed-back commit instead.
         res = task.result if isinstance(task.result, dict) else {}
         sha = res.get("sha") if task.status == "done" and isinstance(res.get("sha"), str) else ""
-        try:
-            plans = _plans_of(cache, task, sha) if sha else []
-        except (RuntimeError, OSError):
-            plans = []
+        plans, ref = [], files.final_ref(task.id)
+        bundle = ""
+        if sha:
+            bundle = files.snapshot_path(data_dir, task.id, sha)
+            if not os.path.isfile(bundle):
+                bundle = res.get("bundle") if isinstance(res.get("bundle"), str) else ""
     if not sha or not plans:
-        return []
-    out = []
-    for path in plans:
-        if not isinstance(path, str):
-            continue
-        try:
-            text = redact(files.read_file(cache, sha, path))
-        except NotFound:
-            continue
-        raw = text.encode("utf-8")
-        if len(raw) > PLAN_CAP:
-            text = raw[:PLAN_CAP].decode("utf-8", errors="ignore")
-        out.append({"path": path, "markdown": text, "kind": plan_kind(path)})
+        if not sha:
+            return []
+    with cache.pin():
+        if ref and bundle:
+            files.restore_snapshot(cache, task.id, sha, files.snapshot_ref(task.id, sha), bundle, store)
+        with cache.lock():
+            if not store.query("SELECT 1 FROM tasks WHERE id=?", (task.id,)):
+                raise NotFound("not found")
+            if not plans:
+                try:
+                    plans = _plans_of(cache, task, sha)
+                except (RuntimeError, OSError):
+                    plans = []
+            if not sha or not plans:
+                return []
+            out = []
+            for path in plans:
+                if not isinstance(path, str):
+                    continue
+                try:
+                    text = redact(files.read_file(cache, sha, path))
+                except NotFound:
+                    continue
+                raw = text.encode("utf-8")
+                if len(raw) > PLAN_CAP:
+                    text = raw[:PLAN_CAP].decode("utf-8", errors="ignore")
+                out.append({"path": path, "markdown": text, "kind": plan_kind(path)})
     return out
 
 
@@ -190,8 +214,8 @@ def delete_run(store: Store, who: Principal, ref: str, data_dir: str | None = No
                     "SELECT m.workspace, m.role, m.handle, m.locked, COALESCE(m.removed,0) AS removed, "
                     "source.deleted_at AS source_deleted, target.deleted_at AS target_deleted, "
                     "EXISTS(SELECT 1 FROM operators o WHERE o.member=m.id) AS is_operator "
-                    "FROM members m JOIN workspaces source ON source.id=m.workspace "
-                    "JOIN workspaces target ON target.id=? WHERE m.id=?",
+                    "FROM members m LEFT JOIN workspaces source ON source.id=m.workspace "
+                    "LEFT JOIN workspaces target ON target.id=? WHERE m.id=?",
                     (who.workspace, who.member))
                 if not member:
                     raise NotFound("not found")
@@ -207,7 +231,9 @@ def delete_run(store: Store, who: Principal, ref: str, data_dir: str | None = No
                     who.workspace if projected_operator else m["workspace"],
                     "admin" if projected_operator else m["role"],
                     who.member, m["handle"])
-                current = runs.get_run(store, current_who, task.id, need="owner")
+                current = runs.get_run(store, current_who, ref, need="owner")
+                if current.id != task.id:
+                    raise NotFound("not found")
                 if current.status not in DEAD:
                     raise Conflict("run is still live")
                 if current.ws != task.ws or current.repo != task.repo:
@@ -249,6 +275,7 @@ def _drop_run_artifacts_locked(data_dir: str | None, workspace: str, repo: str, 
         files.drop_refs(cache, task_id)
         cache.drop_ref(files.final_ref(task_id))
         cache.drop_ref(f"refs/published/{task_id}")
+        files.drop_artifact_refs(cache, task_id)
 
 
 def _drop_run_artifacts(data_dir: str | None, workspace: str, repo: str, task_id: str) -> None:

@@ -117,7 +117,8 @@ def test_new_run_requires_email(env):
     assert c.post("/web/api/runs", json={"repo": "acme/web"}, headers=ORIGIN).status_code == 400
     r = c.post("/web/api/runs", json={"repo": "acme/web", "prompt": "do it", "name": "my_run",
                                       "orchestrator": "ai"}, headers=ORIGIN)
-    assert r.status_code == 201 and r.json() == {"ref": "pat/my_run"}
+    new_id = store.query("SELECT id FROM tasks WHERE owner=? AND name='my_run'", (ids["pat"],))[0]["id"]
+    assert r.status_code == 201 and r.json() == {"ref": new_id}
     assert c.post("/web/api/runs", json={"repo": "acme/web", "prompt": "x", "agent": "nope"},
                   headers=ORIGIN).status_code == 400
     assert c.get("/web/api/runs/pat/my_run").json()["owner_handle"] == "pat"

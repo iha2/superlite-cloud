@@ -1,8 +1,10 @@
 import os
 import socket
+import socketserver
 import subprocess
 import threading
 import time
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from datetime import datetime, timedelta, timezone
 
@@ -17,7 +19,6 @@ from fastapi.testclient import TestClient
 from slcloud import accounts, auth, members, repos
 from slcloud.config import Settings
 from slcloud.engine import Engine
-from slcloud.errors import Rejected
 from slcloud.store import Store
 from slcloud.webapi import common, product
 
@@ -78,6 +79,187 @@ def test_add_rechecks_and_persists_results(api, monkeypatch):
     assert client.get("/web/api/repos").json()[0] == repo
 
 
+def test_internal_repo_is_saved_with_ssrf_verification_error(api, monkeypatch):
+    client, store, ws = api
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: addresses("10.0.0.8"))
+    headers = {"Origin": "http://testserver"}
+    url = "https://git.internal/team/app"
+
+    added = client.post("/web/api/repos", json={"url": url}, headers=headers)
+    assert added.status_code == 200
+    assert added.json()["repo"]["read"] is False
+    assert added.json()["repo"]["error"] == "repository host resolves to a non-global address"
+    assert store.query("SELECT url, read_ok, error FROM repos WHERE workspace=?", (ws,))[0] == {
+        "url": url, "read_ok": 0, "error": "repository host resolves to a non-global address"}
+
+    checked = client.post("/web/api/repos/team/app/recheck", headers=headers)
+    assert checked.status_code == 200
+    assert checked.json() == {"read": False, "push": None, "default_branch": None,
+                              "error": "repository host resolves to a non-global address"}
+
+
+def test_configured_https_proxy_connects_to_pinned_ip(monkeypatch):
+    proxy_requests = []
+
+    class Proxy(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    class Handler(socketserver.BaseRequestHandler):
+        def handle(self):
+            request = b""
+            while b"\r\n\r\n" not in request:
+                request += self.request.recv(4096)
+            proxy_requests.append(request.split(b"\r\n", 1)[0])
+            self.request.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            self.request.recv(1)
+
+    proxy = Proxy(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+    thread.start()
+    try:
+        proxy_config = ("http", "127.0.0.1", proxy.server_address[1], None)
+        with repos._https_proxy("repo.example.com", 443,
+                                [(socket.AF_INET, ("93.184.216.34", 443))],
+                                proxy_config) as local_port:
+            client = socket.create_connection(("127.0.0.1", local_port))
+            client.sendall(b"CONNECT repo.example.com:443 HTTP/1.1\r\nHost: repo.example.com:443\r\n\r\n")
+            assert client.recv(4096).startswith(b"HTTP/1.1 200")
+            client.close()
+        assert proxy_requests == [b"CONNECT 93.184.216.34:443 HTTP/1.1"]
+    finally:
+        proxy.shutdown()
+        thread.join()
+        proxy.server_close()
+
+
+def test_https_proxy_and_no_proxy_selection(monkeypatch):
+    monkeypatch.setenv("HTTPS_PROXY", "http://egress.example:3128")
+    monkeypatch.setenv("https_proxy", "http://egress.example:3128")
+    monkeypatch.setenv("NO_PROXY", "")
+    monkeypatch.setenv("no_proxy", "")
+    assert repos._configured_https_proxy("repo.example.com") == ("http", "egress.example", 3128, None)
+
+    monkeypatch.setenv("NO_PROXY", "repo.example.com")
+    monkeypatch.setenv("no_proxy", "repo.example.com")
+    assert repos._configured_https_proxy("repo.example.com") is None
+
+
+@pytest.mark.parametrize(("no_proxy", "port", "bypass"), [
+    ("repo.example.com:8443", 8443, True),
+    ("repo.example.com:8443", 9443, False),
+    ("example.com", 8443, True),
+])
+def test_no_proxy_respects_destination_port(monkeypatch, no_proxy, port, bypass):
+    monkeypatch.setenv("https_proxy", "http://egress.example:3128")
+    monkeypatch.setenv("no_proxy", no_proxy)
+    result = repos._configured_https_proxy("repo.example.com", port)
+    assert (result is None) is bypass
+
+
+@pytest.mark.parametrize(("no_proxy", "expect_proxy"), [
+    ("repo.example.com:8443", False),
+    ("repo.example.com:9443", True),
+])
+def test_nondefault_port_drives_proxy_selection_in_check(monkeypatch, no_proxy, expect_proxy):
+    monkeypatch.setenv("https_proxy", "http://egress.example:3128")
+    monkeypatch.setenv("no_proxy", no_proxy)
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 8443))])
+    captured = []
+
+    @contextmanager
+    def proxy(host, port, addresses, upstream):
+        captured.append((host, port, addresses, upstream))
+        yield 12345
+
+    monkeypatch.setattr(repos, "_https_proxy", proxy)
+    monkeypatch.setattr(subprocess, "run", lambda args, **kw: subprocess.CompletedProcess(args, 0, "", ""))
+    assert repos.check("https://repo.example.com:8443/a/b")["read"] is True
+    assert captured[0][:3] == ("repo.example.com", 8443, [(socket.AF_INET, ("93.184.216.34", 8443))])
+    assert (captured[0][3] is not None) is expect_proxy
+
+
+@pytest.mark.parametrize("response", [
+    b"HTTP/1.1 200 OK\r\n" + b"x" * 16384,
+    b"HTTP/1.1 200 OK\r\n" + b"x" * 16384 + b"\r\n\r\n",
+    b"HTTP/1.1 407 rejected 200 OK\r\n\r\n",
+    b"not HTTP\r\n\r\n",
+])
+def test_proxy_bad_response_closes_tunnel_without_traceback(response, capsys):
+    closed = threading.Event()
+
+    class Handler(socketserver.BaseRequestHandler):
+        def handle(self):
+            self.request.settimeout(3)
+            self.request.recv(4096)
+            try:
+                self.request.sendall(response)
+                if not self.request.recv(4096):
+                    closed.set()
+            except (ConnectionResetError, BrokenPipeError):
+                closed.set()
+
+    class Proxy(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    with Proxy(("127.0.0.1", 0), Handler) as proxy:
+        thread = threading.Thread(target=proxy.serve_forever)
+        thread.start()
+        try:
+            config = ("http", "127.0.0.1", proxy.server_address[1], None)
+            with repos._https_proxy("repo.example.com", 8443,
+                                    [(socket.AF_INET, ("93.184.216.34", 8443))], config) as port:
+                with socket.create_connection(("127.0.0.1", port), timeout=3) as client:
+                    client.sendall(b"CONNECT repo.example.com:8443 HTTP/1.1\r\n\r\n")
+                    assert client.recv(4096) == b""
+                assert closed.wait(3)
+        finally:
+            proxy.shutdown()
+            thread.join()
+    assert "Traceback" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("scheme", ["http", "https"])
+def test_proxy_socket_closed_on_setup_failure(monkeypatch, scheme):
+    closed = threading.Event()
+
+    class BrokenSocket:
+        def sendall(self, data):
+            raise OSError("connect failed")
+
+        def close(self):
+            closed.set()
+
+    class BrokenTLS:
+        def wrap_socket(self, *args, **kwargs):
+            raise OSError("TLS failed")
+
+    monkeypatch.setattr(socket, "create_connection", lambda *a, **k: BrokenSocket())
+    monkeypatch.setattr(repos.ssl, "create_default_context", lambda: BrokenTLS())
+    config = (scheme, "proxy.example", 3128, None)
+    with repos._https_proxy("repo.example.com", 443,
+                            [(socket.AF_INET, ("93.184.216.34", 443))], config) as port:
+        with socket.socket() as client:
+            client.settimeout(3)
+            client.connect(("127.0.0.1", port))
+            client.sendall(b"CONNECT repo.example.com:443 HTTP/1.1\r\n\r\n")
+            assert client.recv(4096) == b""
+        assert closed.wait(3)
+
+
+@pytest.mark.parametrize("no_proxy", ["repo.example.com:8443", ""])
+def test_non_global_host_rejected_before_proxy_or_direct_connect(monkeypatch, no_proxy):
+    monkeypatch.setenv("https_proxy", "http://egress.example:3128")
+    monkeypatch.setenv("no_proxy", no_proxy)
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: addresses("10.0.0.8"))
+    monkeypatch.setattr(socket, "create_connection", lambda *a, **k: pytest.fail("unexpected connection"))
+    result = repos.check("https://repo.example.com:8443/a/b")
+    assert result["error"] == "repository host resolves to a non-global address"
+    assert result["read"] is False
+
+
 def test_unknown_check_state_is_not_invented():
     item = product._repo_json({"url": "https://github.com/a/b"})
     assert item["default_branch"] is None
@@ -94,16 +276,17 @@ def addresses(*ips):
                                  "::ffff:127.0.0.1"])
 def test_check_rejects_non_global_dns_results(monkeypatch, ip):
     monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: addresses("93.184.216.34", ip))
-    with pytest.raises(Rejected):
-        repos.check("https://example.com/a/b")
-    with pytest.raises(Rejected):
-        repos.check("git@example.com:a/b")
+    for url in ("https://example.com/a/b", "git@example.com:a/b"):
+        result = repos.check(url)
+        assert result["read"] is False
+        assert result["error"] == "repository host resolves to a non-global address"
 
 
 def test_check_pins_ssh_and_isolates_git_config(monkeypatch):
     monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: addresses("93.184.216.34"))
     monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
     monkeypatch.setenv("GIT_SSH", "unsafe")
+    monkeypatch.setenv("GIT_SSL_NO_VERIFY", "1")
     calls = []
 
     def run(args, **kw):
@@ -115,7 +298,7 @@ def test_check_pins_ssh_and_isolates_git_config(monkeypatch):
     env = calls[0][1]
     assert "HostName=93.184.216.34" in env["GIT_SSH_COMMAND"]
     assert "HostKeyAlias=example.com" in env["GIT_SSH_COMMAND"]
-    assert "GIT_SSH" not in env and "GIT_CONFIG_COUNT" not in env
+    assert "GIT_SSH" not in env and "GIT_CONFIG_COUNT" not in env and "GIT_SSL_NO_VERIFY" not in env
     assert env["GIT_CONFIG_GLOBAL"] == os.devnull and env["GIT_DIR"] == os.devnull
 
 

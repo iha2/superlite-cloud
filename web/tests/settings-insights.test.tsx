@@ -48,8 +48,8 @@ const wrap = (n: React.ReactNode) =>
       <ThemeModeProvider>{n}</ThemeModeProvider>
     </Theme>,
   );
-const chris = { handle: "chris", email: "chris@example.com", role: "admin", workspace: "demo" };
-const pat = { handle: "pat", email: "pat@example.com", role: "member", workspace: "demo" };
+const chris = { handle: "chris", email: "chris@example.com", role: "admin", workspace: "demo", workspace_id: "w_demo" };
+const pat = { handle: "pat", email: "pat@example.com", role: "member", workspace: "demo", workspace_id: "w_demo" };
 const keys = [
   { provider: "anthropic", label: "Anthropic", used_by: ["claude"], masked: "****a1b2", tested_at: "2026-12-09T10:00:00Z" },
   { provider: "openai", label: "OpenAI", used_by: ["codex"], masked: null, tested_at: null },
@@ -242,9 +242,9 @@ describe("insights", () => {
     wrap(<Insights />);
     await screen.findByRole("link", { name: "Download CSV" });
     expect(an.query).toHaveBeenCalledTimes(3);
-    for (const [params] of an.query.mock.calls) expect(params.workspace).toBe("demo");
-    expect(an.csvUrl).toHaveBeenLastCalledWith(expect.objectContaining({ workspace: "demo" }));
-    expect(an.curl).toHaveBeenLastCalledWith(expect.objectContaining({ workspace: "demo" }), expect.any(String));
+    for (const [params] of an.query.mock.calls) expect(params.workspace).toBe("w_demo");
+    expect(an.csvUrl).toHaveBeenLastCalledWith(expect.objectContaining({ workspace: "w_demo" }));
+    expect(an.curl).toHaveBeenLastCalledWith(expect.objectContaining({ workspace: "w_demo" }), expect.any(String));
   });
 
   it("insights_stats", async () => {

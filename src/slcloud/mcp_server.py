@@ -54,7 +54,8 @@ def tools(engine, store, settings, whoami) -> dict:
     @guard
     def get_task(task_id: str):
         """Return one task."""
-        return runs.get_run(store, whoami(), task_id, need="owner").public()
+        p = whoami()
+        return runs.public_task(store, p, runs.get_run(store, p, task_id, need="view"))
 
     @guard
     def list_tasks():
@@ -64,29 +65,34 @@ def tools(engine, store, settings, whoami) -> dict:
     @guard
     def get_question(task_id: str):
         """Return the current masked question for a task waiting for an answer."""
-        t = runs.get_run(store, whoami(), task_id, need="view")
+        p = whoami()
+        t = runs.get_run(store, p, task_id, need="view")
         rows = store.query(
             "SELECT e.data FROM events e JOIN tasks t ON t.id=e.task "
             "WHERE t.id=? AND t.status='waiting' AND t.waiting_on='question' AND e.kind='question' "
             "ORDER BY e.id DESC LIMIT 1", (t.id,))
-        return {"question": json.loads(rows[0]["data"]).get("text") if rows else None}
+        question = json.loads(rows[0]["data"]).get("text") if rows else None
+        return {"question": runs.for_access(store, p, t, question)}
 
     @guard
     def respond(task_id: str, answer: str):
         """Answer a waiting task, for example approve."""
-        t = runs.get_run(store, whoami(), task_id, need="edit")
-        return engine.respond(ws(), t.id, answer).public()
+        p = whoami()
+        t = runs.get_run(store, p, task_id, need="edit")
+        return runs.public_task(store, p, engine.respond(p.workspace, t.id, answer))
 
     @guard
     def cancel_task(task_id: str):
         """Cancel a task."""
-        t = runs.get_run(store, whoami(), task_id, need="edit")
-        return engine.cancel(ws(), t.id).public()
+        p = whoami()
+        t = runs.get_run(store, p, task_id, need="edit")
+        return runs.public_task(store, p, engine.cancel(p.workspace, t.id))
 
     @guard
     def fetch_command(task_id: str):
         """Return the git command that fetches a finished task's branch."""
-        t = runs.get_run(store, whoami(), task_id, need="view").public()
+        p = whoami()
+        t = runs.public_task(store, p, runs.get_run(store, p, task_id, need="view"))
         if t["status"] != "done":
             return {"error": "task is not done"}
         res = t.get("result") or {}

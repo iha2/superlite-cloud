@@ -1,6 +1,6 @@
 // PR #10 round 1, group D: page behaviour (give navigation, repo runs, new-run URL, signed-out redirect).
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor, fireEvent, cleanup } from "@testing-library/react";
+import { act, render, screen, waitFor, fireEvent, cleanup } from "@testing-library/react";
 import { Theme } from "@astryxdesign/core/theme";
 import { themes } from "../astryx-themes";
 import type { RunDetail, RunSummary } from "@/lib/types";
@@ -93,6 +93,32 @@ describe("after give (c4893987175)", () => {
 });
 
 describe("repo detail (c4893987019)", () => {
+  it("shows URL runs before repos load, then filters by host", async () => {
+    params = { name: ["acme.inc", "web"] };
+    let resolveRepos!: (value: unknown) => void;
+    m(wsApi.repos).mockReturnValue(new Promise((resolve) => { resolveRepos = resolve; }));
+    const run = (id: string, repo: string): RunSummary => ({
+      id, name: id, ref: `chris/${id}`, owner_handle: "chris", started_by: "chris",
+      repo, agent: "claude", status: "running", step: "", doing: "",
+      created: "2026-12-11T10:00:00Z", updated: new Date().toISOString(), access: "owner",
+    });
+    data = [
+      run("matching", "git@github.com:acme.inc/web.git"),
+      run("legacy", "acme.inc/web"),
+      run("other-host", "https://gitlab.com/acme.inc/web"),
+    ];
+    wrap(<RepoDetail />);
+    expect(await screen.findByText("matching")).toBeTruthy();
+    expect(screen.getByText("legacy")).toBeTruthy();
+    expect(screen.getByText("other-host")).toBeTruthy();
+    await act(async () => resolveRepos([
+      { url: "https://github.com/acme.inc/web", name: "acme.inc/web", default_branch: "main" },
+    ]));
+    expect(screen.getByText("matching")).toBeTruthy();
+    expect(screen.getByText("legacy")).toBeTruthy();
+    expect(screen.queryByText("other-host")).toBeNull();
+  });
+
   it("lists_runs_stored_with_the_git_url", async () => {
     params = { name: ["acme", "web"] };
     m(wsApi.repos).mockResolvedValue([

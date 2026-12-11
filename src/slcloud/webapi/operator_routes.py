@@ -268,7 +268,8 @@ async def op_run_get(request: Request, name: str, ref: str):
 @mapped
 async def op_run_delete(request: Request, name: str, ref: str):
     _, _, as_op = _op_run(request, name)
-    runviews.delete_run(deps_of(request)["store"], as_op, ref)  # audits with the operator as actor
+    d = deps_of(request)
+    await run_in_threadpool(runviews.delete_run, d["store"], as_op, ref, d["settings"].data_dir)
     return {}
 
 
@@ -458,7 +459,11 @@ async def tokens(request: Request):
     is_op = _mod("operator").is_operator(d["store"], who.member)
     rows = {r["provider"]: r for r in _mod("keys").list_factory_tokens(d["store"], d["vault"])}
     out = []
-    versions = await run_in_threadpool(_installed, d["settings"].data_dir)
+    data_dir = d["settings"].data_dir
+    versions = await run_in_threadpool(_installed, data_dir)
+    if versions is None:
+        from slcloud import inventory
+        await run_in_threadpool(inventory.request, data_dir)
     for agent in setup.AGENTS:
         version = versions.get(agent) if versions is not None else None
         row = rows.get(_provider_of(agent))

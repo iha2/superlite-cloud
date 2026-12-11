@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
-import os
+import base64
 import ipaddress
+import os
 import re
 import select
 import socket
 import socketserver
+import ssl
 import subprocess
 import threading
+import urllib.request
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from .errors import NotFound, Rejected
 
@@ -136,38 +139,94 @@ def _destination(url: str) -> tuple[str, int, list[tuple[int, tuple]]]:
     return host, port, [(family, address) for family, _, _, _, address in addresses]
 
 
+def _configured_https_proxy(host: str, port: int = 443) -> tuple[str, str, int, str | None] | None:
+    """Return the configured HTTPS proxy unless NO_PROXY explicitly bypasses it."""
+    if urllib.request.proxy_bypass(f"{host}:{port}"):
+        return None
+    proxies = urllib.request.getproxies()
+    value = proxies.get("https") or proxies.get("all")
+    if not value:
+        return None
+    parsed = urlsplit(value if "://" in value else f"http://{value}")
+    try:
+        proxy_port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    except ValueError:
+        raise OSError("invalid HTTPS proxy configuration") from None
+    if (parsed.scheme.lower() not in ("http", "https") or not parsed.hostname or not 1 <= proxy_port <= 65535
+            or parsed.path not in ("", "/") or parsed.query or parsed.fragment):
+        raise OSError("invalid HTTPS proxy configuration")
+    auth = None
+    if parsed.username is not None:
+        credentials = f"{unquote(parsed.username)}:{unquote(parsed.password or '')}".encode()
+        auth = "Basic " + base64.b64encode(credentials).decode("ascii")
+    return parsed.scheme.lower(), parsed.hostname, proxy_port, auth
+
+
 @contextmanager
-def _https_proxy(host: str, port: int, addresses: list[tuple[int, tuple]]):
-    """Tunnel only to the already validated address, retaining the hostname for TLS."""
+def _https_proxy(host: str, port: int, addresses: list[tuple[int, tuple]],
+                 upstream_proxy: tuple[str, str, int, str | None] | None = None):
+    """Tunnel to the validated IP, optionally through configured egress, retaining TLS hostname."""
     class Handler(socketserver.BaseRequestHandler):
         def handle(self):
             self.request.settimeout(10)
             data = b""
+            upstream = None
             try:
                 while b"\r\n\r\n" not in data and len(data) < 16384:
                     chunk = self.request.recv(4096)
                     if not chunk:
                         return
                     data += chunk
-                header, remainder = data.split(b"\r\n\r\n", 1)
-                expected = f"CONNECT {host}:{port} HTTP/".encode("ascii")
-                if not header.split(b"\r\n", 1)[0].lower().startswith(expected.lower()):
+                if b"\r\n\r\n" not in data or data.index(b"\r\n\r\n") + 4 > 16384:
                     return
-                upstream = None
-                for family, address in addresses:
-                    candidate = socket.socket(family, socket.SOCK_STREAM)
-                    candidate.settimeout(10)
-                    try:
-                        candidate.connect(address)
-                    except OSError:
-                        candidate.close()
-                        continue
-                    upstream = candidate
-                    break
+                header, remainder = data.split(b"\r\n\r\n", 1)
+                target = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+                request_line = header.split(b"\r\n", 1)[0]
+                if request_line.lower() not in (f"connect {target} http/1.0".lower().encode(),
+                                                  f"connect {target} http/1.1".lower().encode()):
+                    return
+                if upstream_proxy:
+                    scheme, proxy_host, proxy_port, auth = upstream_proxy
+                    upstream = socket.create_connection((proxy_host, proxy_port), timeout=10)
+                    if scheme == "https":
+                        upstream = ssl.create_default_context().wrap_socket(upstream, server_hostname=proxy_host)
+                    ip = addresses[0][1][0]
+                    connect_target = f"[{ip}]:{port}" if ":" in ip else f"{ip}:{port}"
+                    lines = [f"CONNECT {connect_target} HTTP/1.1", f"Host: {connect_target}"]
+                    if auth:
+                        lines.append(f"Proxy-Authorization: {auth}")
+                    upstream.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("ascii"))
+                    response = b""
+                    while b"\r\n\r\n" not in response and len(response) < 16384:
+                        chunk = upstream.recv(4096)
+                        if not chunk:
+                            return
+                        response += chunk
+                    if b"\r\n\r\n" not in response or response.index(b"\r\n\r\n") + 4 > 16384:
+                        return
+                    response_header, proxy_remainder = response.split(b"\r\n\r\n", 1)
+                    if not re.fullmatch(rb"HTTP/1\.[01] 200(?: [^\r\n]*)?",
+                                        response_header.split(b"\r\n", 1)[0]):
+                        return
+                    upstream_remainder = proxy_remainder
+                else:
+                    upstream_remainder = b""
+                    for family, address in addresses:
+                        candidate = socket.socket(family, socket.SOCK_STREAM)
+                        candidate.settimeout(10)
+                        try:
+                            candidate.connect(address)
+                        except OSError:
+                            candidate.close()
+                            continue
+                        upstream = candidate
+                        break
                 if upstream is None:
                     return
                 with upstream:
                     self.request.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                    if upstream_remainder:
+                        self.request.sendall(upstream_remainder)
                     if remainder:
                         upstream.sendall(remainder)
                     while True:
@@ -181,6 +240,9 @@ def _https_proxy(host: str, port: int, addresses: list[tuple[int, tuple]]):
                             (upstream if source is self.request else self.request).sendall(chunk)
             except (OSError, ValueError):
                 return
+            finally:
+                if upstream is not None:
+                    upstream.close()
 
     class Server(socketserver.ThreadingTCPServer):
         daemon_threads = True
@@ -199,14 +261,18 @@ def _https_proxy(host: str, port: int, addresses: list[tuple[int, tuple]]):
 def _run(args: list[str], timeout: float) -> subprocess.CompletedProcess:
     url = args[-2]
     host, port, addresses = _destination(url)
+    configured_proxy = _configured_https_proxy(host, port) if url.startswith("https://") else None
     env = {k: v for k, v in os.environ.items()
            if not k.startswith("GIT_CONFIG_") and k not in
-           {"GIT_DIR", "GIT_WORK_TREE", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_PROXY_COMMAND"}}
+           {"GIT_DIR", "GIT_WORK_TREE", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_PROXY_COMMAND",
+            "GIT_SSL_NO_VERIFY",
+            "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy",
+            "NO_PROXY", "no_proxy"}}
     env.update({"GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "https:ssh",
                 "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_DIR": os.devnull,
                 "NO_PROXY": "", "no_proxy": ""})
     if url.startswith("https://"):
-        with _https_proxy(host, port, addresses) as proxy_port:
+        with _https_proxy(host, port, addresses, configured_proxy) as proxy_port:
             return subprocess.run(["git", "-c", f"http.proxy=http://127.0.0.1:{proxy_port}",
                                    "-c", "http.followRedirects=false", *args],
                                   env=env, capture_output=True, text=True, timeout=timeout)
@@ -219,11 +285,15 @@ def check(url: str) -> dict:
     """Can the server read this repo? `git ls-remote --symref -- <url> HEAD`, with a timeout.
 
     Returns {read, push, default_branch, error}. push is always None: pushing is not tested here.
-    Raises Rejected (400) for a URL the repo list would not accept."""
+    Raises Rejected (400) only for a URL the repo list would not accept. A destination rejected
+    by the SSRF guard is returned as a failed verification so internal repos can be listed."""
     u = canonical(url)
     out = {"read": False, "push": None, "default_branch": None, "error": None}
     try:
         r = _run(["ls-remote", "--symref", "--", u, "HEAD"], CHECK_TIMEOUT)
+    except Rejected as e:
+        out["error"] = str(e)
+        return out
     except subprocess.TimeoutExpired:
         out["error"] = "timed out reading the repository"
         return out

@@ -35,10 +35,18 @@ def _fakes(monkeypatch):
 
     repo = {"url": "https://github.com/acme/app", "added_by": "chris", "runs": 3,
             "last_run": "2026-12-11T09:00:00Z", "source": "added"}
+    def add_repo(s, ws, url, by, *, verify=False):
+        CALLS.append(("add_repo", (ws, url, by, verify)))
+        return {**repo, "url": url, "runs": 0}
+
+    def recheck(s, ws, url):
+        CALLS.append(("recheck", (ws, url)))
+        return {"read": True, "push": None, "default_branch": "trunk", "error": None}
+
     key = {"provider": "openai", "tail": "x9Qz", "set_at": "2026-12-11T09:00:00Z", "source": "workspace"}
     mods = {
         "repos": SimpleNamespace(list_repos=lambda s, ws: [repo], remove_repo=remove_repo,
-                                 add_repo=lambda s, ws, url, by: {**repo, "url": url, "runs": 0}),
+                                 add_repo=add_repo, recheck=recheck),
         "keys": SimpleNamespace(list_model_keys=lambda s, v, ws: [key], set_model_key=rec("keys.set", key),
                                 remove_model_key=rec("keys.rm")),
         "webhooks": SimpleNamespace(
@@ -147,6 +155,10 @@ def test_admin_flow_and_shapes(env):
     assert c.delete("/web/api/repos/acme/nope", headers=ORIGIN).status_code == 404
     r = c.post("/web/api/repos", json={"url": "https://github.com/acme/new"}, headers=ORIGIN)
     assert r.json()["repo"]["url"].endswith("acme/new")
+    assert CALLS[-1][0] == "add_repo"
+    assert CALLS[-1][1][1] == "https://github.com/acme/new" and CALLS[-1][1][3] is True
+    r = c.post("/web/api/repos/acme/app/recheck", headers=ORIGIN)
+    assert r.status_code == 200 and r.json()["default_branch"] == "trunk"
     assert c.get("/web/api/webhooks").json()[0]["events"] == ["done"]
     assert "secret" not in c.get("/web/api/webhooks").text
     assert c.post("/web/api/webhooks/h1/test", headers=ORIGIN).json() == {"status": 200}

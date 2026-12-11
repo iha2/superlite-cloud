@@ -103,7 +103,8 @@ def query(store: Store, who: Principal, frm: str | None, to: str | None, group_b
         cursor = int(since)
     if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
         raise BadRequest("limit must be a positive integer")
-    limit = min(limit or MAX_LIMIT, MAX_LIMIT)
+    csv_all = fmt == "csv" and limit is None
+    limit = (limit or MAX_LIMIT) if fmt == "csv" else min(limit or MAX_LIMIT, MAX_LIMIT)
 
     where, args = ["rowid > ?"], [cursor]
     if operator:
@@ -148,9 +149,9 @@ def query(store: Store, who: Principal, frm: str | None, to: str | None, group_b
                            "tokens_in": sum(r["tokens_in"] or 0 for r in b),
                            "tokens_out": sum(r["tokens_out"] or 0 for r in b),
                            "pushed": sum(1 for r in b if r["pushed"])})
-        return _csv(GROUP_FIELDS, groups) if fmt == "csv" else {"groups": groups}
+        return _csv(GROUP_FIELDS, groups if csv_all else groups[:limit]) if fmt == "csv" else {"groups": groups}
 
-    page = rows if fmt == "csv" else rows[:limit]
+    page = rows if csv_all else rows[:limit]
     out = []
     for r in page:
         o = {f: r.get(f) for f in RAW_FIELDS if f != "run_id"}

@@ -218,5 +218,7 @@ function InsightsBody({ isAdmin, workspace }: { isAdmin: boolean; workspace: str
 }
 
 export default function InsightsPage() {
-  return <WithMe>{(me) => <InsightsBody isAdmin={me.role === "admin"} workspace={me.workspace} />}</WithMe>;
+  return <WithMe>{(me) => me.workspace_id
+    ? <InsightsBody isAdmin={me.role === "admin"} workspace={me.workspace_id} />
+    : null}</WithMe>;
 }

@@ -21,9 +21,13 @@ export function canonicalRepo(url: string): string {
 
 /** Does a run's `repo` field (a Git URL for terminal runs, a display name for older ones) belong to this repo? */
 export function sameRepo(runRepo: string, repo: { url: string; name: string } | null, name: string): boolean {
-  if (repo && canonicalRepo(runRepo) === canonicalRepo(repo.url)) return true;
   const ref = runRepo.trim();
-  const host = /^(?:[a-z][a-z\d+.-]*:\/\/|[^@/]+@[^:/]+:)/i.test(ref)
-    || /^(?:localhost|[^/]*[.:][^/]*)\//i.test(ref);
-  return !host && repoName(ref) === (repo?.name ?? name);
+  const expected = repo?.name ?? name;
+  const isUrl = /^(?:https?:\/\/|[^@/]+@[^:/]+:)/i.test(ref);
+  const isHostPath = /^(?:localhost|[^/]*[.:][^/]*)\/[^/]+\/.+/i.test(ref);
+  if (!isUrl && repoName(ref) === expected) return true;
+  if (repo) return canonicalRepo(ref) === canonicalRepo(repo.url);
+  if (isUrl) return repoName(ref) === expected;
+  if (isHostPath) return repoName(ref.slice(ref.indexOf("/") + 1)) === expected;
+  return false;
 }

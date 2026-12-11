@@ -108,7 +108,8 @@ async def me(request: Request):
     row = store.query("SELECT email FROM members WHERE id=?", (who.member,))
     ws = store.query("SELECT name FROM workspaces WHERE id=?", (who.workspace,))
     return {"handle": who.handle, "email": (row[0]["email"] if row else None) or "", "role": who.role,
-            "workspace": ws[0]["name"] if ws else who.workspace, "operator": _operator(store, who.member)}
+            "workspace": ws[0]["name"] if ws else who.workspace, "workspace_id": who.workspace,
+            "operator": _operator(store, who.member)}
 
 
 def _valid_email(e: str) -> bool:

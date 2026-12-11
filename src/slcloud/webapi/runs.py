@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import functools
 import os
+import tempfile
+import uuid
 
 from fastapi import APIRouter, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -103,7 +105,9 @@ async def run_events(request: Request, ref: str = "", after: int = 0):
 async def run_plan(request: Request, ref: str):
     who = need_session(request)
     d = deps_of(request)
-    return {"plans": runviews.plan_docs(d["store"], d["settings"].data_dir, who, ref)}
+    plans = await run_in_threadpool(
+        runviews.plan_docs, d["store"], d["settings"].data_dir, who, ref)
+    return {"plans": plans}
 
 
 def _artifact(store, task, cache=None) -> dict:
@@ -111,20 +115,106 @@ def _artifact(store, task, cache=None) -> dict:
     row = filestore.get(store, task.id)
     if row is not None and row["sha"]:
         if row["edits"]:
-            return {"sha": row["edits"]["sha"], "ref": files.edits_ref(task.id), "bundle": ""}
+            sha = row["edits"]["sha"]
+            snapshot = _snapshot_for_cache(cache, task.id, sha)
+            return {"sha": sha, "ref": files.snapshot_ref(task.id, sha),
+                    "source_ref": files.edits_ref(task.id), "bundle": snapshot}
         final_ref = files.final_ref(task.id)
-        has_final = cache is not None and files._has(cache, final_ref)
-        ref = final_ref if task.status == "done" or has_final else files.gate_ref(task.id)
-        return {"sha": row["sha"], "ref": ref, "bundle": row["bundle"]}
+        snapshot = _snapshot_for_cache(cache, task.id, row["sha"])
+        has_final = ((cache is not None and files._has(cache, final_ref))
+                     or bool(snapshot and task.status == "failed"))
+        source_ref = final_ref if task.status == "done" or has_final else files.gate_ref(task.id)
+        return {"sha": row["sha"], "ref": files.snapshot_ref(task.id, row["sha"]),
+                "source_ref": source_ref,
+                "bundle": snapshot or row["bundle"]}
     res = task.result if isinstance(task.result, dict) else {}
     if task.status == "done" and isinstance(res.get("sha"), str) and res["sha"]:
-        return {"sha": res["sha"], "ref": None, "bundle": res.get("bundle") or ""}  # before final rows existed
+        sha = res["sha"]
+        return {"sha": sha, "ref": files.snapshot_ref(task.id, sha),
+                "source_ref": files.final_ref(task.id),
+                "bundle": _snapshot_for_cache(cache, task.id, sha) or res.get("bundle") or ""}
     raise NotFound("files not ready")
+
+
+def _snapshot_for_cache(cache, task_id: str, sha: str) -> str:
+    if cache is None:
+        return ""
+    try:
+        data_dir = os.path.dirname(os.path.dirname(os.path.dirname(cache.path)))
+        path = files.snapshot_path(data_dir, task_id, sha)
+        return path if os.path.isfile(path) else ""
+    except (AttributeError, ValueError):
+        return ""
 
 
 def _base(cache, task, sha: str) -> str:
     p = files._git(cache, ["merge-base", sha, task.base], check=False)
+    if p.returncode == 0 and p.stdout.strip():
+        return p.stdout.strip()
+    base_ref = files.snapshot_base_ref(task.id)
+    p = files._git(cache, ["merge-base", sha, base_ref], check=False)
     return p.stdout.strip() if p.returncode == 0 and p.stdout.strip() else task.base
+
+
+def _restore_artifact(cache, task, art: dict, store=None) -> None:
+    if not art["ref"]:
+        return
+    current = files._git(cache, ["rev-parse", "--verify", "-q", f"{art['ref']}^{{commit}}"],
+                         check=False)
+    if current.returncode == 0:
+        if current.stdout.strip() != art["sha"]:
+            raise NotFound("files not ready")
+        return
+    if art["bundle"] and os.path.isfile(art["bundle"]):
+        if files.restore_snapshot(cache, task.id, art["sha"], art["ref"], art["bundle"], store):
+            return
+    source_ref = art.get("source_ref")
+    if source_ref:
+        with cache.lock():
+            def restore():
+                if store is not None and not store.query("SELECT 1 FROM tasks WHERE id=?", (task.id,)):
+                    raise NotFound("not found")
+                resolved = files._git(
+                    cache, ["rev-parse", "--verify", "-q", f"{source_ref}^{{commit}}"], check=False)
+                if resolved.returncode == 0 and resolved.stdout.strip() == art["sha"]:
+                    files._git(cache, ["update-ref", art["ref"], art["sha"]])
+                    return
+                present = files._git(cache, ["cat-file", "-e", f"{art['sha']}^{{commit}}"], check=False)
+                if present.returncode == 0:
+                    files._git(cache, ["update-ref", art["ref"], art["sha"]])
+                    return
+            if store is not None and hasattr(store, "_lock"):
+                with store._lock:
+                    restore()
+            else:
+                restore()
+            current = files._git(cache, ["rev-parse", "--verify", "-q", f"{art['ref']}^{{commit}}"],
+                                 check=False)
+            if current.returncode == 0 and current.stdout.strip() == art["sha"]:
+                return
+    raise NotFound("files not ready")
+
+
+def _artifact_files(cache, task, art: dict, store=None) -> list[dict]:
+    with cache.pin():
+        _restore_artifact(cache, task, art, store)
+        with cache.lock():
+            if store is not None and not store.query("SELECT 1 FROM tasks WHERE id=?", (task.id,)):
+                raise NotFound("not found")
+            sha = art["sha"]
+            out = files._git(cache, ["diff", "--numstat", "-z", _base(cache, task, sha), sha],
+                             check=False).stdout
+    return _numstat_rows(out)
+
+
+def _artifact_diff(cache, task, art: dict, path: str, store=None):
+    with cache.pin():
+        _restore_artifact(cache, task, art, store)
+        with cache.lock():
+            if store is not None and not store.query("SELECT 1 FROM tasks WHERE id=?", (task.id,)):
+                raise NotFound("not found")
+            sha = art["sha"]
+            return files._git(cache, ["diff", _base(cache, task, sha), sha, "--", path], check=False)
 
 
 def _numstat_rows(out: str) -> list[dict]:
@@ -156,9 +246,8 @@ async def run_files(request: Request, ref: str):
     d = deps_of(request)
     task = runs.get_run(d["store"], who, ref, need="view")
     cache = repocache.cache_for(d["settings"].data_dir, task.ws, task.repo)
-    sha = _artifact(d["store"], task, cache)["sha"]
-    out = files._git(cache, ["diff", "--numstat", "-z", _base(cache, task, sha), sha], check=False).stdout
-    return _numstat_rows(out)
+    art = await run_in_threadpool(_artifact, d["store"], task, cache)
+    return await run_in_threadpool(_artifact_files, cache, task, art, d["store"])
 
 
 @router.get("/runs/{ref:path}/diff")
@@ -168,10 +257,10 @@ async def run_diff(request: Request, ref: str, path: str = ""):
     d = deps_of(request)
     task = runs.get_run(d["store"], who, ref, need="view")
     cache = repocache.cache_for(d["settings"].data_dir, task.ws, task.repo)
-    sha = _artifact(d["store"], task, cache)["sha"]
     if not path or path.startswith("-"):
         raise NotFound("path")
-    p = files._git(cache, ["diff", _base(cache, task, sha), sha, "--", path], check=False)
+    art = await run_in_threadpool(_artifact, d["store"], task, cache)
+    p = await run_in_threadpool(_artifact_diff, cache, task, art, path, d["store"])
     if p.returncode != 0 or not p.stdout:
         raise NotFound("path")
     return Response(p.stdout, media_type="text/plain")
@@ -184,23 +273,63 @@ async def run_bundle(request: Request, ref: str):
     d = deps_of(request)
     task = runs.get_run(d["store"], who, ref, need="view")
     cache = repocache.cache_for(d["settings"].data_dir, task.ws, task.repo)
-    art = _artifact(d["store"], task, cache)
-    if art["ref"] and files._has(cache, art["ref"]):  # the same commit Files and Diff show
+    art = await run_in_threadpool(_artifact, d["store"], task, cache)
+    if art["bundle"] and os.path.isfile(art["bundle"]):
+        out = art["bundle"]
+    elif art["ref"]:  # compatibility for pre-snapshot runs
         out = await run_in_threadpool(
             _make_bundle, cache, task.id,
-            os.path.join(d["settings"].data_dir, "bundles", f"{task.id}.{art['sha'][:8]}.bundle"),
-            art["ref"])
-    elif art["bundle"] and os.path.isfile(art["bundle"]):
-        out = art["bundle"]
+            os.path.join(d["settings"].data_dir, "bundles", f"{task.id}.{art['sha']}.bundle"),
+            art["ref"], d["store"], art["sha"], art.get("source_ref"))
     else:
         raise NotFound("files not ready")
     return FileResponse(out, media_type="application/octet-stream", filename=f"{task.name}.bundle")
 
 
-def _make_bundle(cache, task_id: str, out: str, ref: str) -> str:
-    """Serialize bundle creation with run deletion so cleanup cannot miss a late file."""
-    with cache.lock():
-        return files.make_bundle(cache, task_id, out, ref)
+def _make_bundle(cache, task_id: str, out: str, ref: str, store=None, sha: str | None = None,
+                 source_ref: str | None = None) -> str:
+    """Create outside the cache lock, then publish only if deletion has not won the race."""
+    bundle_dir = os.path.dirname(out)
+    os.makedirs(bundle_dir, exist_ok=True)
+    temp_ref = f"refs/bundle-build/{task_id}/{uuid.uuid4().hex}"
+    with cache.pin():
+        with cache.lock():
+            def capture():
+                if (store is not None and hasattr(store, "query")
+                        and not store.query("SELECT 1 FROM tasks WHERE id=?", (task_id,))):
+                    raise NotFound("not found")
+                resolved = files._git(cache, ["rev-parse", "--verify", "-q", f"{ref}^{{commit}}"],
+                                      check=False)
+                if resolved.returncode != 0 and source_ref:
+                    resolved = files._git(
+                        cache, ["rev-parse", "--verify", "-q", f"{source_ref}^{{commit}}"],
+                        check=False)
+                if resolved.returncode != 0 or (sha and resolved.stdout.strip() != sha):
+                    raise NotFound("files not ready")
+                captured_sha = resolved.stdout.strip()
+                files._git(cache, ["update-ref", temp_ref, captured_sha])
+                return captured_sha
+            if store is not None and hasattr(store, "_lock"):
+                with store._lock:
+                    sha = capture()
+            else:
+                sha = capture()
+        try:
+            with tempfile.TemporaryDirectory(prefix=f".{task_id}.", dir=bundle_dir) as td:
+                tmp = os.path.join(td, "run.bundle")
+                files.make_bundle(cache, task_id, tmp, temp_ref)
+                with cache.lock():
+                    if store is not None and hasattr(store, "_lock"):
+                        with store._lock:
+                            if not store.query("SELECT 1 FROM tasks WHERE id=?", (task_id,)):
+                                raise NotFound("not found")
+                            os.replace(tmp, out)
+                    else:
+                        os.replace(tmp, out)
+        finally:
+            with cache.lock():
+                cache.drop_ref(temp_ref)
+    return out
 
 
 @router.post("/runs/{ref:path}/give")
@@ -290,5 +419,7 @@ async def run_get(request: Request, ref: str):
 @router.delete("/runs/{ref:path}")
 @mapped
 async def run_delete(request: Request, ref: str):
-    runviews.delete_run(deps_of(request)["store"], need_session(request), ref)
+    who = need_session(request)
+    d = deps_of(request)
+    await run_in_threadpool(runviews.delete_run, d["store"], who, ref, d["settings"].data_dir)
     return {}

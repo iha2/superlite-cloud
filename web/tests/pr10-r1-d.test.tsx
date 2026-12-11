@@ -179,7 +179,18 @@ describe("repo matching (c4893987019)", () => {
     expect(sameRepo("https://gitlab.com/acme/web", repo, "acme/web")).toBe(false);
     expect(sameRepo("git@gitlab.com:acme/web.git", repo, "acme/web")).toBe(false);
     expect(sameRepo("gitlab.com/acme/web", repo, "acme/web")).toBe(false);
-    expect(sameRepo("https://github.com/acme/web.git", null, "acme/web")).toBe(false);
+    expect(sameRepo("https://github.com/acme/web.git", null, "acme/web")).toBe(true);
     expect(sameRepo("acme/web", null, "acme/web")).toBe(true);
+  });
+
+  it("matches dotted legacy owners and URLs while repos are loading", () => {
+    const repo = { url: "https://github.com/acme.inc/web.git", name: "acme.inc/web" };
+    expect(sameRepo("acme.inc/web", repo, repo.name)).toBe(true);
+    expect(sameRepo("acme.inc/web", null, repo.name)).toBe(true);
+    expect(sameRepo("git@github.com:acme.inc/web.git", null, repo.name)).toBe(true);
+    expect(sameRepo("github.com/acme.inc/web.git", null, repo.name)).toBe(true);
+    expect(sameRepo("https://github.com/acme.inc/other", null, repo.name)).toBe(false);
+    expect(sameRepo("https://gitlab.com/acme.inc/web", repo, repo.name)).toBe(false);
+    expect(sameRepo("gitlab.com/acme.inc/web", repo, repo.name)).toBe(false);
   });
 });

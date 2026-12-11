@@ -141,18 +141,22 @@ def create_app(settings: Settings, store: Store, engine, whoami) -> FastAPI:
     @app.post("/api/tasks/{ref:path}/respond")
     def respond(ref: str, body: dict = Body(...)):
         t = run_of(ref, "edit")
+        p = whoami()
         if "answer" not in body:
             raise Rejected("missing field: answer")
-        return engine.respond(whoami().workspace, t.id, body["answer"]).public()
+        return runs.public_task(store, p, engine.respond(p.workspace, t.id, body["answer"]))
 
     @app.post("/api/tasks/{ref:path}/cancel")
     def cancel(ref: str):
         t = run_of(ref, "edit")
-        return engine.cancel(whoami().workspace, t.id).public()
+        p = whoami()
+        return runs.public_task(store, p, engine.cancel(p.workspace, t.id))
 
     @app.get("/api/tasks/{ref:path}/events")
     def events(ref: str):
-        return engine.events(run_of(ref, "owner").id)
+        p = whoami()
+        t = run_of(ref, "view")
+        return runs.for_access(store, p, t, engine.events(t.id))
 
     @app.get("/api/tasks/{ref:path}/bundle")
     def bundle(ref: str):
@@ -164,7 +168,8 @@ def create_app(settings: Settings, store: Store, engine, whoami) -> FastAPI:
 
     @app.get("/api/tasks/{ref:path}")
     def get_task(ref: str):
-        return run_of(ref, "owner").public()
+        p = whoami()
+        return runs.public_task(store, p, run_of(ref, "view"))
 
     @app.post("/api/learn/rows")
     def learn_rows(body: dict = Body(...)):

@@ -17,7 +17,17 @@ import { CopyBlock, WithMe } from "@/components/AppShell";
 import styles from "@/components/Cells.module.css";
 import type { AgentToken } from "@/lib/types";
 
-const status = (t: AgentToken) => (t.ready ? "✓ ready" : t.installed ? "✗ no token" : "✗ not installed");
+const status = (t: AgentToken) =>
+  t.hint === "worker inventory unavailable"
+    ? "Checking worker sandbox…"
+    : t.ready
+      ? "✓ ready"
+      : t.installed
+        ? "✗ no token"
+        : "✗ not installed";
+const inventoryRetryDelays = [500, 1000, 2000, 4000, 8000, 10000, 10000, 10000, 10000, 10000];
+const inventoryUnavailable = (rows: AgentToken[]) =>
+  rows.length > 0 && rows.every((t) => t.hint === "worker inventory unavailable");
 
 function SetupBody({ operator }: { operator: boolean }) {
   const [tokens, setTokens] = useState<AgentToken[]>([]);
@@ -26,7 +36,16 @@ function SetupBody({ operator }: { operator: boolean }) {
   const [open, setOpen] = useState<Set<string>>(new Set());
   const [command, setCommand] = useState<string | null>(null);
 
-  const load = useCallback(() => factoryApi.tokens().then(setTokens), []);
+  const load = useCallback(async () => {
+    let rows = await factoryApi.tokens();
+    setTokens(rows);
+    for (const delay of inventoryRetryDelays) {
+      if (!inventoryUnavailable(rows)) break;
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      rows = await factoryApi.tokens();
+      setTokens(rows);
+    }
+  }, []);
   useEffect(() => {
     load();
     api.agents().then(async (list) => {

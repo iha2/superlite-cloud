@@ -9,9 +9,10 @@ import uuid
 from .sandbox import Job
 from .setup import AGENTS
 
-INTERVAL = 60
 MAX_AGE = 180
+REQUEST_POLL = 1
 _FILE = "worker-inventory.json"
+_REQUEST_FILE = "worker-inventory.request"
 
 
 def publish(settings, runner) -> None:
@@ -30,7 +31,7 @@ def publish(settings, runner) -> None:
         if result.timed_out or (settings.sandbox == "docker" and result.code == 125):
             raise RuntimeError("sandbox inventory probe failed")
         lines = result.stdout.strip().splitlines()
-        versions[name] = (lines[0].strip() or None) if result.code == 0 and lines else None
+        versions[name] = (lines[0].strip() if lines else "") if result.code == 0 else None
     data = {"at": time.time(), "versions": versions}
     path = os.path.join(settings.data_dir, _FILE)
     staging = f"{path}.{uuid.uuid4().hex}"
@@ -52,7 +53,7 @@ def read(data_dir: str) -> dict[str, str | None] | None:
         if not 0 <= age <= MAX_AGE or not isinstance(versions, dict):
             return None
         if any(n not in versions or (versions[n] is not None and
-                                     (not isinstance(versions[n], str) or not versions[n]))
+                                     not isinstance(versions[n], str))
                for n in AGENTS):
             return None
         return {name: versions[name] for name in AGENTS}
@@ -61,9 +62,42 @@ def read(data_dir: str) -> dict[str, str | None] | None:
 
 
 def maintain(settings, runner, stop) -> None:
-    while not stop.is_set():
+    def probe() -> None:
         try:
             publish(settings, runner)
         except Exception:  # probing must not stop task execution; old data expires
             pass
-        stop.wait(INTERVAL)
+
+    probe()
+    request_path = os.path.join(settings.data_dir, _REQUEST_FILE)
+    while not stop.is_set():
+        try:
+            with open(request_path, encoding="utf-8") as f:
+                request_id = f.read()
+        except OSError:
+            request_id = None
+        if request_id is not None:
+            if read(settings.data_dir) is None:
+                probe()
+            try:
+                with open(request_path, encoding="utf-8") as f:
+                    current_request = f.read()
+                if current_request == request_id:
+                    os.unlink(request_path)
+            except OSError:
+                pass
+        stop.wait(REQUEST_POLL)
+
+
+def request(data_dir: str) -> None:
+    """Ask the worker to refresh its inventory through the shared data volume."""
+    os.makedirs(data_dir, exist_ok=True)
+    path = os.path.join(data_dir, _REQUEST_FILE)
+    staging = f"{path}.{uuid.uuid4().hex}"
+    try:
+        with open(staging, "w", encoding="utf-8") as f:
+            f.write(uuid.uuid4().hex)
+        os.replace(staging, path)
+    finally:
+        if os.path.exists(staging):
+            os.unlink(staging)

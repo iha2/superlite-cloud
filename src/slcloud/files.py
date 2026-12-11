@@ -1,5 +1,6 @@
 """Read and write run files in the bare repo cache. Never touches a work tree."""
 import os
+import re
 import subprocess
 import tempfile
 
@@ -28,6 +29,105 @@ def final_ref(task_id: str) -> str:
 
 def _incoming_ref(task_id: str) -> str:
     return f"refs/runs/{task_id}/incoming"
+
+
+def snapshot_ref(task_id: str, sha: str) -> str:
+    return f"refs/artifacts/{task_id}/{sha}"
+
+
+def snapshot_base_ref(task_id: str) -> str:
+    return f"refs/artifacts/{task_id}/base"
+
+
+def snapshot_path(data_dir: str, task_id: str, sha: str) -> str:
+    if os.path.basename(task_id) != task_id or task_id in ("", ".", ".."):
+        raise ValueError("invalid task id")
+    if not re.fullmatch(r"[0-9a-f]{40,64}", sha):
+        raise ValueError("invalid commit")
+    return os.path.join(data_dir, "bundles", f"{task_id}.{sha}.bundle")
+
+
+def _data_dir(cache) -> str:
+    return os.path.dirname(os.path.dirname(os.path.dirname(cache.path)))
+
+
+def save_snapshot(cache, task_id: str, sha: str, source_ref: str, data_dir: str,
+                  base: str | None = None, store=None) -> str:
+    """Persist an immutable run commit outside the evictable repo cache."""
+    out = snapshot_path(data_dir, task_id, sha)
+    if os.path.isfile(out):
+        return out
+    bundle_dir = os.path.dirname(out)
+    os.makedirs(bundle_dir, exist_ok=True)
+    artifact_ref = snapshot_ref(task_id, sha)
+    base_ref = snapshot_base_ref(task_id)
+    with cache.pin():
+        with cache.lock():
+            _git(cache, ["update-ref", artifact_ref, sha])
+            if base and not _has(cache, base_ref):
+                p = _git(cache, ["rev-parse", "--verify", "-q", f"{base}^{{commit}}"], check=False)
+                if p.returncode == 0:
+                    _git(cache, ["update-ref", base_ref, p.stdout.strip()])
+            refs = [artifact_ref]
+            if _has(cache, base_ref):
+                refs.append(base_ref)
+
+        # A pin prevents eviction, while the repo lock remains free for other workers.
+        with tempfile.TemporaryDirectory(prefix=f".{task_id}.", dir=bundle_dir) as td:
+            tmp = os.path.join(td, "snapshot.bundle")
+            cache.bundle(refs, tmp)
+            with cache.lock():
+                if store is not None:
+                    with store._lock:
+                        if not store.query("SELECT 1 FROM tasks WHERE id=?", (task_id,)):
+                            raise FileNotFoundError("run was deleted while snapshot was being written")
+                        os.replace(tmp, out)
+                else:
+                    os.replace(tmp, out)
+    return out
+
+
+def restore_snapshot(cache, task_id: str, sha: str, target_ref: str, bundle: str, store=None) -> bool:
+    """Restore a persisted snapshot and its base into a newly-created/evicted cache."""
+    if not os.path.isfile(bundle):
+        return False
+    artifact_ref = snapshot_ref(task_id, sha)
+    base_ref = snapshot_base_ref(task_id)
+    with cache.lock():
+        def restore():
+            cache._ensure()
+            current = _git(cache, ["rev-parse", "--verify", "-q", f"{target_ref}^{{commit}}"],
+                           check=False)
+            if current.returncode == 0 and current.stdout.strip() == sha:
+                return True
+            heads = [line.split() for line in _git(cache, ["bundle", "list-heads", bundle]).stdout.splitlines()]
+            refs_by_name = {parts[1]: parts[0] for parts in heads if len(parts) >= 2}
+            if artifact_ref in refs_by_name:
+                refs = [f"+{artifact_ref}:{artifact_ref}"]
+                if base_ref in refs_by_name:
+                    refs.append(f"+{base_ref}:{base_ref}")
+                _git(cache, ["fetch", "-q", "--no-tags", bundle, *refs])
+                restored = _git(cache, ["rev-parse", "--verify", "-q", f"{artifact_ref}^{{commit}}"],
+                                check=False)
+                if restored.returncode != 0 or restored.stdout.strip() != sha:
+                    return False
+                if target_ref != artifact_ref:
+                    _git(cache, ["update-ref", target_ref, sha])
+                return True
+
+            # Older gate/hand-back bundles used refs/runs/* or refs/heads/* directly.
+            old_refs = [name for name, commit in refs_by_name.items() if commit == sha]
+            if not old_refs:
+                return False
+            _git(cache, ["fetch", "-q", "--no-tags", bundle, f"+{old_refs[0]}:{target_ref}"])
+            return _has(cache, target_ref)
+
+        if store is not None and hasattr(store, "_lock"):
+            with store._lock:
+                if not store.query("SELECT 1 FROM tasks WHERE id=?", (task_id,)):
+                    raise NotFound("not found")
+                return restore()
+        return restore()
 
 
 def _git(cache, args, env=None, inp=None, check=True):
@@ -89,15 +189,16 @@ def _set_edits(cache, task_id, gate_sha, sha, precheck=None, record=None):
     _git(cache, ["update-ref", ref, sha])
     try:
         names = changed(cache, gate_sha, sha)
+        store = None
         if record is not None:
-            record(sha, names)
+            store = record(sha, names)
     except BaseException:
         if old:
             _git(cache, ["update-ref", ref, old], check=False)
         else:
             _git(cache, ["update-ref", "-d", ref], check=False)
         raise
-    return sha, names
+    return sha, names, store
 
 
 def accept_bundle(cache, task_id: str, gate_sha: str, bundle_path: str,
@@ -111,9 +212,13 @@ def accept_bundle(cache, task_id: str, gate_sha: str, bundle_path: str,
         try:
             _git(cache, ["fetch", "-q", "--no-tags", bundle_path, f"+{refs[0]}:{tmp}"])
             sha = _git(cache, ["rev-parse", tmp]).stdout.strip()
-            return _set_edits(cache, task_id, gate_sha, sha, precheck, record)
+            result = _set_edits(cache, task_id, gate_sha, sha, precheck, record)
         finally:
             _git(cache, ["update-ref", "-d", tmp], check=False)
+    sha, names, store = result
+    if store is not None:
+        save_snapshot(cache, task_id, sha, edits_ref(task_id), _data_dir(cache), store=store)
+    return sha, names
 
 
 def accept_remote(cache, task_id: str, gate_sha: str, sha: str,
@@ -122,7 +227,11 @@ def accept_remote(cache, task_id: str, gate_sha: str, sha: str,
         cache.fetch()
         if _git(cache, ["cat-file", "-e", sha + "^{commit}"], check=False).returncode != 0:
             raise NotFastForward("unknown commit")
-        return _set_edits(cache, task_id, gate_sha, sha, precheck, record)
+        result = _set_edits(cache, task_id, gate_sha, sha, precheck, record)
+    edited_sha, names, store = result
+    if store is not None:
+        save_snapshot(cache, task_id, edited_sha, edits_ref(task_id), _data_dir(cache), store=store)
+    return edited_sha, names
 
 
 def _clean(path):
@@ -166,9 +275,20 @@ def write_file(cache, task_id: str, gate_sha: str, path: str, text: str,
                 raise ValueError(f"cannot write {path}: a parent is not a directory")
             tree = _git(cache, ["write-tree"], env=env).stdout.strip()
         new = _git(cache, ["commit-tree", tree, "-p", parent, "-m", f"edit {path}"]).stdout.strip()
-        return _set_edits(cache, task_id, gate_sha, new, None, record)
+        result = _set_edits(cache, task_id, gate_sha, new, None, record)
+    edited_sha, names, store = result
+    if store is not None:
+        save_snapshot(cache, task_id, edited_sha, edits_ref(task_id), _data_dir(cache), store=store)
+    return edited_sha, names
 
 
 def drop_refs(cache, task_id: str) -> None:
     for ref in (gate_ref(task_id), edits_ref(task_id), _incoming_ref(task_id)):
+        cache.drop_ref(ref)
+
+
+def drop_artifact_refs(cache, task_id: str) -> None:
+    refs = _git(cache, ["for-each-ref", "--format=%(refname)", f"refs/artifacts/{task_id}/"],
+                check=False).stdout.splitlines()
+    for ref in refs:
         cache.drop_ref(ref)

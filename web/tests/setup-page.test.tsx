@@ -63,6 +63,21 @@ describe("setup page", () => {
     expect(screen.queryByRole("button", { name: /test and save/i })).toBeNull();
   });
 
+  it("retries_pending_inventory_until_worker_report_is_available", async () => {
+    a.me.mockResolvedValue(admin);
+    f.tokens
+      .mockResolvedValueOnce(rows.map((row) => ({
+        ...row,
+        installed: false,
+        ready: false,
+        hint: "worker inventory unavailable",
+      })))
+      .mockResolvedValueOnce(rows);
+    render(wrap(<Setup />));
+    expect(await screen.findByText("✓ ready")).toBeTruthy();
+    expect(f.tokens).toHaveBeenCalledTimes(2);
+  });
+
   it("saving_clears_input", async () => {
     a.me.mockResolvedValue({ ...admin, handle: "chris", operator: true });
     render(wrap(<Setup />));

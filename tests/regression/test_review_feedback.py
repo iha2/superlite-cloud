@@ -12,7 +12,7 @@ from slcloud.store import Store
 from slcloud.webapi import operator_routes
 
 
-def test_raw_analytics_csv_ignores_json_page_limit(tmp_path, monkeypatch):
+def test_raw_analytics_csv_default_is_unlimited_and_explicit_limit_is_honored(tmp_path, monkeypatch):
     store = Store(str(tmp_path / "analytics.db"))
     migrate.apply(store, str(tmp_path), "test")
     store.exec("INSERT INTO members(id,workspace,handle,email,role) VALUES('m1','w1','one','one@example.com','admin')")
@@ -23,9 +23,13 @@ def test_raw_analytics_csv_ignores_json_page_limit(tmp_path, monkeypatch):
     who = Principal("w1", "admin", "m1", "one")
     monkeypatch.setattr(analytics, "MAX_LIMIT", 2)
 
-    csv_result = analytics.query(store, who, None, None, None, fmt="csv", limit=1)
+    csv_result = analytics.query(store, who, None, None, None, fmt="csv")
     rows = list(csv.DictReader(io.StringIO(csv_result)))
     assert [row["run_id"] for row in rows] == ["t0", "t1", "t2", "t3"]
+    limited = analytics.query(store, who, None, None, None, fmt="csv", limit=1)
+    assert [row["run_id"] for row in csv.DictReader(io.StringIO(limited))] == ["t0"]
+    limited = analytics.query(store, who, None, None, None, fmt="csv", limit=3)
+    assert [row["run_id"] for row in csv.DictReader(io.StringIO(limited))] == ["t0", "t1", "t2"]
     assert len(analytics.query(store, who, None, None, None, limit=1)["rows"]) == 1
 
 

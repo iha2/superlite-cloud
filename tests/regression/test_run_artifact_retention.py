@@ -1,7 +1,10 @@
 import asyncio
 import contextlib
+import json
 import os
+import subprocess
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -11,7 +14,7 @@ from slcloud.auth import Principal
 from slcloud.engine import Engine
 from slcloud.errors import NotFound
 from slcloud.store import Store
-from slcloud.webapi import runs as web_runs
+from slcloud.webapi import operator_routes, runs as web_runs
 from starlette.requests import Request
 
 
@@ -24,7 +27,7 @@ def test_worker_cleanup_retains_cache_for_existing_runs(monkeypatch, tmp_path):
     class StoreStub:
         def query(self, sql):
             assert "FROM tasks" in sql
-            return [{"workspace": "w", "repo": REPO}]
+            return [{"id": "t_live", "workspace": "w", "repo": REPO, "status": "running"}]
 
     deps = SimpleNamespace(
         settings=SimpleNamespace(data_dir=str(tmp_path)),
@@ -103,7 +106,7 @@ def test_cancelled_waiting_run_uses_retained_gate_ref(monkeypatch):
     })
     task = SimpleNamespace(id="t_wait", status="cancelled", result=None)
 
-    assert web_runs._artifact(object(), task)["ref"] == files.gate_ref(task.id)
+    assert web_runs._artifact(object(), task)["ref"] == files.snapshot_ref(task.id, "a" * 40)
 
 
 def test_failed_after_handback_prefers_existing_final_ref(monkeypatch):
@@ -114,7 +117,7 @@ def test_failed_after_handback_prefers_existing_final_ref(monkeypatch):
     })
     monkeypatch.setattr(web_runs.files, "_has", lambda _cache, ref: ref == files.final_ref(task.id))
 
-    assert web_runs._artifact(object(), task, cache)["ref"] == files.final_ref(task.id)
+    assert web_runs._artifact(object(), task, cache)["ref"] == files.snapshot_ref(task.id, "c" * 40)
 
 
 def test_bundle_generation_runs_off_event_loop_thread(monkeypatch, tmp_path):
@@ -135,17 +138,44 @@ def test_bundle_generation_runs_off_event_loop_thread(monkeypatch, tmp_path):
     monkeypatch.setattr(web_runs.repocache, "cache_for", lambda *args: cache)
     monkeypatch.setattr(web_runs.files, "_has", lambda *args: True)
 
-    def make_bundle(*args):
+    def make_bundle(cache, task_id, out, ref):
         thread_ids.append(threading.get_ident())
-        return str(tmp_path / "made.bundle")
+        assert cache.lock_depth == 0
+        with open(out, "wb") as fh:
+            fh.write(b"bundle")
+        return out
 
     monkeypatch.setattr(web_runs.files, "make_bundle", make_bundle)
+    monkeypatch.setattr(web_runs.files, "_git", lambda cache, args, **kwargs: SimpleNamespace(
+        returncode=0, stdout=("b" * 40 + "\n" if args[0] == "rev-parse" else "")))
     loop_thread = threading.get_ident()
     response = asyncio.run(web_runs.run_bundle(request, "bundle"))
 
     assert thread_ids and thread_ids[0] != loop_thread
-    assert cache.lock_count == 1
-    assert response.path == str(tmp_path / "made.bundle")
+    assert cache.lock_count == 3
+    assert response.path == str(tmp_path / "bundles" / f"t_bundle.{'b' * 40}.bundle")
+
+
+def test_delete_handlers_offload_runview_io(monkeypatch, tmp_path):
+    who = object()
+    deps = {"store": object(), "settings": SimpleNamespace(data_dir=str(tmp_path))}
+    request = Request({"type": "http", "method": "DELETE", "path": "/", "headers": [],
+                       "query_string": b"", "scheme": "http", "server": ("test", 80),
+                       "client": ("test", 1)})
+    request.state.webdeps = deps
+    loop_thread = threading.get_ident()
+    observed = []
+    monkeypatch.setattr(web_runs, "need_session", lambda request: who)
+    monkeypatch.setattr(web_runs, "deps_of", lambda request: deps)
+    monkeypatch.setattr(operator_routes, "_op_run", lambda *args: ({"id": "w"}, who, who))
+    monkeypatch.setattr(operator_routes, "deps_of", lambda request: deps)
+    monkeypatch.setattr(runviews, "delete_run",
+                        lambda *args: observed.append(threading.get_ident()))
+
+    asyncio.run(web_runs.run_delete(request, "run"))
+    asyncio.run(operator_routes.op_run_delete(request, "workspace", "run"))
+
+    assert len(observed) == 2 and all(thread_id != loop_thread for thread_id in observed)
 
 
 class _CacheStub:
@@ -153,10 +183,19 @@ class _CacheStub:
         self.path = path
         self.dropped = []
         self.lock_count = 0
+        self.lock_depth = 0
 
     @contextlib.contextmanager
     def lock(self):
         self.lock_count += 1
+        self.lock_depth += 1
+        try:
+            yield
+        finally:
+            self.lock_depth -= 1
+
+    @contextlib.contextmanager
+    def pin(self):
         yield
 
     def drop_ref(self, ref):
@@ -203,6 +242,208 @@ def _seed_run_bundles(data_dir, task_id):
     for path in paths:
         with open(os.path.join(bundle_dir, path), "wb") as fh:
             fh.write(b"bundle")
+
+
+def _git(*args, cwd=None):
+    env = {**os.environ, "GIT_AUTHOR_NAME": "test", "GIT_AUTHOR_EMAIL": "test@example.com",
+           "GIT_COMMITTER_NAME": "test", "GIT_COMMITTER_EMAIL": "test@example.com"}
+    return subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, text=True,
+                          check=True).stdout.strip()
+
+
+def _seed_cached_commit(tmp_path, data_dir, task, store):
+    origin = tmp_path / "origin"
+    _git("init", "-q", "-b", "main", str(origin))
+    (origin / "README.md").write_text("base\n")
+    _git("add", ".", cwd=origin)
+    _git("commit", "-qm", "base", cwd=origin)
+
+    cache = repocache.cache_for(data_dir, task.ws, str(origin))
+    cache.fetch()
+    checkout = tmp_path / "checkout"
+    _git("clone", "--shared", "--no-checkout", cache.path, str(checkout))
+    _git("checkout", "-q", "-b", "artifact", "main", cwd=checkout)
+    plan = checkout / "docs" / "plans" / "run.review.md"
+    plan.parent.mkdir(parents=True)
+    plan.write_text("# Retained plan\n")
+    _git("add", ".", cwd=checkout)
+    _git("commit", "-qm", "artifact", cwd=checkout)
+    sha = _git("rev-parse", "HEAD", cwd=checkout)
+    with cache.lock():
+        cache.fetch_from(str(checkout), "artifact", files.final_ref(task.id))
+    store.exec("UPDATE tasks SET status='done', result=? WHERE id=?",
+               (json.dumps({"sha": sha, "fetch": "git fetch origin artifact"}), task.id))
+    return cache, sha, plan.relative_to(checkout).as_posix()
+
+
+def test_legacy_finished_artifact_is_snapshotted_before_cache_eviction(
+        store_env, monkeypatch, tmp_path):
+    store, task, who, data_dir = store_env
+    cache, sha, plan_path = _seed_cached_commit(tmp_path, data_dir, task, store)
+    monkeypatch.setattr(repocache, "cache_for", lambda *args: cache)
+    old = time.time() - 20 * 86400
+    os.utime(cache.path, (old, old))
+
+    from slcloud import worker
+    worker._cleanup(SimpleNamespace(
+        settings=SimpleNamespace(data_dir=data_dir),
+        engine=SimpleNamespace(store=store),
+        clock=lambda: time.time() + 15 * 86400,
+    ))
+
+    snapshot = files.snapshot_path(data_dir, task.id, sha)
+    assert os.path.isfile(snapshot)
+    assert not os.path.exists(cache.path)
+    plans = runviews.plan_docs(store, data_dir, who, task.id)
+    assert plans == [{"path": plan_path, "markdown": "# Retained plan\n", "kind": "review"}]
+
+    restored = repocache.cache_for(data_dir, task.ws, task.repo)
+    art = web_runs._artifact(store, runs_task(store, who, task.id), restored)
+    assert web_runs._artifact_files(restored, runs_task(store, who, task.id), art) == [
+        {"path": plan_path, "added": 1, "removed": 0}]
+
+
+def runs_task(store, who, task_id):
+    from slcloud import runs
+    return runs.get_run(store, who, task_id, need="view")
+
+
+def test_cache_eviction_waits_for_shared_snapshot_pin(tmp_path):
+    cache = repocache.cache_for(str(tmp_path), "w", REPO)
+    os.makedirs(os.path.join(cache.path, "objects"))
+    old = time.time() - 20 * 86400
+    os.utime(cache.path, (old, old))
+    now = time.time() + 15 * 86400
+
+    with cache.pin():
+        assert repocache.cleanup(str(tmp_path), set(), now) == []
+        assert os.path.isdir(cache.path)
+    assert repocache.cleanup(str(tmp_path), set(), now) == [cache.path]
+    assert not os.path.exists(cache.path)
+
+
+def test_snapshot_writer_cannot_publish_after_concurrent_delete(
+        store_env, monkeypatch, tmp_path):
+    store, task, who, data_dir = store_env
+    cache, sha, _ = _seed_cached_commit(tmp_path, data_dir, task, store)
+    monkeypatch.setattr(runviews.repocache, "cache_for", lambda *args: cache)
+    original_bundle = cache.bundle
+    bundled, resume = threading.Event(), threading.Event()
+
+    def blocked_bundle(ref, out):
+        result = original_bundle(ref, out)
+        bundled.set()
+        assert resume.wait(2)
+        return result
+
+    monkeypatch.setattr(cache, "bundle", blocked_bundle)
+    failure = []
+    writer = threading.Thread(
+        target=lambda: _save_snapshot_capturing_error(files, cache, task.id, sha, data_dir,
+                                                       store, failure),
+        daemon=True,
+    )
+    writer.start()
+    assert bundled.wait(2)
+    runviews.delete_run(store, who, task.id, data_dir)
+    resume.set()
+    writer.join(3)
+
+    assert not writer.is_alive()
+    assert failure and isinstance(failure[0], FileNotFoundError)
+    assert not os.path.exists(files.snapshot_path(data_dir, task.id, sha))
+    assert not store.query("SELECT 1 FROM tasks WHERE id=?", (task.id,))
+
+
+def test_bundle_writer_uses_immutable_ref_and_cannot_publish_after_delete(
+        store_env, monkeypatch, tmp_path):
+    store, task, who, data_dir = store_env
+    cache, sha, _ = _seed_cached_commit(tmp_path, data_dir, task, store)
+    monkeypatch.setattr(runviews.repocache, "cache_for", lambda *args: cache)
+    original_bundle = web_runs.files.make_bundle
+    bundled, resume = threading.Event(), threading.Event()
+
+    def blocked_bundle(cache_arg, task_id, out, ref):
+        result = original_bundle(cache_arg, task_id, out, ref)
+        bundled.set()
+        assert resume.wait(2)
+        return result
+
+    monkeypatch.setattr(web_runs.files, "make_bundle", blocked_bundle)
+    out = files.snapshot_path(data_dir, task.id, sha)
+    failure = []
+    writer = threading.Thread(
+        target=lambda: _make_bundle_capturing_error(web_runs, cache, task.id, out,
+                                                     files.final_ref(task.id), store, sha, failure),
+        daemon=True,
+    )
+    writer.start()
+    assert bundled.wait(2)
+    runviews.delete_run(store, who, task.id, data_dir)
+    resume.set()
+    writer.join(3)
+
+    assert not writer.is_alive()
+    assert failure and isinstance(failure[0], NotFound)
+    assert not os.path.exists(out)
+    refs = subprocess.run(["git", "-C", cache.path, "for-each-ref", "--format=%(refname)",
+                           f"refs/bundle-build/{task.id}/"], capture_output=True, text=True)
+    assert refs.returncode == 0 and not refs.stdout.strip()
+
+
+def test_bundle_uses_commit_captured_before_source_ref_mutates(
+        store_env, monkeypatch, tmp_path):
+    store, task, _, data_dir = store_env
+    cache, sha, _ = _seed_cached_commit(tmp_path, data_dir, task, store)
+    edited_ref = files.edits_ref(task.id)
+    with cache.lock():
+        files._git(cache, ["update-ref", edited_ref, sha])
+        tree = files._git(cache, ["rev-parse", f"{sha}^{{tree}}"]).stdout.strip()
+        newer = files._git(cache, ["commit-tree", tree, "-p", sha, "-m", "later edit"]).stdout.strip()
+
+    original_bundle = web_runs.files.make_bundle
+    started, resume = threading.Event(), threading.Event()
+
+    def blocked_bundle(cache_arg, task_id, out, ref):
+        assert ref.startswith(f"refs/bundle-build/{task.id}/")
+        started.set()
+        assert resume.wait(2)
+        return original_bundle(cache_arg, task_id, out, ref)
+
+    monkeypatch.setattr(web_runs.files, "make_bundle", blocked_bundle)
+    out = str(tmp_path / "stable.bundle")
+    failure = []
+    writer = threading.Thread(
+        target=lambda: _make_bundle_capturing_error(web_runs, cache, task.id, out,
+                                                     edited_ref, store, sha, failure),
+        daemon=True,
+    )
+    writer.start()
+    assert started.wait(2)
+    with cache.lock():
+        files._git(cache, ["update-ref", edited_ref, newer])
+    resume.set()
+    writer.join(3)
+
+    assert not writer.is_alive() and not failure
+    heads = files._git(cache, ["bundle", "list-heads", out]).stdout.split()
+    assert heads[0] == sha
+    assert files._git(cache, ["rev-parse", edited_ref]).stdout.strip() == newer
+
+
+def _make_bundle_capturing_error(web_runs, cache, task_id, out, ref, store, sha, failure):
+    try:
+        web_runs._make_bundle(cache, task_id, out, ref, store, sha)
+    except Exception as exc:  # noqa: BLE001 - captured for the race assertion
+        failure.append(exc)
+
+
+def _save_snapshot_capturing_error(files, cache, task_id, sha, data_dir, store, failure):
+    try:
+        files.save_snapshot(cache, task_id, sha, files.final_ref(task_id), data_dir,
+                            "main", store)
+    except Exception as exc:  # noqa: BLE001 - captured for the race assertion
+        failure.append(exc)
 
 
 def test_delete_run_removes_bundles_and_all_run_refs(store_env, monkeypatch, tmp_path):

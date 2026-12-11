@@ -139,8 +139,9 @@ describe("run files and give", () => {
     fireEvent.change(await screen.findByLabelText("Give to"), { target: { value: "pat" } });
     fireEvent.click(screen.getByRole("button", { name: "Give run" }));
     await waitFor(() => expect(runsApi.give).toHaveBeenCalledWith("chris/csv_export", "pat"));
-    // The old ref no longer resolves after a give, so the page leaves it instead of reloading it.
-    await waitFor(() => expect(push).toHaveBeenCalledWith("/runs"));
+    // The run remains visible, so navigate by its stable ID instead of the old ref.
+    await waitFor(() => expect(push).toHaveBeenCalledWith("/runs/1"));
+    expect(api.run).toHaveBeenCalledWith("1");
   });
 
   it("header_buttons_compact_right", async () => {
