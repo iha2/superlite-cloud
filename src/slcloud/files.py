@@ -21,6 +21,11 @@ def edits_ref(task_id: str) -> str:
     return f"refs/runs/{task_id}/edits"
 
 
+def final_ref(task_id: str) -> str:
+    """Where a finished run's handed-back commit is kept (outside refs/runs/, which a new run clears)."""
+    return f"refs/final/{task_id}"
+
+
 def _incoming_ref(task_id: str) -> str:
     return f"refs/runs/{task_id}/incoming"
 
@@ -58,9 +63,10 @@ def changed(cache, base: str, sha: str) -> list[str]:
     return sorted(ln for ln in out.splitlines() if ln)
 
 
-def make_bundle(cache, task_id: str, out: str) -> str:
+def make_bundle(cache, task_id: str, out: str, ref: str | None = None) -> str:
+    """Bundle `ref`, the gate ref unless the caller names the one it shows (edits, final)."""
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
-    return cache.bundle(gate_ref(task_id), out)
+    return cache.bundle(ref or gate_ref(task_id), out)
 
 
 def _check(cache, gate_sha, sha):

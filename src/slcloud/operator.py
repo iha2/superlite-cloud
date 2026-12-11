@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from datetime import datetime, timedelta, timezone
 
 from .errors import Conflict, Forbidden, NotFound
@@ -46,8 +47,18 @@ def bootstrap(store, member_id: str) -> bool:
 def grant(store, member_id: str, by: str) -> None:
     with store._lock:
         _need_op(store, by)
-        if not store.query("SELECT 1 FROM members WHERE id=?", (member_id,)):
+        rows = store.query(
+            "SELECT m.password, m.locked, COALESCE(m.removed,0) AS removed, w.deleted_at FROM members m "
+            "LEFT JOIN workspaces w ON w.id=m.workspace WHERE m.id=?", (member_id,))
+        if not rows or rows[0]["removed"]:
             raise NotFound("no such member")
+        m = rows[0]
+        # only a member who finished sign-up and can sign in now: an unenrolled member's pending invite
+        # would let whoever holds it set the new operator's password
+        if not m["password"] or m["locked"] or m["deleted_at"]:
+            raise Conflict("that member has not finished signing up")
+        # an invite issued before the promotion would reset the operator's password: spend them all
+        store.exec("DELETE FROM invites WHERE member=?", (member_id,))
         store.exec("INSERT OR IGNORE INTO operators(member,granted_by,at) VALUES(?,?,?)",
                    (member_id, by, _iso(_now())))
         _audit(store, by, None, "operator.grant", member_id)
@@ -58,10 +69,12 @@ def revoke(store, member_id: str, by: str) -> None:
         _need_op(store, by)
         if not is_operator(store, member_id):
             raise NotFound("not an operator")
-        # count only operators who can still sign in: a removed or locked member's row is no operator
+        # count only operators who can still sign in: a removed or locked member, or one whose workspace
+        # is soft-deleted, is no operator
         if not store.query(
-                "SELECT 1 FROM operators o JOIN members m ON m.id=o.member WHERE o.member<>? AND m.locked=0 "
-                "AND COALESCE(m.removed,0)=0", (member_id,)):
+                "SELECT 1 FROM operators o JOIN members m ON m.id=o.member JOIN workspaces w ON w.id=m.workspace "
+                "WHERE o.member<>? AND m.locked=0 AND COALESCE(m.removed,0)=0 AND w.deleted_at IS NULL",
+                (member_id,)):
             raise Conflict("cannot revoke the last operator")
         store.exec("DELETE FROM operators WHERE member=?", (member_id,))
         _audit(store, by, None, "operator.revoke", member_id)
@@ -95,6 +108,9 @@ def delete_workspace(store, name: str, by: str) -> dict:
                 (ws["id"],)):
             raise Conflict("this workspace holds the last operator: grant operator to someone in another "
                            "workspace first")
+        if store.query("SELECT 1 FROM tasks WHERE workspace=? AND status NOT IN ('done','failed','cancelled') "
+                       "LIMIT 1", (ws["id"],)):
+            raise Conflict("this workspace has live runs: cancel them first")
         now = _now()
         out = {"name": name, "deleted_at": _iso(now), "purge_at": _iso(now + timedelta(days=GRACE_DAYS))}
         store.exec("UPDATE workspaces SET deleted_at=?, purge_at=? WHERE id=?",
@@ -116,8 +132,25 @@ def undo_delete(store, name: str, by: str) -> dict:
         return {"name": name, "deleted_at": None, "purge_at": None}
 
 
-def purge_due(store, now: str) -> list[str]:
-    """Remove workspaces whose purge_at has passed; run_metrics rows stay, anonymised."""
+def _drop_final_refs(data_dir: str, workspace: str, runs: list[dict]) -> None:
+    """Delete each run's refs/final/<id> from its repo cache; a missing cache or a git error is skipped."""
+    from . import files, repocache
+    for r in runs:
+        try:
+            cache = repocache.cache_for(data_dir, workspace, r["repo"] or "")
+            if os.path.isdir(os.path.join(cache.path, "objects")):
+                cache.drop_ref(files.final_ref(r["id"]))
+        except Exception:  # noqa: BLE001 - housekeeping; the rows are what must go
+            pass
+
+
+def purge_due(store, now: str, data_dir: str | None = None) -> list[str]:
+    """Remove workspaces whose purge_at has passed; run_metrics rows stay, anonymised.
+
+    Also drops the run_usage rows and the refs/final/<id> refs of the purged runs. `data_dir` locates the
+    repo caches; it defaults to the folder of the database file."""
+    if data_dir is None:
+        data_dir = "" if store.path == ":memory:" else os.path.dirname(store.path)
     done = []
     with store._lock:
         rows = store.query("SELECT * FROM workspaces WHERE deleted_at IS NOT NULL AND purge_at<=?", (now,))
@@ -131,6 +164,8 @@ def purge_due(store, now: str) -> list[str]:
             for t in ("events", "nudges", "run_shares", "task_files", "notices"):
                 col = "task_id" if t == "task_files" else "task" if t != "nudges" else "task"
                 store.exec(f"DELETE FROM {t} WHERE {col} IN {tsk}", (w,))
+            runs = store.query("SELECT id, repo FROM tasks WHERE workspace=?", (w,))
+            store.exec(f"DELETE FROM run_usage WHERE task IN {tsk}", (w,))
             store.exec(f"DELETE FROM notices WHERE member IN {mem}", (w,))
             store.exec(f"DELETE FROM run_shares WHERE member IN {mem}", (w,))
             store.exec(f"DELETE FROM web_sessions WHERE member IN {mem}", (w,))
@@ -139,6 +174,8 @@ def purge_due(store, now: str) -> list[str]:
             for t in ("tasks", "tokens", "invites", "keys", "webhooks", "lessons", "repos", "learn_rows", "members"):
                 store.exec(f"DELETE FROM {t} WHERE workspace=?", (w,))
             store.exec("DELETE FROM workspaces WHERE id=?", (w,))
+            if data_dir:
+                _drop_final_refs(data_dir, w, runs)
             _audit(store, "system", anon, "workspace.purge", ws["name"])
             done.append(ws["name"])
     return done

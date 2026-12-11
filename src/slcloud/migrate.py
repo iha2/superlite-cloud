@@ -26,6 +26,7 @@ TABLES = {
     "model_prices": "model_prices(model TEXT PRIMARY KEY, provider TEXT, in_per_mtok REAL, out_per_mtok REAL, "
                     "updated_by TEXT, updated_at TEXT)",
     "operators": "operators(member TEXT PRIMARY KEY, granted_by TEXT, at TEXT)",
+    "run_usage": "run_usage(id INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT NOT NULL, usage TEXT NOT NULL, at TEXT)",
 }
 
 # (table, column, type) in the order they are reported
@@ -38,6 +39,7 @@ COLUMNS = [
     ("run_metrics", "cost_source", "TEXT"),
     ("run_metrics", "duration_s", "REAL"),
     ("keys", "set_at", "TEXT"),
+    ("webhooks", "events", "TEXT"),
 ]
 OLD_COLUMNS = [("tasks", "orchestrator", "TEXT"), ("tasks", "waiting_on", "TEXT")]
 
@@ -57,37 +59,56 @@ def _backup(store: Store, data_dir: str, version: str) -> None:
     os.makedirs(os.path.join(data_dir, "backups"), exist_ok=True)
     dest = os.path.join(data_dir, "backups", f"slcloud-{version}-{time.strftime('%Y%m%dT%H%M%S')}-{time.time_ns() % 10**6}.db")
     out = sqlite3.connect(dest)
+    # A second connection reads the last committed state (WAL), so the backup can run while this
+    # one holds the write lock of the migration: it is the schema as it was before any change.
+    src = sqlite3.connect(store.path, timeout=30)
     try:
-        store._db.backup(out)
+        src.backup(out)
     finally:
+        src.close()
         out.close()
 
 
 def apply(store: Store, data_dir: str, version: str) -> list[str]:
-    """Bring the schema up to date; return the steps done, [] when nothing was left to do."""
+    """Bring the schema up to date; return the steps done, [] when nothing was left to do.
+
+    The whole step runs inside one BEGIN IMMEDIATE write transaction, so a second Store or process
+    on the same file waits here, then inspects the schema that the first one left. The backup is
+    taken inside that transaction: it is the state before any change, and only one process makes it.
+    A failure rolls every step back."""
     done: list[str] = []
     with store._lock:
-        have = {r["name"] for r in store.query("SELECT name FROM sqlite_master WHERE type='table'")}
-        missing_tables = [t for t in TABLES if t not in have]
-        missing_cols = [c for c in COLUMNS if not has_column(store, c[0], c[1])]
-        old_missing = [c for c in OLD_COLUMNS if not has_column(store, c[0], c[1])]
-        backfill = _meta(store, "backfill.started_by") != "done"
-        if getattr(store, "existed", False) and _meta(store, "version") != version and data_dir:
-            _backup(store, data_dir, version)
         db = store._db
-        for t, col, typ in old_missing:
-            db.execute(f"ALTER TABLE {t} ADD COLUMN {col} {typ}")
-        for t in missing_tables:
-            db.execute(f"CREATE TABLE IF NOT EXISTS {TABLES[t]}")
-        if missing_tables:
-            done.append("tables")
-        for t, col, typ in missing_cols:
-            db.execute(f"ALTER TABLE {t} ADD COLUMN {col} {typ}")
-            done.append(f"{t}.{col}")
-        if backfill:
-            db.execute("UPDATE tasks SET started_by=owner WHERE started_by IS NULL")
-            db.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('backfill.started_by','done')")
-            done.append("backfill.started_by")
-        db.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('version',?)", (version,))
         db.commit()
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            have = {r["name"] for r in store.query("SELECT name FROM sqlite_master WHERE type='table'")}
+            missing_tables = [t for t in TABLES if t not in have]
+            missing_cols = [c for c in COLUMNS if not has_column(store, c[0], c[1])]
+            old_missing = [c for c in OLD_COLUMNS if not has_column(store, c[0], c[1])]
+            backfill = _meta(store, "backfill.started_by") != "done"
+            if getattr(store, "existed", False) and _meta(store, "version") != version and data_dir \
+                    and getattr(store, "path", "") != ":memory:":
+                _backup(store, data_dir, version)
+            for t, col, typ in old_missing:
+                db.execute(f"ALTER TABLE {t} ADD COLUMN {col} {typ}")
+            for t in missing_tables:
+                db.execute(f"CREATE TABLE IF NOT EXISTS {TABLES[t]}")
+            if missing_tables:
+                done.append("tables")
+            for t, col, typ in missing_cols:
+                db.execute(f"ALTER TABLE {t} ADD COLUMN {col} {typ}")
+                done.append(f"{t}.{col}")
+                if (t, col) == ("webhooks", "events"):
+                    # hooks made before subscriptions existed keep receiving every event ('[]' = all)
+                    db.execute("UPDATE webhooks SET events='[]' WHERE events IS NULL")
+            if backfill:
+                db.execute("UPDATE tasks SET started_by=owner WHERE started_by IS NULL")
+                db.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('backfill.started_by','done')")
+                done.append("backfill.started_by")
+            db.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('version',?)", (version,))
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
     return done

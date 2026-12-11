@@ -94,7 +94,7 @@ describe("new run", () => {
     fireEvent.click(screen.getByRole("button", { name: "Start run" }));
     await waitFor(() =>
       expect(r.create).toHaveBeenCalledWith({
-        repo: "iha2/superlite", base: "main", agent: "claude", orchestrator: "human", prompt: "Fix the login redirect",
+        repo: "https://github.com/iha2/superlite", base: "main", agent: "claude", orchestrator: "human", prompt: "Fix the login redirect",
       }),
     );
     expect(push).toHaveBeenCalledWith("/runs/chris%2Ffix%20the%2Flogin");

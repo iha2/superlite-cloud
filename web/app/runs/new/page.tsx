@@ -15,16 +15,16 @@ import { TextArea } from "@astryxdesign/core/TextArea";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { VStack } from "@astryxdesign/core/VStack";
 import { AppShell } from "@/components/AppShell";
-import { api } from "@/lib/api";
+import { useMe } from "@/lib/useMe";
 import { runsApi } from "@/lib/apiRuns";
 import { wsApi } from "@/lib/apiWorkspace";
-import type { Me, Repo } from "@/lib/types";
+import type { Repo } from "@/lib/types";
 
 const AGENTS = ["claude", "codex"];
 
 export default function NewRunPage() {
   const router = useRouter();
-  const [me, setMe] = useState<Me | null>(null);
+  const me = useMe();
   const [repos, setRepos] = useState<Repo[]>([]);
   const [repo, setRepo] = useState<string | undefined>(undefined);
   const [base, setBase] = useState("main");
@@ -37,7 +37,6 @@ export default function NewRunPage() {
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    api.me().then(setMe);
     const wanted = new URLSearchParams(window.location.search).get("repo");
     wsApi.repos().then((list) => {
       setRepos(list);
@@ -59,8 +58,15 @@ export default function NewRunPage() {
     if (!repo || !prompt.trim() || busy) return;
     setBusy(true);
     setError(null);
+    // The server hands this to the worker as the Git remote, so send the repo's URL, not its display name.
+    const url = repos.find((r) => r.name === repo)?.url;
+    if (!url) {
+      setBusy(false);
+      setError("pick a repo from the list");
+      return;
+    }
     const res = await runsApi.create({
-      repo,
+      repo: url,
       base,
       agent,
       ...(name.trim() ? { name: name.trim() } : {}),

@@ -125,7 +125,8 @@ def test_check4_resume_names_files(rig):
     assert "a.txt" in out and PLAN in out and "Reread them" in out
     assert origin_show(rig, f"{t.result['branch']}:a.txt").endswith("edited\n")
     assert "T2 more" in origin_show(rig, f"{t.result['branch']}:{PLAN}")
-    assert filestore.get(rig.e.store, rig.id) is None
+    final = filestore.get(rig.e.store, rig.id)  # the gate row is replaced by the handed-back commit
+    assert final["sha"] == t.result["sha"] and final["edits"] is None
 
 
 def test_check5_branch_only_after_publish(rig):

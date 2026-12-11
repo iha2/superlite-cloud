@@ -15,9 +15,9 @@ import { VStack } from "@astryxdesign/core/VStack";
 import { AppShell } from "@/components/AppShell";
 import { relTime } from "@/components/RunsTable";
 import styles from "@/components/StatusBadge.module.css";
-import { api } from "@/lib/api";
 import { wsApi } from "@/lib/apiWorkspace";
-import type { Me, Repo, RepoCheck } from "@/lib/types";
+import { useMe } from "@/lib/useMe";
+import type { Repo, RepoCheck } from "@/lib/types";
 import { repoHref } from "@/lib/repoHref";
 
 
@@ -32,7 +32,7 @@ function Access({ repo }: { repo: Repo }) {
 }
 
 export default function ReposPage() {
-  const [me, setMe] = useState<Me | null>(null);
+  const me = useMe();
   const [repos, setRepos] = useState<Repo[]>([]);
   const [url, setUrl] = useState("");
   const [check, setCheck] = useState<RepoCheck | null>(null);
@@ -41,7 +41,6 @@ export default function ReposPage() {
 
   const load = useCallback(() => wsApi.repos().then(setRepos), []);
   useEffect(() => {
-    api.me().then(setMe);
     load();
   }, [load]);
 

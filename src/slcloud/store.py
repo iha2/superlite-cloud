@@ -40,7 +40,8 @@ def _version() -> str:
 class Store:
     def __init__(self, path: str, migrate: bool = True):
         self._lock = threading.RLock()
-        self._db = sqlite3.connect(path, check_same_thread=False)
+        self.path = path
+        self._db = sqlite3.connect(path, check_same_thread=False, timeout=30)
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA journal_mode=WAL")
         with self._lock:

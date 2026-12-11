@@ -1,33 +1,62 @@
 "use client";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api";
 import type { RunEvent, RunSummary, Status, StatusEvent } from "./types";
 
 const FINAL: Status[] = ["done", "failed", "cancelled"];
-const KINDS = [
-  "status", "text", "tool", "nudge", "question", "plan", "answer",
-  "approve", "result", "error", "share", "message",
+// EventSource delivers a named event only to a listener registered for that name, so every kind the
+// server emits must be listed: Capture (text, thinking, tool, file, status, agent), the worker (plan,
+// published, nudge, notice, result, question, rename, handback) and runs.give (given).
+export const KINDS = [
+  "status", "text", "thinking", "tool", "file", "agent",
+  "plan", "published", "nudge", "notice", "result", "question", "rename", "handback", "given",
+  "answer", "approve", "error", "share", "message",
 ];
+
+// The workspace stream only announces status changes, so progress inside a running run (step, doing,
+// updated) is picked up by reloading the summaries on this interval while any run is still active.
+export const REFRESH_MS = 10_000;
 
 export function useRuns(scope: "team" | "mine" | "shared"): {
   runs: RunSummary[];
   live: boolean;
+  refresh: () => void;
 } {
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [live, setLive] = useState(false);
+  const reload = useRef<() => void>(() => {});
 
   useEffect(() => {
     let es: EventSource | null = null;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let dead = false;
     let known = new Set<string>();
+    let active = false;
+    let loading = false;
+    let again = false;
 
-    const load = async () => {
-      const list = await api.runs(scope);
-      if (dead) return;
-      known = new Set(list.map((r) => r.ref));
-      setRuns(list);
+    // One load at a time; a request made meanwhile runs once more after it, so the last answer wins.
+    const load = async (): Promise<void> => {
+      if (loading) {
+        again = true;
+        return;
+      }
+      loading = true;
+      try {
+        const list = await api.runs(scope);
+        if (dead) return;
+        known = new Set(list.map((r) => r.ref));
+        active = list.some((r) => !FINAL.includes(r.status));
+        setRuns(list);
+      } finally {
+        loading = false;
+      }
+      if (again && !dead) {
+        again = false;
+        await load();
+      }
     };
+    reload.current = () => void load();
 
     const connect = () => {
       es = new EventSource("/web/api/events");
@@ -40,12 +69,12 @@ export function useRuns(scope: "team" | "mine" | "shared"): {
           return;
         }
         if (known.has(ev.ref)) {
+          // Show the new status at once, then replace the whole row: updated, step and doing changed too.
           setRuns((cur) =>
             cur.map((r) => (r.ref === ev.ref ? { ...r, status: ev.to } : r)),
           );
-        } else {
-          void load();
         }
+        void load();
       });
       es.onerror = () => {
         setLive(false);
@@ -57,19 +86,26 @@ export function useRuns(scope: "team" | "mine" | "shared"): {
 
     void load();
     connect();
+    const tick = setInterval(() => {
+      if (active) void load();
+    }, REFRESH_MS);
     return () => {
       dead = true;
+      reload.current = () => {};
       if (timer) clearTimeout(timer);
+      clearInterval(tick);
       es?.close();
     };
   }, [scope]);
 
-  return { runs, live };
+  const refresh = useCallback(() => reload.current(), []);
+  return { runs, live, refresh };
 }
 
 export function useRunFeed(
   ref: string,
   enabled: boolean,
+  ws?: string,
 ): { events: RunEvent[]; open: boolean } {
   const [events, setEvents] = useState<RunEvent[]>([]);
   const [open, setOpen] = useState(false);
@@ -79,7 +115,9 @@ export function useRunFeed(
     if (!enabled) return;
     seen.current = new Set();
     setEvents([]);
-    const es = new EventSource(`/web/api/run-events?ref=${encodeURIComponent(ref)}`);
+    // An operator reads runs of any workspace through the operator path.
+    const base = ws ? `/web/api/operator/workspaces/${encodeURIComponent(ws)}/run-events` : "/web/api/run-events";
+    const es = new EventSource(`${base}?ref=${encodeURIComponent(ref)}`);
     es.onopen = () => setOpen(true);
     const onEv = (kind: string) => (m: Event) => {
       const me = m as MessageEvent;
@@ -104,7 +142,7 @@ export function useRunFeed(
       if (es.readyState === 2) setOpen(false);
     };
     return () => es.close();
-  }, [ref, enabled]);
+  }, [ref, enabled, ws]);
 
   return { events, open: enabled && open };
 }

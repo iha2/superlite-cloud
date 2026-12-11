@@ -52,9 +52,11 @@ def _fakes(monkeypatch):
     }
     for n, m in mods.items():
         monkeypatch.setitem(sys.modules, f"slcloud.{n}", m)
+    from slcloud import keytest
+    monkeypatch.setattr(keytest, "test_key", lambda provider, key: (True, "works"))  # no network
 
 
-def _query(store, who, frm, to, group_by, fmt="json", since=None):
+def _query(store, who, frm, to, group_by, fmt="json", since=None, workspace=None, limit=None):
     CALLS.append(("query", (who.handle, who.role, frm, to, group_by, fmt, since)))
     if group_by not in (None, "person"):
         raise ValueError("bad group_by")
@@ -62,7 +64,7 @@ def _query(store, who, frm, to, group_by, fmt="json", since=None):
         return "task,started_by\n"
     if group_by:
         return {"groups": [{"key": who.handle}]}
-    return {"runs": [{"outcome": "done", "agent": "claude", "total_min": 3, "cost_usd": 0.5}]}
+    return {"rows": [{"outcome": "done", "agent": "claude", "total_min": 3, "cost_usd": 0.5}], "next": None}
 
 
 @pytest.fixture
@@ -118,9 +120,9 @@ def session(env, handle):
 def test_admin_routes_403(env):
     c = session(env, "bob")
     for method, path, body in (("put", "provider-keys/openai", {"key": "sk-x"}), ("delete", "provider-keys/openai", None),
-                               ("get", "provider-keys", None), ("post", "webhooks", {"url": "https://h.example", "secret": "s"}),
+                               ("post", "webhooks", {"url": "https://h.example", "secret": "s"}),
                                ("delete", "webhooks/h1", None), ("post", "webhooks/h1/test", None),
-                               ("get", "webhooks", None), ("get", "lessons", None),
+                               ("get", "webhooks", None),
                                ("post", "lessons/l1/approve", None), ("post", "lessons/l1/withdraw", None),
                                ("post", "repos", {"url": "https://github.com/a/b"}), ("delete", "repos/acme/app", None)):
         r = c.request(method, f"/web/api/{path}", json=body, headers=ORIGIN)
@@ -128,6 +130,7 @@ def test_admin_routes_403(env):
     assert not [x for x in CALLS if x[0] != "query"]
     c.cookies.clear()
     assert c.get("/web/api/provider-keys").status_code == 401
+    assert c.get("/web/api/lessons").status_code == 401
     session(env, "ada")
     assert c.put("/web/api/provider-keys/openai", json={"key": "sk-x"}).status_code == 403  # no Origin
 

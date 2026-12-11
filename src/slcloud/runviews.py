@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
@@ -122,16 +123,34 @@ def view_run(store: Store, who: Principal, ref: str) -> dict:
     return out
 
 
+def _plans_of(cache, task: Task, sha: str) -> list[str]:
+    """Plan documents the commit adds on top of the run's base."""
+    p = files._git(cache, ["merge-base", task.base, sha], check=False)
+    base = p.stdout.strip() if p.returncode == 0 else ""
+    if not base:
+        return []
+    return [n for n in files.changed(cache, base, sha) if n.startswith("docs/plans/") and n.endswith(".md")]
+
+
 def plan_docs(store: Store, data_dir: str, who: Principal, ref: str) -> list[dict]:
-    """Plan files at the edits-else-gate commit: secrets masked, each capped at 256 KB."""
+    """Plan files at the edits-else-gate commit (else the handed-back one): secrets masked, each capped at 256 KB."""
     task: Task = runs.get_run(store, who, ref, need="view")
     row = filestore.get(store, task.id)
-    if not row or not row["sha"] or not row["plans"]:
-        return []
-    sha = row["edits"]["sha"] if row["edits"] else row["sha"]
     cache = repocache.cache_for(data_dir, task.ws, task.repo)
+    if row and row["sha"]:
+        sha, plans = (row["edits"]["sha"] if row["edits"] else row["sha"]), row["plans"]
+    else:
+        # The gate row is deleted when the run resumes: read the handed-back commit instead.
+        res = task.result if isinstance(task.result, dict) else {}
+        sha = res.get("sha") if task.status == "done" and isinstance(res.get("sha"), str) else ""
+        try:
+            plans = _plans_of(cache, task, sha) if sha else []
+        except (RuntimeError, OSError):
+            plans = []
+    if not sha or not plans:
+        return []
     out = []
-    for path in row["plans"]:
+    for path in plans:
         if not isinstance(path, str):
             continue
         try:
@@ -145,8 +164,10 @@ def plan_docs(store: Store, data_dir: str, who: Principal, ref: str) -> list[dic
     return out
 
 
-def delete_run(store: Store, who: Principal, ref: str) -> None:
-    """Owner or admin deletes a finished run; its run_metrics row stays so stats survive."""
+def delete_run(store: Store, who: Principal, ref: str, data_dir: str | None = None) -> None:
+    """Owner or admin deletes a finished run; its run_metrics row stays so stats survive.
+
+    Its refs/final/<id> ref is dropped from the repo cache too (`data_dir` defaults to the database folder)."""
     task = runs.get_run(store, who, ref, need="owner")
     share_col = "task" if migrate.has_column(store, "run_shares", "task") else "task_id"
     with store._lock:
@@ -159,7 +180,7 @@ def delete_run(store: Store, who: Principal, ref: str) -> None:
                 raise Conflict("run is still live")
             for sql in ("DELETE FROM events WHERE task=?", f"DELETE FROM run_shares WHERE {share_col}=?",
                         "DELETE FROM task_files WHERE task_id=?", "DELETE FROM nudges WHERE task=?",
-                        "DELETE FROM notices WHERE task=?"):
+                        "DELETE FROM notices WHERE task=?", "DELETE FROM run_usage WHERE task=?"):
                 db.execute(sql, (task.id,))
             db.execute("INSERT INTO audit(at,actor,workspace,action,target,detail) VALUES(?,?,?,?,?,?)",
                        (datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), who.member, task.ws,
@@ -168,3 +189,17 @@ def delete_run(store: Store, who: Principal, ref: str) -> None:
         except Exception:
             db.rollback()
             raise
+    _drop_final_ref(store, task, data_dir)
+
+
+def _drop_final_ref(store: Store, task: Task, data_dir: str | None) -> None:
+    if data_dir is None:
+        data_dir = "" if store.path == ":memory:" else os.path.dirname(store.path)
+    if not data_dir:
+        return
+    try:
+        cache = repocache.cache_for(data_dir, task.ws, task.repo or "")
+        if os.path.isdir(os.path.join(cache.path, "objects")):
+            cache.drop_ref(files.final_ref(task.id))
+    except Exception:  # noqa: BLE001 - the run is already deleted; a stale ref is only garbage
+        pass

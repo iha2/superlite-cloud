@@ -17,34 +17,52 @@ from .errors import NotFound, Rejected
 from .store import Store
 
 
+# task status -> the event name a hook subscribes to (statuses not listed use their own name)
+_EVENT_OF = {"running": "started"}
+
+
 def sign(secret: str, body: bytes) -> str:
     return "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
 
 
 class Notifier:
-    """Posts a signed task snapshot to each webhook of the task's workspace."""
+    """Posts a signed task snapshot to each webhook of the task's workspace.
 
-    def __init__(self, store: Store, post=httpx.post):
+    Delivery follows the same policy as the Test button: public hosts only, the connection pinned to
+    the checked address (Host and SNI kept), no redirects. A hook URL that fails the check is skipped."""
+
+    def __init__(self, store: Store, post=None, resolve=socket.getaddrinfo):
         self._store = store
-        self._post = post
+        self._post = post if post is not None else _client_post
+        self._resolve = resolve
 
     def __call__(self, task) -> None:
         ws = getattr(task, "workspace", None) or getattr(task, "ws", None)
         try:
-            hooks = self._store.query("SELECT url, secret FROM webhooks WHERE workspace=?", (ws,))
+            cols = "url, secret, events" if migrate.has_column(self._store, "webhooks", "events") else "url, secret"
+            hooks = self._store.query(f"SELECT {cols} FROM webhooks WHERE workspace=?", (ws,))
         except Exception:
             return
+        name = _EVENT_OF.get(getattr(task, "status", None), getattr(task, "status", None))
         body = json.dumps({"task": task.public()}, sort_keys=True).encode()
         for h in hooks:
+            subs = {e.removeprefix("run.") for e in _events(h.get("events"))}
+            if subs and name not in subs:  # a selection limits delivery; none (NULL or []) means every event
+                continue
             try:
+                ip = _public_url(h["url"], self._resolve)
+                url, host_hdr, ext = _pinned(h["url"], ip)
                 self._post(
-                    h["url"],
+                    url,
                     content=body,
                     headers={
                         "Content-Type": "application/json",
+                        **host_hdr,
                         "X-Slcloud-Signature": sign(h["secret"] or "", body),
                     },
                     timeout=10,
+                    follow_redirects=False,
+                    extensions=ext,
                 )
             except Exception:
                 continue

@@ -10,6 +10,7 @@ import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 from slcloud import files, filestore, gitops, names, repocache
@@ -41,6 +42,8 @@ class Deps:
     settings: Any
     clock: Callable[[], float] = time.time
     poll: float = 0.5
+    purge_every: float = 900.0  # seconds between purges of workspaces past their undo window
+    last_purge: float | None = None
     cli: list[str] = field(default_factory=lambda: [
         "bash", "/opt/superlite/skills/swarm/scripts/superlite-cli"])
 
@@ -149,13 +152,32 @@ def _fail(task, deps: Deps, message: str, secrets: list[str] | None = None):
 
 
 def _record_metrics(task, deps: Deps, status: str | None, box: dict) -> None:
-    """One run_metrics row per run, when it ends (done, failed or cancelled)."""
-    if status not in _TERMINAL:
-        return
+    """One run_metrics row per run, when it ends (done, failed or cancelled). When the run only
+    pauses (plan gate, question) its usage is kept, so the final row counts every attempt."""
     try:
         from slcloud import metrics
-        metrics.record_run(deps.engine.store, task.id, usage_of(box.get("driver")))
+        if status == "waiting":
+            metrics.save_usage(deps.engine.store, task.id, usage_of(box.get("driver")))
+        elif status in _TERMINAL:
+            metrics.record_run(deps.engine.store, task.id, usage_of(box.get("driver")), box.get("changed"))
     except Exception:  # noqa: BLE001 - bookkeeping must not fail the run
+        pass
+
+
+def _keep_final(task, deps: Deps, cache, hb, box: dict) -> None:
+    """Keep the handed-back commit reachable and record it, so Files, Diff, Bundle and the plan
+    documents of a finished run do not depend on the temporary gate row that resuming deletes."""
+    try:
+        with cache.lock():
+            subprocess.run(["git", "-C", cache.path, "update-ref", files.final_ref(task.id), hb.sha],
+                           capture_output=True, timeout=60, check=True)
+            base = _base_sha(cache, task.base, hb.sha)
+            names_ = files.changed(cache, base, hb.sha) if base else None
+        if names_ is not None:
+            box["changed"] = len(names_)
+        plans = [p for p in names_ or [] if _is_plan(p)]
+        filestore.set_gate(deps.engine.store, task.id, hb.branch, hb.sha, hb.pushed, plans, hb.bundle or "")
+    except Exception:  # noqa: BLE001 - the run is handed back; this is bookkeeping
         pass
 
 
@@ -448,6 +470,7 @@ def _run_task(task, deps: Deps, run_dir: str, box: dict | None = None):
         eng.add_live_event(task.id, "result", {"text": final})
         result = {k: mask(v, secrets) if isinstance(v, str) else v
                   for k, v in dataclasses.asdict(hb).items()}
+        _keep_final(task, deps, cache, hb, box)
         return eng.transition(task.id, "done", result=result)
     except Exception as exc:  # noqa: BLE001 - any failure fails the task, masked
         return _fail(task, deps, f"{type(exc).__name__}: {exc}", secrets)
@@ -464,7 +487,22 @@ def _cleanup(deps: Deps) -> None:
         pass
 
 
+def _purge(deps: Deps) -> None:
+    """Purge workspaces whose undo window has passed; at most once per `purge_every`, idle or busy."""
+    now = deps.clock()
+    if deps.last_purge is not None and now - deps.last_purge < deps.purge_every:
+        return
+    deps.last_purge = now
+    try:
+        from slcloud import operator
+        stamp = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        operator.purge_due(deps.engine.store, stamp)
+    except Exception:  # noqa: BLE001 - housekeeping must never stop the worker
+        pass
+
+
 def loop_once(deps: Deps) -> bool:
+    _purge(deps)
     try:
         if publish_pending(deps):
             return True

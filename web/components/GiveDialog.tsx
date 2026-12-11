@@ -9,8 +9,9 @@ import { Banner } from "@astryxdesign/core/Banner";
 import { Dialog } from "@astryxdesign/core/Dialog";
 import { runsApi } from "@/lib/apiRuns";
 
-// Hand a run to another member. The caller refetches on onDone.
-export function GiveDialog({ runRef, onDone }: { runRef: string; onDone: () => void }) {
+// Hand a run to another member. After a transfer the old ref no longer resolves, so onDone gets the
+// new owner-qualified ref (when the server sent one) and the caller decides where to go.
+export function GiveDialog({ runRef, onDone }: { runRef: string; onDone: (newRef?: string) => void }) {
   const [open, setOpen] = useState(false);
   const [to, setTo] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -34,7 +35,7 @@ export function GiveDialog({ runRef, onDone }: { runRef: string; onDone: () => v
       return;
     }
     close(false);
-    onDone();
+    onDone(r.ref);
   };
 
   return (

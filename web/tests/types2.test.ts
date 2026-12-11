@@ -16,6 +16,8 @@ describe("types2", () => {
     const chk: RepoCheck = { read: true, push: false, default_branch: null, error: null };
     const pk: ProviderKey = { provider: "p", label: "P", used_by: [], masked: null, tested_at: null };
     const wh: Webhook = { id: "1", url: "u", events: ["done"], last_status: null, last_at: null };
+    const approved: Lesson["state"] = "approved";
+    expect(approved).toBe("approved");
     const l: Lesson = { id: "1", text: "t", state: "pending", from_run: null, by: null, at: "" };
     const st: Stats = {
       runs: 1, done: 1, failed: 0, cancelled: 0, median_min: 1, cost_usd: 0,

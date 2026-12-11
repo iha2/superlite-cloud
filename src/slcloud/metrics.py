@@ -32,11 +32,39 @@ def _tokens(v: object) -> int:
     return max(0, int(n)) if n is not None else 0
 
 
-def _minutes(a: str | None, b: str | None) -> float:
+def _minutes(a: str | None, b: str | None) -> float | None:
+    """Minutes from a to b; None when either is missing or unreadable (unknown, never 0)."""
     try:
         return max(0.0, round((datetime.fromisoformat(b) - datetime.fromisoformat(a)).total_seconds() / 60, 3))
     except (TypeError, ValueError):
-        return 0.0
+        return None
+
+
+def _phases(store: Store, task_id: str, status: str) -> dict[str, float | None]:
+    """Queued, running and waiting minutes from the run's status events.
+
+    The history has to be whole (it starts queued and ends at the final status) or every phase is
+    None: a run whose events are missing has unknown timing, not zero. Waiting is always for a
+    person (a plan to approve or a question), so human wait equals waiting."""
+    unknown = {"queued_min": None, "running_min": None, "waiting_min": None, "human_wait_min": None}
+    marks = []
+    for e in store.query("SELECT data, at FROM events WHERE task=? AND kind='status' ORDER BY id", (task_id,)):
+        try:
+            to = json.loads(e["data"] or "{}").get("to")
+        except (ValueError, AttributeError):
+            return unknown
+        marks.append((to, e["at"]))
+    if len(marks) < 2 or marks[0][0] != "queued" or marks[-1][0] != status:
+        return unknown
+    spent = {"queued": 0.0, "running": 0.0, "waiting": 0.0}
+    for (state, at), (_, nxt) in zip(marks, marks[1:]):
+        gap = _minutes(at, nxt)
+        if gap is None:
+            return unknown
+        if state in spent:
+            spent[state] += gap
+    return {"queued_min": round(spent["queued"], 3), "running_min": round(spent["running"], 3),
+            "waiting_min": round(spent["waiting"], 3), "human_wait_min": round(spent["waiting"], 3)}
 
 
 def _price(store: Store, model: str | None) -> dict | None:
@@ -46,39 +74,80 @@ def _price(store: Store, model: str | None) -> dict | None:
     return rows[0] if rows else None
 
 
-def record_run(store: Store, task_id: str, usage: dict | None) -> dict:
-    """Write (or update) the run's metrics row. Cost: reported by the agent, else tokens x price, else None."""
-    rows = store.query("SELECT * FROM tasks WHERE id=?", (task_id,))
-    if not rows:
-        raise NotFound(f"task {task_id}")
-    t = rows[0]
-    u = usage if isinstance(usage, dict) else {}
+def save_usage(store: Store, task_id: str, usage: dict | None) -> None:
+    """Keep one execution attempt's usage when the run pauses (plan gate, question): the next attempt
+    starts a fresh driver, so without this the planning tokens and cost would be lost."""
+    if not isinstance(usage, dict):
+        return
+    store.exec("INSERT INTO run_usage(task, usage, at) VALUES(?,?,?)", (task_id, json.dumps(usage), _now()))
+
+
+def _prior_usage(store: Store, task_id: str) -> list[dict]:
+    try:
+        rows = store.query("SELECT usage FROM run_usage WHERE task=? ORDER BY id", (task_id,))
+    except Exception:  # noqa: BLE001 - an old database without the table: no earlier attempts
+        return []
+    out = []
+    for r in rows:
+        try:
+            u = json.loads(r["usage"])
+        except ValueError:
+            continue
+        if isinstance(u, dict):
+            out.append(u)
+    return out
+
+
+def _attempt(store: Store, u: dict) -> tuple[str | None, int, int, float | None, str]:
+    """(model, tokens in, tokens out, cost, source) of one attempt."""
     model = u.get("model") if isinstance(u.get("model"), str) and u.get("model") else None
     tin, tout = _tokens(u.get("input_tokens")), _tokens(u.get("output_tokens"))
     reported, price = _num(u.get("cost_usd")), _price(store, model)
     if reported is not None:
-        cost, source = max(0.0, round(reported, 6)), "reported"
-    elif price is not None:
-        cost = max(0.0, round((tin * price["in_per_mtok"] + tout * price["out_per_mtok"]) / 1e6, 6))
-        source = "price"
-    else:
-        cost, source = None, "none"
+        return model, tin, tout, max(0.0, round(reported, 6)), "reported"
+    if price is not None:
+        return (model, tin, tout,
+                max(0.0, round((tin * price["in_per_mtok"] + tout * price["out_per_mtok"]) / 1e6, 6)), "price")
+    return model, tin, tout, None, "none"
+
+
+def record_run(store: Store, task_id: str, usage: dict | None, files_changed: int | None = None) -> dict:
+    """Write (or update) the run's metrics row. Cost: reported by the agent, else tokens x price, else None.
+
+    `usage` is the last attempt; earlier attempts (saved by save_usage at each pause) are added to it.
+    `files_changed` is the size of the handed-back commit's diff; a run with no hand-back changed 0
+    files, and a hand-back whose diff could not be read is None (unknown)."""
+    rows = store.query("SELECT * FROM tasks WHERE id=?", (task_id,))
+    if not rows:
+        raise NotFound(f"task {task_id}")
+    t = rows[0]
+    attempts = [_attempt(store, u) for u in [*_prior_usage(store, task_id), usage if isinstance(usage, dict) else {}]]
+    model = next((a[0] for a in reversed(attempts) if a[0]), None)
+    tin, tout = sum(a[1] for a in attempts), sum(a[2] for a in attempts)
+    known = [a for a in attempts if a[3] is not None]
+    sources = {a[4] for a in known}
+    cost = round(sum(a[3] for a in known), 6) if known else None
+    source = "none" if not known else sources.pop() if len(sources) == 1 and len(known) == len(attempts) else "mixed"
     one = lambda sql: store.query(sql, (task_id,))[0]["n"]  # noqa: E731
-    tf = store.query("SELECT pushed, edits_files FROM task_files WHERE task_id=?", (task_id,))
     try:
-        changed = len(json.loads(tf[0]["edits_files"] or "[]")) if tf else 0
+        res = json.loads(t["result"]) if t.get("result") else None
     except ValueError:
-        changed = 0
+        res = None
+    res = res if isinstance(res, dict) else None
+    if res is None:
+        changed: int | None = 0
+    else:
+        changed = files_changed if isinstance(files_changed, int) and files_changed >= 0 else None
     total = _minutes(t["created"], t["updated"])
     vals = {"task": task_id, "workspace": t["workspace"], "started_by": t.get("started_by") or t["owner"],
             "owner": t["owner"], "agent": t["agent"], "repo": t["repo"], "outcome": t["status"],
-            "created": t["created"], "ended": t["updated"], "queued_min": 0, "running_min": 0, "waiting_min": 0,
-            "total_min": total, "human_wait_min": 0,
+            "created": t["created"], "ended": t["updated"], **_phases(store, task_id, t["status"]),
+            "total_min": total,
             "nudges": one("SELECT COUNT(*) n FROM nudges WHERE task=?"),
             "questions": one("SELECT COUNT(*) n FROM events WHERE kind='question' AND task=?"),
-            "pushed": int(bool(tf and tf[0]["pushed"])), "files_changed": changed,
+            "pushed": int(bool(res and res.get("pushed"))), "files_changed": changed,
             "tokens_in": tin, "tokens_out": tout, "cost_usd": cost, "model": model,
-            "cost_source": source, "duration_s": round(total * 60, 3)}
+            "cost_source": source, "duration_s": None if total is None else round(total * 60, 3)}
     sets = ", ".join(f"{c}=excluded.{c}" for c in _COLS[1:])
     store.exec(f"INSERT INTO run_metrics({', '.join(_COLS)}) VALUES({', '.join('?' * len(_COLS))}) "
                f"ON CONFLICT(task) DO UPDATE SET {sets}", tuple(vals[c] for c in _COLS))

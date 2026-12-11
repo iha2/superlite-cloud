@@ -80,6 +80,7 @@ def test_deleted_workspace_locks_sessions(st):
     operator.bootstrap(st, mid)
     other = auth.create_workspace(st, "other")
     op2 = members.create_member(st, other, "op2", "o@x.io", "admin")
+    st.exec("UPDATE members SET password=? WHERE id=?", (accounts.hash_password(PW), op2))  # enrolled first
     operator.grant(st, op2, mid)
     now = time.time()
     sid = accounts.sign_in(st, "boss", PW, now)

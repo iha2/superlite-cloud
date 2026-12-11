@@ -66,8 +66,11 @@ def _nf() -> JSONResponse:
 
 
 def _member_ok(store, member: str) -> bool:
-    rows = store.query("SELECT locked FROM members WHERE id=?", (member,))
-    return bool(rows) and not rows[0]["locked"]  # a locked or removed member's open stream closes
+    rows = store.query(
+        "SELECT m.locked FROM members m WHERE m.id=? AND "
+        "NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.id=m.workspace AND w.deleted_at IS NOT NULL)", (member,))
+    # a locked or removed member's open stream closes, and so does one whose workspace was soft-deleted
+    return bool(rows) and not rows[0]["locked"]
 
 
 def run_stream(engine, store, who, ref: str, after: int):

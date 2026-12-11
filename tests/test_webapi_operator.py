@@ -44,8 +44,21 @@ class FakeKeys:
         self._audit(by, "factory_token.remove", provider)
 
 
+class _Proc:
+    def __init__(self, rc, out=""):
+        self.returncode, self.stdout = rc, out
+
+
+def _offline(monkeypatch):
+    """No network and no subprocess: every token tests good, every agent reports version 1.0."""
+    from slcloud import keytest
+    monkeypatch.setattr(keytest, "test_key", lambda provider, key, **kw: (True, "works"))
+    monkeypatch.setattr(operator_routes, "_run", lambda argv, **kw: _Proc(0, f"{argv[0]} 1.0\n"))
+
+
 @pytest.fixture
 def env(tmp_path, monkeypatch):
+    _offline(monkeypatch)
     store = Store(str(tmp_path / "s.db"))
     migrate.apply(store, "", "test")
     settings = Settings(data_dir=str(tmp_path), db_path=str(tmp_path / "s.db"), work_dir=str(tmp_path / "w"),
@@ -87,8 +100,8 @@ CALLS = [("GET", "/workspaces", None), ("POST", "/workspaces", {"name": "x", "ad
 
 def test_operator_only(env):
     calls = [(m, BASE + p, b) for m, p, b in CALLS] + [
-        ("GET", "/web/api/agent-tokens", None), ("PUT", "/web/api/agent-tokens/openai", {"token": "sk-abcd1234"}),
-        ("DELETE", "/web/api/agent-tokens/openai", None)]
+        ("PUT", "/web/api/agent-tokens/openai", {"token": "sk-abcd1234"}),
+        ("DELETE", "/web/api/agent-tokens/openai", None)]  # GET is open to every signed-in user
     for who, status in ((None, 401), ("ada", 403), ("bob", 403)):
         env.c.cookies.clear()
         if who:
@@ -139,7 +152,7 @@ def test_listing_and_tokens_masked(env):
     assert names["acme"]["members"] == 2 and names["acme"]["admins"] == ["ada"]
     assert c.put("/web/api/agent-tokens/openai", json={"token": "sk-secret-abcd1234"}, headers=ORIGIN).status_code == 200
     r = c.get("/web/api/agent-tokens")
-    row = next(t for t in r.json() if t["agent"] == "openai")
+    row = next(t for t in r.json() if t["agent"] == "codex")  # codex runs on the openai token
     assert row["ready"] and row["masked"].endswith("1234") and "secret" not in r.text
     assert c.get(f"{BASE}/operators").json() == ["op1"]
 
@@ -173,8 +186,9 @@ def test_mounts_product(env):
     assert env.c.get("/web/api/repos").status_code != 404 or "/web/api/repos" in paths
 
 
-def test_built_app_sets_factory_token_with_real_vault(tmp_path):
+def test_built_app_sets_factory_token_with_real_vault(tmp_path, monkeypatch):
     """The assembled app hands a real Vault to the router: a factory token is sealed, listed masked, audited."""
+    _offline(monkeypatch)
     settings = Settings(data_dir=str(tmp_path), db_path=str(tmp_path / "b.db"), work_dir=str(tmp_path / "w"),
                         master_key="k", sandbox="process", public_url="http://testserver",
                         web_url="http://127.0.0.1:9")
@@ -188,7 +202,7 @@ def test_built_app_sets_factory_token_with_real_vault(tmp_path):
         assert c.post("/web/api/signin", json={"handle": "op1", "password": PW}, headers=ORIGIN).status_code == 200
         r = c.put("/web/api/agent-tokens/openai", json={"token": "sk-secret-abcd1234"}, headers=ORIGIN)
         assert r.status_code == 200, r.text
-        row = next(t for t in c.get("/web/api/agent-tokens").json() if t["agent"] == "openai")
+        row = next(t for t in c.get("/web/api/agent-tokens").json() if t["agent"] == "codex")
         assert row["ready"] and row["masked"].endswith("1234")
     ct = store.query("SELECT ciphertext FROM factory_tokens WHERE agent='openai'")[0]["ciphertext"]
     assert "secret" not in ct and Vault(store, "k").unseal(ct) == "sk-secret-abcd1234"

@@ -5,12 +5,18 @@ from slcloud.errors import Forbidden, NotFound
 from slcloud.store import Store
 
 
+def _enrolled(st, mid):
+    """A member who finished sign-up (has a password): only they can be granted operator."""
+    st.exec("UPDATE members SET password='scrypt$x' WHERE id=?", (mid,))
+    return mid
+
+
 @pytest.fixture
 def env(tmp_path):
     st = Store(str(tmp_path / "s.db"))
     ws = auth.create_workspace(st, "demo")
     op = members.create_member(st, ws, "boss", "b@x.io", "admin")
-    m2 = members.create_member(st, ws, "pat", "p@x.io", "member")
+    m2 = _enrolled(st, members.create_member(st, ws, "pat", "p@x.io", "member"))
     operator.bootstrap(st, op)
     return st, ws, op, m2
 
@@ -49,7 +55,7 @@ def test_grant_revoke(env):
 
 def _second_operator(st, by):
     other = auth.create_workspace(st, "spare")
-    operator.grant(st, members.create_member(st, other, "sam", "s@x.io", "admin"), by)
+    operator.grant(st, _enrolled(st, members.create_member(st, other, "sam", "s@x.io", "admin")), by)
 
 
 def test_delete_last_operator_workspace_409(env):
@@ -93,7 +99,7 @@ def test_purge_keeps_metrics(env):
             (ws, m2, m2))
     st.exec("INSERT INTO tasks(id,workspace,status,owner,name) VALUES('t2',?,'done','mx','y')", (other,))
     assert operator.purge_due(st, "9999-01-01T00:00:00Z") == []  # not deleted
-    operator.grant(st, members.create_member(st, other, "sam", "s@x.io", "admin"), op)
+    operator.grant(st, _enrolled(st, members.create_member(st, other, "sam", "s@x.io", "admin")), op)
     d = operator.delete_workspace(st, "demo", op)
     assert operator.purge_due(st, "2000-01-01T00:00:00Z") == []
     assert operator.purge_due(st, d["purge_at"]) == ["demo"]

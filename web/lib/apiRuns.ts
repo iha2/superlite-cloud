@@ -18,9 +18,13 @@ export const runsApi = {
     const j = (await res.json().catch(() => null)) as { ref?: string; error?: string } | null;
     return res.ok ? { ref: j?.ref } : { error: j?.error ?? `request failed (${res.status})` };
   },
-  give: async (ref: string, to: string): Promise<{ error?: string }> => {
+  give: async (ref: string, to: string): Promise<{ ref?: string; error?: string }> => {
     const res = await post(`/${enc(ref)}/give`, { to });
-    if (res.ok) return {};
+    if (res.ok) {
+      // The new owner-qualified ref: the old one no longer resolves.
+      const j = (await res.json().catch(() => null)) as { ref?: string } | null;
+      return { ref: j?.ref };
+    }
     const j = (await res.json().catch(() => null)) as { error?: string } | null;
     return { error: j?.error ?? `request failed (${res.status})` };
   },

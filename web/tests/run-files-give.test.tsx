@@ -137,10 +137,10 @@ describe("run files and give", () => {
     setup({ access: "owner" });
     fireEvent.click(await screen.findByRole("button", { name: "Give…" }));
     fireEvent.change(await screen.findByLabelText("Give to"), { target: { value: "pat" } });
-    const before = m(api.run).mock.calls.length;
     fireEvent.click(screen.getByRole("button", { name: "Give run" }));
     await waitFor(() => expect(runsApi.give).toHaveBeenCalledWith("chris/csv_export", "pat"));
-    await waitFor(() => expect(m(api.run).mock.calls.length).toBeGreaterThan(before));
+    // The old ref no longer resolves after a give, so the page leaves it instead of reloading it.
+    await waitFor(() => expect(push).toHaveBeenCalledWith("/runs"));
   });
 
   it("header_buttons_compact_right", async () => {

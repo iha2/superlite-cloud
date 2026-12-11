@@ -262,13 +262,17 @@ def test_sign():
     assert sign("s", b"{}") == "sha256=" + hmac.new(b"s", b"{}", hashlib.sha256).hexdigest()
 
 
+def _PUBLIC(host, port, **kw):
+    return [(2, 1, 6, "", ("93.184.216.34", port))]
+
+
 def test_notifier_signature():
     store = Store(":memory:")
     store.exec("INSERT INTO webhooks(id,workspace,url,secret) VALUES(?,?,?,?)", ("h", "w1", "http://x/h", "s"))
     calls = []
-    Notifier(store, post=lambda url, **kw: calls.append((url, kw)))(FakeTask())
+    Notifier(store, post=lambda url, **kw: calls.append((url, kw)), resolve=_PUBLIC)(FakeTask())
     url, kw = calls[0]
-    assert url == "http://x/h"
+    assert url == "http://93.184.216.34/h" and kw["headers"]["Host"] == "x"  # pinned to the checked address
     assert kw["headers"]["X-Slcloud-Signature"] == sign("s", kw["content"])
     assert json.loads(kw["content"])["task"]["id"] == PUB["id"]
 
@@ -282,7 +286,7 @@ def test_notifier_post_failure_swallowed():
     def post(url, **kw):
         n.append(url)
         raise RuntimeError("down")
-    Notifier(store, post=post)(FakeTask())
+    Notifier(store, post=post, resolve=_PUBLIC)(FakeTask())
     assert len(n) == 2
 
 

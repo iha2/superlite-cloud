@@ -135,7 +135,7 @@ export type Webhook = {
 export type Lesson = {
   id: string;
   text: string;
-  state: "pending" | "active" | "withdrawn";
+  state: "pending" | "approved" | "withdrawn"; // as the lessons API sends it
   from_run: string | null;
   by: string | null;
   at: string;

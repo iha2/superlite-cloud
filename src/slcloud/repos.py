@@ -52,17 +52,24 @@ def list_repos(store, workspace: str) -> list[dict]:
         s = stats.setdefault(_key(r["repo"]), {"url": r["repo"].strip().rstrip("/"), "runs": 0, "last": None})
         s["runs"] += r["n"]
         s["last"] = max(filter(None, (s["last"], r["last"])), default=None)
+    live: dict[str, int] = {}
+    for r in store.query("SELECT repo, COUNT(*) n FROM tasks WHERE workspace=? AND repo IS NOT NULL AND repo!='' "
+                         "AND status NOT IN ('done','failed','cancelled') GROUP BY repo", (workspace,)):
+        live[_key(r["repo"])] = live.get(_key(r["repo"]), 0) + r["n"]
     out, seen = [], set()
-    for r in store.query("SELECT url, added_by FROM repos WHERE workspace=? ORDER BY url", (workspace,)):
+    for r in store.query("SELECT url, added_by, default_branch, read_ok, push_ok, error FROM repos "
+                         "WHERE workspace=? ORDER BY url", (workspace,)):
         k = _key(r["url"])
         seen.add(k)
         s = stats.get(k, {})
         out.append({"url": r["url"], "added_by": _handle(store, r["added_by"]), "runs": s.get("runs", 0),
-                    "last_run": s.get("last"), "source": "added"})
+                    "last_run": s.get("last"), "source": "added", "default_branch": r["default_branch"],
+                    "read_ok": r["read_ok"], "push_ok": r["push_ok"], "error": r["error"],
+                    "live_runs": live.get(k, 0)})
     for k, s in sorted(stats.items()):
         if k not in seen:
             out.append({"url": s["url"], "added_by": None, "runs": s["runs"], "last_run": s["last"],
-                        "source": "history"})
+                        "source": "history", "live_runs": live.get(k, 0)})
     return out
 
 

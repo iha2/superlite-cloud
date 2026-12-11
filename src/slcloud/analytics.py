@@ -78,9 +78,10 @@ def _group_key(by: str, r: dict) -> str:
                   "workspace": "workspace"}[by]] or "")
 
 
-def _sum(vals: list) -> float | None:
+def _sum(vals: list, places: int = 6) -> float | None:
+    """Sum of the known values; None when none is known (a NULL measure is unknown, not 0)."""
     vals = [v for v in vals if v is not None]
-    return round(sum(vals), 6) if vals else None
+    return round(sum(vals), places) if vals else None
 
 
 def query(store: Store, who: Principal, frm: str | None, to: str | None, group_by: str | None,
@@ -141,8 +142,8 @@ def query(store: Store, who: Principal, frm: str | None, to: str | None, group_b
             n, done = len(b), sum(r["outcome"] == "done" for r in b)
             groups.append({"key": key, "runs": n, "done": done, "failed": sum(r["outcome"] == "failed" for r in b),
                            "cancelled": sum(r["outcome"] == "cancelled" for r in b),
-                           "done_rate": round(done / n, 3), "total_min": round(sum(r["total_min"] or 0 for r in b), 2),
-                           "human_wait_min": round(sum(r["human_wait_min"] or 0 for r in b), 2),
+                           "done_rate": round(done / n, 3), "total_min": _sum([r["total_min"] for r in b], 2),
+                           "human_wait_min": _sum([r["human_wait_min"] for r in b], 2),
                            "cost_usd": _sum([r["cost_usd"] for r in b]),
                            "tokens_in": sum(r["tokens_in"] or 0 for r in b),
                            "tokens_out": sum(r["tokens_out"] or 0 for r in b),

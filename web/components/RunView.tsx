@@ -1,0 +1,376 @@
+"use client";
+import { useCallback, useEffect, useId, useMemo, useState } from "react";
+import { useParams, useRouter } from "next/navigation";
+import { Stack } from "@astryxdesign/core/Stack";
+import { Text } from "@astryxdesign/core/Text";
+import { Heading } from "@astryxdesign/core/Heading";
+import { Badge } from "@astryxdesign/core/Badge";
+import styles from "@/components/StatusBadge.module.css";
+import { Button } from "@astryxdesign/core/Button";
+import { TextInput } from "@astryxdesign/core/TextInput";
+import { TextArea } from "@astryxdesign/core/TextArea";
+import { Banner } from "@astryxdesign/core/Banner";
+import { Card } from "@astryxdesign/core/Card";
+import { Dialog } from "@astryxdesign/core/Dialog";
+import { Link } from "@astryxdesign/core/Link";
+import { Markdown } from "@astryxdesign/core/Markdown";
+import { Tab, TabList } from "@astryxdesign/core/TabList";
+import { AppShell } from "@/components/AppShell";
+import { RunFeed } from "@/components/RunFeed";
+import { SharingPanel } from "@/components/SharingPanel";
+import { FilesPanel } from "@/components/FilesPanel";
+import { GiveDialog } from "@/components/GiveDialog";
+import { api } from "@/lib/api";
+import { opRunClient, userRunClient, type RunClient } from "@/lib/runClient";
+import { useRunFeed } from "@/lib/sse";
+import { useMe } from "@/lib/useMe";
+import type { PlanDoc, RunDetail } from "@/lib/types";
+
+type TabId = "overview" | "plan" | "files" | "feed" | "sharing";
+const TAB_LABEL: Record<TabId, string> = {
+  overview: "Overview",
+  plan: "Plan",
+  files: "Files",
+  feed: "Feed",
+  sharing: "Sharing",
+};
+
+const FINAL = ["done", "failed", "cancelled"];
+
+function decodeRef(parts: string | string[] | undefined): string {
+  const list = Array.isArray(parts) ? parts : parts ? [parts] : [];
+  return list
+    .map((p) => {
+      try {
+        return decodeURIComponent(p);
+      } catch {
+        return p;
+      }
+    })
+    .join("/");
+}
+
+const baseName = (path: string) => path.split("/").pop() || path;
+
+const KIND_ORDER: Record<PlanDoc["kind"], number> = { review: 0, feature: 1, machine: 2, other: 3 };
+const KIND_LABEL: Partial<Record<PlanDoc["kind"], string>> = {
+  review: "Review plan",
+  feature: "Feature plan",
+  machine: "Machine plan",
+};
+const tabLabel = (p: PlanDoc) => KIND_LABEL[p.kind] ?? baseName(p.path);
+
+// Review, feature, machine, then other files by name.
+function sortPlans(plans: PlanDoc[]): PlanDoc[] {
+  return [...plans].sort(
+    (a, b) =>
+      KIND_ORDER[a.kind] - KIND_ORDER[b.kind] || baseName(a.path).localeCompare(baseName(b.path)),
+  );
+}
+
+// Plan files rendered as markdown. Astryx Markdown renders raw HTML as text,
+// so no HTML option is passed. Mermaid blocks stay shown as code.
+function PlanReader({ plans, tall }: { plans: PlanDoc[]; tall?: boolean }) {
+  const [sel, setSel] = useState(plans[0]?.path ?? "");
+  const cur = plans.find((p) => p.path === sel) ?? plans[0];
+  const panelId = useId();
+  if (!cur) return null;
+  return (
+    <Stack gap={2}>
+      <TabList value={cur.path} onChange={setSel} hasDivider role="tablist">
+        {plans.map((p) => (
+          <Tab key={p.path} value={p.path} label={tabLabel(p)} panelId={panelId} />
+        ))}
+      </TabList>
+      <Text type="supporting">{cur.path}</Text>
+      <div
+        id={panelId}
+        role="tabpanel"
+        data-testid={tall ? "plan-reader-full" : "plan-reader"}
+        style={{ maxHeight: tall ? "calc(90vh - 10rem)" : "60vh", overflow: "auto" }}
+      >
+        <Markdown headingLevelStart={3} contentWidth="100%">
+          {cur.markdown}
+        </Markdown>
+      </div>
+    </Stack>
+  );
+}
+
+function PlanCard({ plans, awaitingApproval }: { plans: PlanDoc[]; awaitingApproval: boolean }) {
+  const [full, setFull] = useState(false);
+  const sorted = sortPlans(plans);
+  const hint = awaitingApproval && !sorted.some((p) => p.kind === "machine");
+  return (
+    <Card padding={4}>
+      <Stack gap={3}>
+        <Stack direction="horizontal" gap={2} align="center" justify="between">
+          <Heading level={2}>Plan</Heading>
+          <Button label="Open full plan" onClick={() => setFull(true)} />
+        </Stack>
+        <PlanReader plans={sorted} />
+        {hint ? <Text type="supporting">Machine plan appears after approval</Text> : null}
+      </Stack>
+      <Dialog isOpen={full} onOpenChange={setFull} width="90vw" maxHeight="90vh">
+        <Stack gap={3}>
+          <Stack direction="horizontal" gap={2} align="center" justify="between">
+            <Heading level={2}>Plan</Heading>
+            <Button label="Close" onClick={() => setFull(false)} />
+          </Stack>
+          {full ? <PlanReader plans={sorted} tall /> : null}
+        </Stack>
+      </Dialog>
+    </Card>
+  );
+}
+
+function DeleteRun({ runRef, remove, onDeleted }: { runRef: string; remove: RunClient["remove"]; onDeleted: () => void }) {
+  const [open, setOpen] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const close = (v: boolean) => {
+    setOpen(v);
+    if (!v) setError(null);
+  };
+  const confirm = async () => {
+    if (busy) return;
+    setBusy(true);
+    const r = await remove(runRef);
+    setBusy(false);
+    if (r.error) {
+      setError(r.error);
+      return;
+    }
+    close(false);
+    onDeleted();
+  };
+  return (
+    <>
+      <Button label="Delete run" variant="destructive" size="sm" onClick={() => setOpen(true)} />
+      <Dialog isOpen={open} onOpenChange={close}>
+        <Stack gap={3}>
+          <Heading level={2}>Delete run</Heading>
+          <Text>The run and its feed are removed. Credit for who started it stays in Insights.</Text>
+          {error ? <Banner status="error" title={error} /> : null}
+          <Stack direction="horizontal" gap={2}>
+            <Button label="Delete" variant="destructive" onClick={() => void confirm()} />
+            <Button label="Cancel" onClick={() => close(false)} />
+          </Stack>
+        </Stack>
+      </Dialog>
+    </>
+  );
+}
+
+/** The run detail view. With `ws` it is an operator's view of a run in that workspace: no files, sharing or give. */
+export function RunView({ ws }: { ws?: string }) {
+  const router = useRouter();
+  const params = useParams<{ ref: string[] }>();
+  const ref = decodeRef(params?.ref);
+  const client: RunClient = useMemo(() => (ws ? opRunClient(ws) : userRunClient), [ws]);
+  const me = useMe();
+  const [run, setRun] = useState<RunDetail | null>(null);
+  const [plans, setPlans] = useState<PlanDoc[]>([]);
+  const [loaded, setLoaded] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [nudge, setNudge] = useState("");
+  const [answer, setAnswer] = useState("");
+  const [tab, setTab] = useState<TabId>("overview");
+  const tabsId = useId();
+
+  const load = useCallback(async () => {
+    const r = await client.run(ref);
+    setPlans(r && r.access !== "none" ? await client.plans(ref) : []);
+    setRun(r);
+    setLoaded(true);
+  }, [ref, client]);
+
+  // An operator view fetches nothing until the session is known to be an operator's.
+  const allowed = !ws || !!me?.operator;
+  useEffect(() => {
+    if (allowed) void load();
+  }, [load, allowed]);
+
+  const canSee = !!run && run.access !== "none";
+  const { events, open } = useRunFeed(ref, canSee, ws);
+
+  const last = events[events.length - 1];
+  const lastId = last?.kind === "status" ? last.id : null;
+  useEffect(() => {
+    if (lastId !== null) void load();
+  }, [lastId, load]);
+
+  // The old ref is gone after a give: follow the new ref if the caller can still see it, else go to the dashboard.
+  const given = useCallback(
+    async (newRef?: string) => {
+      const next = newRef ? await api.run(newRef) : null;
+      router.push(next && newRef && next.access !== "none" ? `/runs/${encodeURIComponent(newRef)}` : "/runs");
+    },
+    [router],
+  );
+
+  const act = async (p: Promise<{ error?: string }>) => {
+    const r = await p;
+    setError(r.error ?? null);
+    await load();
+    return r;
+  };
+
+  const body = () => {
+    if (!loaded) return <Text type="supporting">Loading…</Text>;
+    if (!run) return <Banner status="error" title="Run not found" />;
+    if (run.access === "none") {
+      return (
+        <Stack gap={2}>
+          <Heading level={1}>{run.name}</Heading>
+          <TabList value="overview" onChange={() => {}} hasDivider role="tablist">
+            <Tab value="overview" label={TAB_LABEL.overview} panelId={`${tabsId}-overview`} />
+          </TabList>
+          <div id={`${tabsId}-overview`} role="tabpanel">
+            <Stack gap={3}>
+              <Text>{`Only ${run.owner_handle} and the people they share this run with can see its details.`}</Text>
+              {me?.role === "admin" && !ws ? <GiveDialog runRef={ref} onDone={given} /> : null}
+            </Stack>
+          </div>
+        </Stack>
+      );
+    }
+    const active = !FINAL.includes(run.status);
+    const canAct = run.access === "edit" || run.access === "owner";
+    const canManage = run.access === "owner" || me?.role === "admin";
+    const tabs: TabId[] = ws ? ["overview", "plan", "feed"] : ["overview", "plan", "files", "feed"];
+    if (run.access === "owner" && !ws) tabs.push("sharing");
+    const cur: TabId = tabs.includes(tab) ? tab : "overview";
+    return (
+      <Stack gap={4}>
+        <Stack direction="horizontal" gap={2} align="center" justify="between" data-testid="run-header">
+          <Stack direction="horizontal" gap={2} align="center">
+            <Heading level={1}>{run.name}</Heading>
+            <Badge label={run.status} className={styles.square} />
+          </Stack>
+          {canManage ? (
+            <Stack direction="horizontal" gap={2} align="center" data-testid="run-header-actions">
+              {ws ? null : <GiveDialog runRef={ref} onDone={given} />}
+              {!active ? <DeleteRun runRef={ref} remove={client.remove} onDeleted={() => router.push(ws ? `/operator/${encodeURIComponent(ws)}` : "/runs")} /> : null}
+            </Stack>
+          ) : null}
+        </Stack>
+        <Text type="supporting">
+          {`Started by ${run.started_by} · owned by ${run.owner_handle} · ${run.repo} · ${run.agent}`}
+        </Text>
+        <TabList value={cur} onChange={(v: string) => setTab(v as TabId)} hasDivider role="tablist">
+          {tabs.map((t) => (
+            <Tab key={t} value={t} label={TAB_LABEL[t]} panelId={`${tabsId}-${t}`} />
+          ))}
+        </TabList>
+        <div id={`${tabsId}-${cur}`} role="tabpanel">
+          {cur === "overview" ? (
+            <Stack gap={4}>
+              {run.doing ? <Text>{run.doing}</Text> : null}
+              {error ? <Banner status="error" title={error} /> : null}
+              {run.error ? <Banner status="error" title={run.error} /> : null}
+              {run.status === "done" && run.result?.fetch ? (
+                <Stack gap={1}>
+                  <Text type="label">Result</Text>
+                  <Text type="code">{run.result.fetch}</Text>
+                </Stack>
+              ) : null}
+              {run.status === "done" && run.result?.author ? (
+                <Stack gap={1}>
+                  <Text type="label">Credit</Text>
+                  <Text>{`Author ${run.result.author} · committer ${run.result.committer ?? ""}`}</Text>
+                  {run.result.pr_note ? <Text>{run.result.pr_note}</Text> : null}
+                </Stack>
+              ) : null}
+              {canAct && active && run.waiting_on === "question" ? (
+                <Stack gap={2}>
+                  <Text>{run.question ?? "The agent has a question."}</Text>
+                  <TextInput label="Answer" value={answer} onChange={setAnswer} />
+                  <Button
+                    label="Send answer"
+                    variant="primary"
+                    onClick={async () => {
+                      const r = await act(client.respond(ref, answer));
+                      if (!r.error) setAnswer("");
+                    }}
+                  />
+                </Stack>
+              ) : null}
+              {canAct && active && run.waiting_on === "plan" ? (
+                <Text>Plan awaiting approval: open the Plan tab to review and approve.</Text>
+              ) : null}
+              {canAct && active ? (
+                <Stack direction="horizontal" gap={2}>
+                  <Button label="Cancel run" variant="destructive" onClick={() => act(client.cancel(ref))} />
+                </Stack>
+              ) : null}
+            </Stack>
+          ) : null}
+          {cur === "plan" ? (
+            <Stack gap={4}>
+              {plans.length > 0 ? (
+                <PlanCard plans={plans} awaitingApproval={active && run.waiting_on === "plan"} />
+              ) : (
+                <Text type="supporting">No plan yet</Text>
+              )}
+              {canAct && active && run.waiting_on === "plan" ? (
+                <Stack gap={2}>
+                  <Text>
+                    {plans.length > 0
+                      ? "Review the plan above, then Approve"
+                      : `Plan awaiting approval${run.plan ? `: ${run.plan}` : ""}`}
+                  </Text>
+                  <Button label="Approve" variant="primary" onClick={() => act(client.approve(ref))} />
+                </Stack>
+              ) : null}
+            </Stack>
+          ) : null}
+          {cur === "files" ? <FilesPanel runRef={ref} /> : null}
+          {cur === "feed" ? (
+            <Stack gap={4}>
+              <RunFeed events={events} open={open} />
+              {canAct && active ? (
+                <Stack gap={2}>
+                  <TextArea label="Nudge text" value={nudge} onChange={setNudge} rows={2} />
+                  <Stack direction="horizontal" gap={2}>
+                    <Button
+                      label="Send nudge"
+                      onClick={async () => {
+                        const r = await act(client.nudge(ref, nudge));
+                        if (!r.error) setNudge("");
+                      }}
+                    />
+                  </Stack>
+                </Stack>
+              ) : null}
+            </Stack>
+          ) : null}
+          {cur === "sharing" ? (
+            <SharingPanel runRef={ref} shares={run.shares ?? []} onChange={load} />
+          ) : null}
+        </div>
+      </Stack>
+    );
+  };
+
+  if (!me) return <Text type="supporting">Loading…</Text>;
+  if (ws && !me.operator) {
+    return (
+      <AppShell me={me}>
+        <Heading level={1}>Not found</Heading>
+      </AppShell>
+    );
+  }
+  return (
+    <AppShell me={me}>
+      {ws ? (
+        <Stack gap={3}>
+          <Link href={`/operator/${encodeURIComponent(ws)}`}>{`← ${ws}`}</Link>
+          {body()}
+        </Stack>
+      ) : (
+        body()
+      )}
+    </AppShell>
+  );
+}

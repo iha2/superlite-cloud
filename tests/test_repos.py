@@ -28,7 +28,8 @@ def test_dedupe_trailing(st):
     a = repos.add_repo(st, "demo", "https://github.com/acme/app", "m1")
     b = repos.add_repo(st, "demo", "https://github.com/acme/app.git/", "m1")
     assert a == b == {"url": "https://github.com/acme/app", "added_by": "chris", "runs": 0,
-                      "last_run": None, "source": "added"}
+                      "last_run": None, "source": "added", "default_branch": None,
+                      "read_ok": None, "push_ok": None, "error": None, "live_runs": 0}
     assert len(repos.list_repos(st, "demo")) == 1
     repos.remove_repo(st, "demo", "https://github.com/acme/app.git")
     assert repos.list_repos(st, "demo") == []
@@ -43,7 +44,7 @@ def test_history_and_counts(st):
     out = {r["url"]: r for r in repos.list_repos(st, "demo")}
     assert out["https://github.com/acme/app"]["runs"] == 2 and out["https://github.com/acme/app"]["source"] == "added"
     assert out["https://x.io/old"] == {"url": "https://x.io/old", "added_by": None, "runs": 1,
-                                       "last_run": "2026-01-01", "source": "history"}
+                                       "last_run": "2026-01-01", "source": "history", "live_runs": 0}
 
 
 def test_scoped(st):

@@ -143,8 +143,25 @@ def is_removed(store: Store, member_id: str) -> bool:
     return bool(store.query("SELECT 1 FROM members WHERE id=? AND removed=1", (member_id,)))
 
 
+def _heir(store: Store, m: dict, by: str) -> str:
+    """Who takes a removed member's runs: `by` when in the same workspace, else one of its admins.
+
+    A run's owner must belong to the run's workspace (an operator removing someone elsewhere is
+    only the audit actor), so a cross-workspace removal picks the workspace's first active admin."""
+    rows = store.query("SELECT workspace FROM members WHERE id=?", (by,))
+    if rows and rows[0]["workspace"] == m["workspace"]:
+        return by
+    heirs = store.query(
+        "SELECT id FROM members WHERE workspace=? AND role='admin' AND id<>? AND locked=0 AND removed=0 "
+        "ORDER BY handle LIMIT 1", (m["workspace"], m["id"]))
+    if not heirs:
+        raise PermissionError("no active admin in that workspace to take the runs")
+    return heirs[0]["id"]
+
+
 def remove(store: Store, member_id: str, by: str) -> None:
-    """Remove a member: cut access, hand their runs to `by` (started_by keeps the old owner)."""
+    """Remove a member: cut access, hand their runs to `by`, or to an admin of the member's workspace
+    when `by` is outside it (started_by keeps the old owner)."""
     m = _get(store, member_id)
     if member_id == by:
         raise PermissionError("you can't remove yourself")
@@ -153,9 +170,10 @@ def remove(store: Store, member_id: str, by: str) -> None:
                 "SELECT 1 FROM members WHERE workspace=? AND role='admin' AND id<>? AND locked=0 AND removed=0",
                 (m["workspace"], member_id)):
             raise PermissionError("you can't remove the last admin")
+        heir = _heir(store, m, by)
         if _has_col(store, "tasks", "started_by"):
             store.exec("UPDATE tasks SET started_by=owner WHERE owner=? AND started_by IS NULL", (member_id,))
-        store.exec("UPDATE tasks SET owner=? WHERE owner=?", (by, member_id))
+        store.exec("UPDATE tasks SET owner=? WHERE owner=?", (heir, member_id))
         store.exec("DELETE FROM tokens WHERE member=?", (member_id,))
         store.exec("DELETE FROM web_sessions WHERE member=?", (member_id,))
         store.exec("DELETE FROM invites WHERE member=?", (member_id,))

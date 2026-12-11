@@ -1,17 +1,23 @@
 """Operator routes of the cookie JSON API: workspaces, operators, factory tokens and model prices.
 
-Every route needs an operator session: 401 with none, 403 for admins and members. The domain modules
+Every route needs an operator session (401 with none, 403 for admins and members), except GET
+/agent-tokens, which any signed-in user may read without the token details. The domain modules
 (operator, keys, metrics) write the audit rows for what they change; this module audits the rest."""
 from __future__ import annotations
 
 import functools
 import importlib
+import re
+import subprocess
 import time
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.concurrency import run_in_threadpool
 
-from slcloud import accounts, errors, members, runviews
+from slcloud import accounts, adapters, errors, members, runs as runsmod, runviews, setup, stream
+from slcloud.auth import Principal
 from slcloud.errors import BadRequest, BadTransition, Conflict, Forbidden, NotFound, Rejected
 
 from .common import ApiError, deps_of, need_session
@@ -102,6 +108,16 @@ async def workspaces(request: Request):
     return out
 
 
+def _admin_handle(store, email: str) -> str:
+    """A valid, free handle from the email's local part: jane.doe -> jane-doe, then jane-doe-2 if taken."""
+    base = re.sub(r"[^a-z0-9-]+", "-", email.split("@")[0].lower()).strip("-") or "admin"
+    for n in range(1, 1000):
+        handle = base if n == 1 else f"{base}-{n}"
+        if not members.handle_taken(store, handle):
+            return members.check_handle(handle)
+    raise ApiError(409, "no free handle for that email")
+
+
 @router.post("/operator/workspaces")
 @mapped
 async def workspace_create(request: Request):
@@ -111,27 +127,38 @@ async def workspace_create(request: Request):
     name, email = _s(b, "name"), _s(b, "admin_email").lower()
     if not name or "@" not in email:
         raise ApiError(400, "a name and an admin email are required")
-    if store.query("SELECT 1 FROM workspaces WHERE name=?", (name,)):
-        raise ApiError(409, "workspace exists")
     from slcloud import auth
-    wid = auth.create_workspace(store, name)
-    handle = email.split("@")[0]
-    mid = members.create_member(store, wid, handle, email, "admin")
-    code = accounts.create_invite(store, mid, time.time())
-    _audit(store, who.member, wid, "workspace.create", name)
+    with store._lock:  # workspace, admin and invite land together or not at all
+        if store.query("SELECT 1 FROM workspaces WHERE name=?", (name,)):
+            raise ApiError(409, "workspace exists")
+        handle = _admin_handle(store, email)  # before any write
+        wid = mid = None
+        try:
+            wid = auth.create_workspace(store, name)
+            mid = members.create_member(store, wid, handle, email, "admin")
+            code = accounts.create_invite(store, mid, time.time())
+        except BaseException:
+            if mid:
+                store.exec("DELETE FROM invites WHERE member=?", (mid,))
+                store.exec("DELETE FROM members WHERE id=?", (mid,))
+            if wid:
+                store.exec("DELETE FROM workspaces WHERE id=?", (wid,))
+            raise
+        _audit(store, who.member, wid, "workspace.create", name)
     return {"invite_url": f"/register?code={code}"}
 
 
 @router.get("/operator/workspaces/{name}")
 @mapped
 async def workspace_detail(request: Request, name: str):
-    need_operator(request)
+    who = need_operator(request)
     store = deps_of(request)["store"]
     ws = _ws(store, name)
     ppl = members.admin_list(store, ws["id"])
     ops = [r for r in store.query("SELECT * FROM tasks WHERE workspace=? ORDER BY created DESC LIMIT 50", (ws["id"],))]
     handles = {m["id"]: m["handle"] for m in ppl}
-    runs = [runviews._summary(store, _OP, r, handles) for r in ops]
+    as_op = _as_operator(who, ws)
+    runs = [runviews._summary(store, as_op, r, handles) for r in ops]
     audit = store.query("SELECT at, actor, action, target FROM audit WHERE workspace=? ORDER BY id DESC LIMIT 50",
                         (ws["id"],))
     return {"members": [{k: m[k] for k in ("id", "handle", "email", "role")}
@@ -140,12 +167,105 @@ async def workspace_detail(request: Request, name: str):
             "deleted_at": ws.get("deleted_at"), "purge_at": ws.get("purge_at")}
 
 
-class _Op:
-    """Principal used to render run summaries for an operator: no workspace, no member."""
-    workspace, role, member, handle = "", "operator", "", ""
+def _as_operator(who: Principal, ws: dict) -> Principal:
+    """The operator acting inside `ws`: owner-level on its runs (as an admin there), still themself as member.
+
+    Only built after need_operator, so the run helpers resolve refs in the target workspace."""
+    return Principal(workspace=ws["id"], role="admin", member=who.member, handle=who.handle)
 
 
-_OP = _Op()
+# -- runs of any workspace: /web/api/operator/workspaces/{name}/runs/{handle}/{run}[/action]
+def _op_run(request: Request, name: str) -> tuple[dict, Principal, Principal]:
+    who = need_operator(request)
+    ws = _ws(deps_of(request)["store"], name)
+    return ws, who, _as_operator(who, ws)
+
+
+@router.get("/operator/workspaces/{name}/run-events")
+async def op_run_events(request: Request, name: str, ref: str = "", after: int = 0):
+    ws, who, as_op = _op_run(request, name)
+    d = deps_of(request)
+    store, engine = d["store"], d["engine"]
+    hdr = request.headers.get("last-event-id", "")
+    after = int(hdr) if hdr.isdigit() else after
+    try:
+        task = runsmod.get_run(store, as_op, ref, need="view")
+    except NotFound:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    tid = task.id
+    op = _mod("operator")
+
+    def alive() -> bool:  # closes when the operator loses the role or can no longer sign in
+        return stream._member_ok(store, who.member) and op.is_operator(store, who.member) and bool(
+            store.query("SELECT 1 FROM tasks WHERE id=? AND workspace=?", (tid, ws["id"])))
+
+    def finished() -> bool:
+        rows = store.query("SELECT status FROM tasks WHERE id=?", (tid,))
+        return not rows or rows[0]["status"] in stream.TERMINAL
+
+    gen = stream.sse_lines(engine, tid, after, alive, time.sleep, run=task.name, finished=finished)
+    return StreamingResponse(gen, media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+
+
+@router.get("/operator/workspaces/{name}/runs/{ref:path}/plan")
+@mapped
+async def op_run_plan(request: Request, name: str, ref: str):
+    _, _, as_op = _op_run(request, name)
+    d = deps_of(request)
+    return {"plans": runviews.plan_docs(d["store"], d["settings"].data_dir, as_op, ref)}
+
+
+@router.post("/operator/workspaces/{name}/runs/{ref:path}/cancel", status_code=202)
+@mapped
+async def op_run_cancel(request: Request, name: str, ref: str):
+    ws, who, as_op = _op_run(request, name)
+    d = deps_of(request)
+    task = runsmod.get_run(d["store"], as_op, ref, need="edit")
+    if task.status in stream.TERMINAL:
+        raise ApiError(409, "run has ended")
+    d["engine"].cancel(ws["id"], task.id)
+    _audit(d["store"], who.member, ws["id"], "run.cancel", task.id)
+    return {}
+
+
+@router.post("/operator/workspaces/{name}/runs/{ref:path}/respond", status_code=202)
+@mapped
+async def op_run_respond(request: Request, name: str, ref: str):
+    ws, who, as_op = _op_run(request, name)
+    d = deps_of(request)
+    task = runsmod.get_run(d["store"], as_op, ref, need="edit")
+    answer = _s(await _body(request), "answer")
+    if not answer:
+        raise ApiError(400, "answer required")
+    d["engine"].respond(ws["id"], task.id, answer)
+    _audit(d["store"], who.member, ws["id"], "run.respond", task.id)
+    return {}
+
+
+@router.post("/operator/workspaces/{name}/runs/{ref:path}/nudge", status_code=202)
+@mapped
+async def op_run_nudge(request: Request, name: str, ref: str):
+    ws, who, as_op = _op_run(request, name)
+    d = deps_of(request)
+    status, out = stream.nudge(d["engine"], d["store"], as_op, ref, _s(await _body(request), "text"))
+    if status == 202:
+        _audit(d["store"], who.member, ws["id"], "run.nudge", ref)
+    return JSONResponse(out, status_code=status, headers={"Cache-Control": "no-store"})
+
+
+@router.get("/operator/workspaces/{name}/runs/{ref:path}")
+@mapped
+async def op_run_get(request: Request, name: str, ref: str):
+    _, _, as_op = _op_run(request, name)
+    return runviews.view_run(deps_of(request)["store"], as_op, ref)
+
+
+@router.delete("/operator/workspaces/{name}/runs/{ref:path}")
+@mapped
+async def op_run_delete(request: Request, name: str, ref: str):
+    _, _, as_op = _op_run(request, name)
+    runviews.delete_run(deps_of(request)["store"], as_op, ref)  # audits with the operator as actor
+    return {}
 
 
 @router.delete("/operator/workspaces/{name}")
@@ -308,17 +428,48 @@ async def price_set(request: Request, model: str):
 
 
 # -- factory tokens: GET/PUT/DELETE /web/api/agent-tokens
+_run = subprocess.run  # tests swap this for a fake
+
+
+def _installed() -> list[dict]:
+    """The agents this server has, via the same `<agent> --version` probe as the bearer GET /api/agents."""
+    probe = setup.make_router(None, None, lambda: None, run=_run)
+    agents = next(r.endpoint for r in probe.routes if getattr(r, "path", "") == "/api/agents")
+    return agents(who=None)
+
+
+def _provider_of(agent: str) -> str:
+    """The factory-token provider an agent runs on (claude -> anthropic); a provider name maps to itself."""
+    try:
+        return adapters.get_adapter(agent).provider
+    except ValueError:
+        from slcloud.vault import PROVIDERS
+        if agent in PROVIDERS:
+            return agent
+        raise ApiError(404, "unknown agent") from None
+
+
 @router.get("/agent-tokens")
 @mapped
 async def tokens(request: Request):
-    need_operator(request)
+    """Every signed-in user sees which agents are installed and ready; only operators see token details."""
+    who = need_session(request)
     d = deps_of(request)
+    is_op = _mod("operator").is_operator(d["store"], who.member)
     rows = {r["provider"]: r for r in _mod("keys").list_factory_tokens(d["store"], d["vault"])}
-    from slcloud.vault import PROVIDERS
-    return [{"agent": p, "version": None, "installed": True,
-             "masked": f"••••{rows[p]['tail']}" if p in rows else None,
-             "set_by": rows[p].get("set_by") if p in rows else None, "tested_at": None,
-             "ready": p in rows, "hint": "" if p in rows else "no factory token set"} for p in PROVIDERS]
+    out = []
+    for info in await run_in_threadpool(_installed):
+        agent, version = info["name"], info["version"]
+        row = rows.get(_provider_of(agent))
+        installed = version is not None
+        hint = ("not installed on this server" if not installed
+                else "" if row else "no factory token set")
+        out.append({"agent": agent, "version": version or None, "installed": installed,
+                    "masked": f"••••{row['tail']}" if row and is_op else None,
+                    "set_by": row.get("set_by") if row and is_op else None,
+                    "tested_at": (row.get("tested_at") or row.get("set_at")) if row and is_op else None,
+                    "ready": bool(row) and installed, "hint": hint})
+    return out
 
 
 @router.put("/agent-tokens/{agent}")
@@ -326,10 +477,15 @@ async def tokens(request: Request):
 async def token_set(request: Request, agent: str):
     who = need_operator(request)
     d = deps_of(request)
+    provider = _provider_of(agent)
     token = _s(await _body(request), "token")
     if not token:
         raise ApiError(400, "token is required")
-    _mod("keys").set_factory_token(d["store"], d["vault"], agent, token, who.member)
+    works, message = await run_in_threadpool(_mod("keytest").test_key, provider, token)
+    if not works:  # the stored token stays as it was
+        message = (message or "").replace(token, "***")
+        raise ApiError(400, f"token did not work: {message}" if message else "token did not work")
+    _mod("keys").set_factory_token(d["store"], d["vault"], provider, token, who.member)
     return {}
 
 
@@ -338,5 +494,5 @@ async def token_set(request: Request, agent: str):
 async def token_remove(request: Request, agent: str):
     who = need_operator(request)
     d = deps_of(request)
-    _mod("keys").remove_factory_token(d["store"], d["vault"], agent, who.member)
+    _mod("keys").remove_factory_token(d["store"], d["vault"], _provider_of(agent), who.member)
     return {}

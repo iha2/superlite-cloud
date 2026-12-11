@@ -98,9 +98,15 @@ def create_app(settings: Settings, store: Store, engine, whoami) -> FastAPI:
         if format not in ("json", "csv"):
             raise Rejected("format must be json or csv")
         q = request.query_params
+        limit = q.get("limit") or None
+        if limit is not None:
+            try:
+                limit = int(limit)
+            except ValueError:
+                raise Rejected("limit must be a positive integer") from None
         try:
             out = query(store, whoami(), q.get("from") or None, q.get("to") or None, group_by or None,
-                        format, since or None)
+                        format, since or None, workspace=q.get("workspace") or None, limit=limit)
         except ValueError as e:
             raise Rejected(str(e)) from None
         return analytics_response(out, format)

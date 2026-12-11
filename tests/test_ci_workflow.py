@@ -27,8 +27,21 @@ def test_web_job_steps():
 
 def test_docker_builds_web():
     job = _workflow()["jobs"]["docker-build"]
-    assert "Dockerfile.web" in job["strategy"]["matrix"]["dockerfile"]
+    entries = {e["dockerfile"]: e["context"] for e in job["strategy"]["matrix"]["include"]}
+    assert "Dockerfile.web" in entries
     assert any("docker build --file ${{ matrix.dockerfile }}" in run for run in _runs(job))
+
+
+def test_docker_web_context_is_web_dir():
+    """Dockerfile.web copies package.json from its context root, which only exists under web/ (as in compose)."""
+    job = _workflow()["jobs"]["docker-build"]
+    entries = {e["dockerfile"]: e["context"] for e in job["strategy"]["matrix"]["include"]}
+    assert entries["Dockerfile.web"] == "web"
+    assert entries["Dockerfile"] == entries["Dockerfile.worker"] == "."
+    assert all(run.rstrip().endswith("${{ matrix.context }}") for run in _runs(job) if "docker build" in run)
+    compose = yaml.safe_load((ROOT / "compose.yaml").read_text())
+    assert compose["services"]["web"]["build"]["context"] == "./web"
+    assert (ROOT / entries["Dockerfile.web"] / "package-lock.json").is_file()
 
 
 def test_actions_pinned():

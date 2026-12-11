@@ -26,7 +26,7 @@ def world(tmp_path, monkeypatch):
 
     monkeypatch.setattr(files, "list_files", lambda cache, sha: ALL)
 
-    def make_bundle(cache, tid, out):
+    def make_bundle(cache, tid, out, ref=None):
         with open(out, "wb") as f:
             f.write(b"BUNDLE")
         return out

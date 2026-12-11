@@ -30,7 +30,7 @@ def keys_fake(monkeypatch):
 def recorded(monkeypatch):
     rows = []
     from slcloud import metrics
-    monkeypatch.setattr(metrics, "record_run", lambda store, tid, usage: rows.append((tid, usage)) or {})
+    monkeypatch.setattr(metrics, "record_run", lambda store, tid, usage, *more: rows.append((tid, usage)) or {})
     return rows
 
 

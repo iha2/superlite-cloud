@@ -205,13 +205,13 @@ describe("delete and undo", () => {
     await screen.findByRole("link", { name: "acme" });
     fireEvent.click(screen.getByRole("button", { name: "Delete acme" }));
     const off = (el: HTMLElement) => (el as HTMLButtonElement).disabled || el.getAttribute("aria-disabled") === "true";
-    await screen.findByRole("button", { name: "Delete" });
+    // The dialog is mounted before it is opened and its title and label follow the clicked row's name,
+    // so wait for the labelled input (not just any "Delete" button) before touching anything.
+    fireEvent.change(await screen.findByLabelText(/type acme to confirm/i), { target: { value: "acm" } });
     await waitFor(() => expect(off(screen.getByRole("button", { name: "Delete" }))).toBe(true));
-    fireEvent.change(screen.getByLabelText(/type acme to confirm/i), { target: { value: "acm" } });
-    expect(off(screen.getByRole("button", { name: "Delete" }))).toBe(true);
     fireEvent.click(screen.getByRole("button", { name: "Delete" }));
     expect(o.deleteWorkspace).not.toHaveBeenCalled();
-    fireEvent.change(screen.getByLabelText(/type acme to confirm/i), { target: { value: "acme" } });
+    fireEvent.change(await screen.findByLabelText(/type acme to confirm/i), { target: { value: "acme" } });
     o.workspaces.mockResolvedValue([
       wss[0],
       { ...wss[1], deleted_at: "2026-12-11T00:00:00Z", purge_at: "2027-01-10T00:00:00Z" },

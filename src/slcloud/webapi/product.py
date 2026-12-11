@@ -11,8 +11,6 @@ from fastapi import Request
 from fastapi.responses import Response
 from starlette.concurrency import run_in_threadpool
 
-from slcloud import migrate
-
 from .common import ApiError, audit, need_admin, need_session
 from .runs import _body, _s, mapped
 
@@ -33,24 +31,29 @@ def repo_name(url: str) -> str:
 
 def _repo_json(r: dict) -> dict:
     return {"url": r["url"], "name": repo_name(r["url"]), "default_branch": r.get("default_branch") or "main",
-            "live_runs": r.get("live_runs", 0), "last_run": r.get("last_run"),
-            "read": r.get("read", True), "push": r.get("push", True), "error": r.get("error")}
+            "live_runs": r.get("live_runs") or 0, "last_run": r.get("last_run"),
+            "read": r.get("read_ok") != 0,  # never checked (NULL) reads as reachable; only a failed check says no
+            "push": r["push_ok"] != 0 if r.get("push_ok") is not None else r.get("read_ok") != 0,
+            "error": r.get("error")}
 
 
-def _key_json(k: dict) -> dict:
+def _key_json(k: dict, member: bool = False) -> dict:
     tail = k.get("tail")
+    masked = f"…{tail}" if tail else None
+    if member:  # members learn only whether a provider is set: no tail, no detail
+        masked = "…" if tail else None
     return {"provider": k["provider"], "label": k["provider"], "used_by": k.get("used_by", []),
-            "masked": f"…{tail}" if tail else None, "tested_at": k.get("tested_at")}
+            "masked": masked, "tested_at": None if member else k.get("tested_at")}
 
 
-def _all_providers(rows: list[dict]) -> list[dict]:
+def _all_providers(rows: list[dict], member: bool = False) -> list[dict]:
     """One row per provider, set or not: the page adds a first key from the row of an unset provider."""
     from slcloud.adapters import _ADAPTERS
     from slcloud.vault import PROVIDERS
 
     by = {r["provider"]: r for r in rows}
     used = {p: sorted(a.name for a in _ADAPTERS.values() if a.provider == p) for p in PROVIDERS}
-    return [_key_json({**by.get(p, {"provider": p}), "used_by": used[p]}) for p in PROVIDERS]
+    return [_key_json({**by.get(p, {"provider": p}), "used_by": used[p]}, member) for p in PROVIDERS]
 
 
 def _hook_json(h: dict) -> dict:
@@ -126,8 +129,8 @@ def register(router, deps: dict) -> None:
     @router.get("/provider-keys")
     @mapped
     async def keys_list(request: Request):
-        who = need_admin(request)
-        return _all_providers(_mod("keys").list_model_keys(store, vault, who.workspace))
+        who = need_session(request)
+        return _all_providers(_mod("keys").list_model_keys(store, vault, who.workspace), who.role != "admin")
 
     @router.put("/provider-keys/{provider}")
     @mapped
@@ -136,6 +139,10 @@ def register(router, deps: dict) -> None:
         key = _s(await _body(request), "key")
         if not key:
             raise ApiError(400, "key required")
+        from slcloud import keytest
+        works, message = await run_in_threadpool(keytest.test_key, provider, key)  # network: off the event loop
+        if not works:  # keep the working key; a typo must not replace it
+            raise ApiError(400, f"key test failed: {message}")
         _mod("keys").set_model_key(store, vault, who.workspace, provider, key, who.member)
         return {}
 
@@ -165,20 +172,16 @@ def register(router, deps: dict) -> None:
         events = [e for e in (b.get("events") if isinstance(b.get("events"), list) else [])
                   if e in ("started", "waiting", "done", "failed")]
         hid = "wh_" + secrets.token_hex(6)
-        if migrate.has_column(store, "webhooks", "events"):
-            import json
-            store.exec("INSERT INTO webhooks(id,workspace,url,secret,events) VALUES(?,?,?,?,?)",
-                       (hid, who.workspace, url, secret, json.dumps([f"run.{e}" for e in events])))
-        else:
-            store.exec("INSERT INTO webhooks(id,workspace,url,secret) VALUES(?,?,?,?)",
-                       (hid, who.workspace, url, secret))
+        import json
+        store.exec("INSERT INTO webhooks(id,workspace,url,secret,events) VALUES(?,?,?,?,?)",
+                   (hid, who.workspace, url, secret, json.dumps([f"run.{e}" for e in events])))
         return {"id": hid}
 
     @router.post("/webhooks/{hook_id}/test")
     @mapped
     async def hooks_test(request: Request, hook_id: str):
         who = need_admin(request)
-        out = _mod("webhooks").test_hook(store, who.workspace, hook_id)
+        out = await run_in_threadpool(_mod("webhooks").test_hook, store, who.workspace, hook_id)  # DNS + HTTP
         return {"status": int(out.get("status") or 0)}
 
     @router.delete("/webhooks/{hook_id}")
@@ -191,8 +194,11 @@ def register(router, deps: dict) -> None:
     @router.get("/lessons")
     @mapped
     async def lessons_list(request: Request):
-        who = need_admin(request)
-        return [_lesson_json(r) for r in _mod("learning").all_lessons(store, who.workspace)]
+        who = need_session(request)
+        rows = _mod("learning").all_lessons(store, who.workspace)
+        if who.role != "admin":  # members read approved lessons only, without who proposed them
+            return [{**_lesson_json(r), "by": None} for r in rows if r.get("status") == "approved"]
+        return [_lesson_json(r) for r in rows]
 
     @router.post("/lessons/{lesson_id}/approve")
     @mapped
@@ -216,8 +222,15 @@ def register(router, deps: dict) -> None:
         q = request.query_params
         if format not in ("json", "csv"):
             raise ApiError(400, "format must be json or csv")
+        limit = q.get("limit") or None
+        if limit is not None:
+            try:
+                limit = int(limit)
+            except ValueError:
+                raise ApiError(400, "limit must be a positive integer") from None
         out = _mod("analytics").query(store, who, q.get("from") or None, q.get("to") or None,
-                                      group_by or None, format, since or None)
+                                      group_by or None, format, since or None,
+                                      workspace=q.get("workspace") or None, limit=limit)
         return analytics_response(out, format)
 
     @router.get("/stats")
@@ -229,7 +242,13 @@ def register(router, deps: dict) -> None:
         days = _RANGE[range]
         frm = datetime.fromtimestamp(datetime.now(timezone.utc).timestamp() - days * 86400,
                                      timezone.utc).date().isoformat()
-        rows = _mod("analytics").query(store, who, frm, None, None).get("runs") or []
+        rows, since = [], None
+        while True:  # one page holds at most 1,000 runs: follow the cursor so big workspaces are not cut off
+            page = _mod("analytics").query(store, who, frm, None, None, "json", since, workspace=who.workspace)
+            rows += page.get("rows") or []
+            since = page.get("next")
+            if not since:
+                break
         outcome = lambda r: r.get("outcome") or r.get("status")  # noqa: E731
         mins = [r.get("total_min") or r.get("minutes") or 0 for r in rows]
         agents: dict[str, list[dict]] = {}

@@ -77,8 +77,11 @@ def make_files_router(store, engine, whoami, settings) -> APIRouter:
             task = resolve(ref)
             row = ready_row(task)
             os.makedirs(bundle_dir, exist_ok=True)
+            # the same commit files_body lists: the edits when there are some, else the gate
+            edited = row["edits"]
             out = files.make_bundle(cache_of(task), task.id,
-                                    os.path.join(bundle_dir, f"{task.id}.{row['sha'][:8]}.bundle"))
+                                    os.path.join(bundle_dir, f"{task.id}.{(edited or row)['sha'][:8]}.bundle"),
+                                    files.edits_ref(task.id) if edited else None)
             return FileResponse(out, media_type="application/octet-stream")
         return guard(go)
 

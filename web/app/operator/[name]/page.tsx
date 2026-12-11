@@ -136,7 +136,9 @@ function Drill({ ws }: { ws: string }) {
           {link && <CopyBlock text={link} />}
         </VStack>
       )}
-      {tab === "runs" && <RunsTable runs={data.runs} />}
+      {tab === "runs" && (
+        <RunsTable runs={data.runs} hrefFor={(r) => `/operator/${encodeURIComponent(ws)}/runs/${encodeURIComponent(r.ref)}`} />
+      )}
       {tab === "audit" && (
         <Table
           data={data.audit.map((a, i) => ({ ...a, i }))}

@@ -70,10 +70,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        dockerfile: [Dockerfile, Dockerfile.worker, Dockerfile.web]
+        include:
+          - dockerfile: Dockerfile
+            context: .
+          - dockerfile: Dockerfile.worker
+            context: .
+          # Same as compose.yaml: Dockerfile.web copies package.json from the context root, which is web/.
+          - dockerfile: Dockerfile.web
+            context: web
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Build ${{ matrix.dockerfile }}
-        run: docker build --file ${{ matrix.dockerfile }} --tag slcloud-ci:${{ matrix.dockerfile }} .
+        run: docker build --file ${{ matrix.dockerfile }} --tag slcloud-ci:${{ matrix.dockerfile }} ${{ matrix.context }}

@@ -274,6 +274,19 @@ describe("insights", () => {
     );
   });
 
+  it("approved_lesson_shows_approved_and_cannot_be_approved_again", async () => {
+    w.lessons.mockResolvedValue([
+      { ...lessons[0], id: "l_2", text: "Pin the base image", state: "approved" },
+      { ...lessons[0], id: "l_3", text: "Old tip", state: "withdrawn" },
+    ]);
+    wrap(<Insights />);
+    await screen.findByText(/Pin the base image/);
+    expect(screen.getByText("approved")).toBeTruthy();
+    expect(screen.getByText("withdrawn")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+    expect(screen.getAllByRole("button", { name: "Withdraw" })).toHaveLength(1);
+  });
+
   it("lessons_admin_actions", async () => {
     w.approveLesson.mockResolvedValue({});
     w.withdrawLesson.mockResolvedValue({});

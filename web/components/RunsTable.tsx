@@ -29,7 +29,8 @@ export function relTime(iso: string, now = Date.now()): string {
   return `${Math.floor(s / 86400)}d ago`;
 }
 
-export function RunsTable({ runs }: { runs: RunSummary[] }) {
+/** `hrefFor` overrides the link of each run (the operator drill-down opens runs under /operator/<ws>/runs). */
+export function RunsTable({ runs, hrefFor }: { runs: RunSummary[]; hrefFor?: (r: RunSummary) => string }) {
   const narrow = useMediaQuery("(max-width: 639px)");
   const columns = [
     {
@@ -38,7 +39,7 @@ export function RunsTable({ runs }: { runs: RunSummary[] }) {
       width: proportional(1, { minWidth: narrow ? 80 : 120 }),
       renderCell: (r: RunSummary) => (
         <span className={cells.name}>
-          <Link href={`/runs/${encodeURIComponent(r.ref)}`}>{r.name}</Link>
+          <Link href={hrefFor ? hrefFor(r) : `/runs/${encodeURIComponent(r.ref)}`}>{r.name}</Link>
         </span>
       ),
     },

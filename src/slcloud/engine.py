@@ -172,6 +172,12 @@ class Engine:
         return task
 
     def transition(self, task_id: str, status: str, **fields) -> Task:
+        task, _ = self._move(task_id, status, fields)
+        self._fire(task)
+        return task
+
+    def _move(self, task_id: str, status: str, fields: dict) -> tuple[Task, str]:
+        """Change the status under the lock; return the task and the status it left."""
         bad = set(fields) - FIELDS
         if bad:
             raise ValueError(f"unknown fields: {sorted(bad)}")
@@ -190,8 +196,7 @@ class Engine:
                             (status, _now(), *fields.values(), task_id, cur.status))
             self._event(task_id, status)
             task = self._load(task_id)
-        self._fire(task)
-        return task
+        return task, cur.status
 
     def respond(self, ws: str, task_id: str, answer: str) -> Task:
         cur = self.get(ws, task_id)
@@ -201,7 +206,20 @@ class Engine:
 
     def cancel(self, ws: str, task_id: str) -> Task:
         self.get(ws, task_id)
-        return self.transition(task_id, "cancelled")
+        task, was = self._move(task_id, "cancelled", {})
+        self._fire(task)
+        if was != "running":
+            # Queued and waiting runs have no worker to notice the cancel, so none would ever
+            # record them. A running run is recorded by its worker, with the usage only it holds.
+            self._record_cancel(task_id)
+        return task
+
+    def _record_cancel(self, task_id: str) -> None:
+        try:
+            from . import metrics
+            metrics.record_run(self.store, task_id, None)
+        except Exception:  # noqa: BLE001 - bookkeeping must not fail the cancel
+            logging.getLogger(__name__).exception("metrics failed for %s", task_id)
 
     def add_event(self, task_id: str, kind: str, data: dict) -> None:
         self._load(task_id)

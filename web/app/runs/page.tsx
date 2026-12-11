@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Heading } from "@astryxdesign/core/Heading";
 import { Button } from "@astryxdesign/core/Button";
 import { HStack } from "@astryxdesign/core/HStack";
@@ -10,22 +10,17 @@ import { Text } from "@astryxdesign/core/Text";
 import { VStack } from "@astryxdesign/core/VStack";
 import { AppShell } from "@/components/AppShell";
 import { RunsTable } from "@/components/RunsTable";
-import { api } from "@/lib/api";
 import { useRuns } from "@/lib/sse";
-import type { Me } from "@/lib/types";
+import { useMe } from "@/lib/useMe";
 
 type Scope = "team" | "mine" | "shared";
 const STATUSES = ["all", "queued", "running", "waiting", "done", "failed", "cancelled"];
 
 export default function RunsPage() {
-  const [me, setMe] = useState<Me | null>(null);
+  const me = useMe();
   const [scope, setScope] = useState<Scope>("team");
   const [status, setStatus] = useState("all");
   const team = useRuns("team");
-
-  useEffect(() => {
-    api.me().then(setMe);
-  }, []);
 
   if (!me) return null;
   const mine = { ...team, runs: team.runs.filter((r) => r.owner_handle === me.handle) };

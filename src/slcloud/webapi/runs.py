@@ -105,11 +105,19 @@ async def run_plan(request: Request, ref: str):
     return {"plans": runviews.plan_docs(d["store"], d["settings"].data_dir, who, ref)}
 
 
-def _ready(store, task):
+def _artifact(store, task) -> dict:
+    """The commit the run's Files, Diff and Bundle show: the edits when there are some, else the gate
+    while the run waits, else the handed-back commit. Served from what is there; no publish needed."""
     row = filestore.get(store, task.id)
-    if row is None or row["state"] != "ready":
-        raise NotFound("files not ready")
-    return row
+    if row is not None and row["sha"]:
+        if row["edits"]:
+            return {"sha": row["edits"]["sha"], "ref": files.edits_ref(task.id), "bundle": ""}
+        ref = files.final_ref(task.id) if task.status in runviews.DEAD else files.gate_ref(task.id)
+        return {"sha": row["sha"], "ref": ref, "bundle": row["bundle"]}
+    res = task.result if isinstance(task.result, dict) else {}
+    if task.status == "done" and isinstance(res.get("sha"), str) and res["sha"]:
+        return {"sha": res["sha"], "ref": None, "bundle": res.get("bundle") or ""}  # before final rows existed
+    raise NotFound("files not ready")
 
 
 def _base(cache, task, sha: str) -> str:
@@ -123,8 +131,7 @@ async def run_files(request: Request, ref: str):
     who = need_session(request)
     d = deps_of(request)
     task = runs.get_run(d["store"], who, ref, need="view")
-    row = _ready(d["store"], task)
-    sha = row["edits"]["sha"] if row["edits"] else row["sha"]
+    sha = _artifact(d["store"], task)["sha"]
     cache = repocache.cache_for(d["settings"].data_dir, task.ws, task.repo)
     out = files._git(cache, ["diff", "--numstat", _base(cache, task, sha), sha], check=False).stdout
     res = []
@@ -140,8 +147,7 @@ async def run_diff(request: Request, ref: str, path: str = ""):
     who = need_session(request)
     d = deps_of(request)
     task = runs.get_run(d["store"], who, ref, need="view")
-    row = _ready(d["store"], task)
-    sha = row["edits"]["sha"] if row["edits"] else row["sha"]
+    sha = _artifact(d["store"], task)["sha"]
     if not path or path.startswith("-"):
         raise NotFound("path")
     cache = repocache.cache_for(d["settings"].data_dir, task.ws, task.repo)
@@ -157,10 +163,15 @@ async def run_bundle(request: Request, ref: str):
     who = need_session(request)
     d = deps_of(request)
     task = runs.get_run(d["store"], who, ref, need="view")
-    row = _ready(d["store"], task)
-    out_dir = os.path.join(d["settings"].data_dir, "bundles")
+    art = _artifact(d["store"], task)
     cache = repocache.cache_for(d["settings"].data_dir, task.ws, task.repo)
-    out = files.make_bundle(cache, task.id, os.path.join(out_dir, f"{task.id}.{row['sha'][:8]}.bundle"))
+    if art["ref"] and files._has(cache, art["ref"]):  # the same commit Files and Diff show
+        out = files.make_bundle(cache, task.id, os.path.join(d["settings"].data_dir, "bundles",
+                                                             f"{task.id}.{art['sha'][:8]}.bundle"), art["ref"])
+    elif art["bundle"] and os.path.isfile(art["bundle"]):
+        out = art["bundle"]
+    else:
+        raise NotFound("files not ready")
     return FileResponse(out, media_type="application/octet-stream", filename=f"{task.name}.bundle")
 
 
