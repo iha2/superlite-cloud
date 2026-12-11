@@ -414,6 +414,13 @@ The goal is to try out everything the server can do from the browser, not only f
 13. On a done run, open **Files** (changed files with diffs, fetch command, bundle). **Give** it to pat: it leaves chris's Mine tab and shows in pat's.
 14. **Settings → Model keys:** as chris, set an OpenAI key (it shows masked); pat sees "set" but cannot edit. **Settings → Webhooks:** add one, send a test, remove it.
 15. **/insights:** lessons list, with approve and withdraw for admins and read-only for members; stats show per-agent runs and cost.
+19. **Credit.** Every run shows **Started by** in the runs table and on its page, and it never changes. pat starts a run and gives it to chris: the page reads "Started by pat · owned by chris". The result says the commits are authored by pat <pat@…> and committed by superlite-cloud, and the PR text carries "Started by @pat via superlite-cloud". **Insights → People** lists runs started, done, done rate, time saved and pushed branches per person. Deleting a finished run, or removing its starter from the workspace, leaves these counts unchanged; a removed member shows as "pat (removed)".
+20. **Delete and undo.**
+    - Operator: **Delete workspace** is refused while runs are live, needs the workspace name typed, then shows "Deleted · Undo (30 days)" and locks its members. You can't delete your own workspace.
+    - Admin, on /members: **Unlock**; **Remove** (refused for yourself and the last admin; their runs move to you as owner, and they stay the starter); **Cancel** a pending invite.
+    - Admin, in Settings → Model keys: **Remove** a key, after which runs fall back to the factory token.
+    - Owner or admin: **Delete run** only once it is done, failed or cancelled.
+    - Every delete asks for confirmation and writes an audit row.
 18. **/setup**, as operator chris: add a factory token for codex. It is tested before saving ("bad…" is rejected), then shows masked with who set it, and codex turns "✓ ready". As admin pat (not an operator), tokens show only set / not set, with no inputs. A run in a workspace with no codex model key uses the factory token; a workspace key, when set, wins. Token values never come back from any API or log.
 17. **/repos** lists the workspace's repos with live-run counts that update live. **Add repo** with a URL checks access before saving: a public repo without push access shows "✗ push" and is added with a warning, and an unreachable URL is refused with the git error. The new repo appears in New run's repo picker. As admin, removing a repo with live runs is refused.
 16. As operator chris, **/operator** lists every workspace. Create "acme" (you get an invite link), open it, lock a member, and grant pat operator: pat now sees /operator. Revoking the last operator is refused. A non-operator gets 404 on /operator and its API.
@@ -473,6 +480,15 @@ So the new paths must be added to `_Front`, or they get a 401: `/web/api/*` goes
 - Prototype decides: nav layout (top or side), the table density, and the colors of the theme in light and dark mode.
 - Decided (try-out): a markdown plan reader on the run page, using Astryx `Markdown`, which injects no raw HTML and sanitizes links. In the real build it is served by `GET /web/api/runs/<ref>/plan` as `{plans:[{path, markdown}]}` for view access or more. The files are read from the run's plan-gate commit in the repo cache (`files.py` / `files_api.py` already publish them at plan waits), with masked secrets and a size cap.
 - Decided (try-out): the web covers the whole product (new run, give, files, lessons and stats, webhooks, model keys in Settings) and adds a new server-wide **operator** role with view-and-manage access to every workspace. The first operator comes from the CLI; after that, operators grant it in the UI. The last operator is protected, and operator actions are audited. Ruling: an Opus security review is required on the operator and key paths at integration.
+- Decided (try-out): developers get credit for their runs.
+  - `runs.started_by` is set at creation and never changes; Give and member removal change only `owner`.
+  - The worker commits with the starter as git author (name and account email) and the factory as committer. Branch and PR text say "Started by @handle via superlite-cloud".
+  - Insights gets a People table. Deleting a run keeps a credit row (`run_credits`: starter, outcome, minutes, pushed), so stats survive.
+- Decided (try-out): deletes.
+  - Workspace delete is a soft delete: members are locked at once, there is a 30-day undo, then a purge. It is refused while runs are live.
+  - Admins can also unlock or remove members, cancel invites and remove model keys. Owners or admins can delete finished runs.
+  - All deletes are confirmed and audited.
+  - Ruling: these join the operator and key paths in the Opus security review.
 - Decided (try-out): Setup holds **factory-wide agent tokens** (one per agent, e.g. a Claude `setup-token`), stored encrypted server-wide like workspace keys and editable by operators only. Precedence at run start: the workspace model key, then the factory token. Setup sits last in the nav. Assumption: "factory wide" means every workspace on this server.
 - Decided (try-out): a `/repos` page over the existing per-workspace repo caches (`repocache.py`), plus a small `repos` table for the ones added by hand. Its access check uses the worker's own git credentials. Assumption: setting up credentials for private repos (deploy keys or tokens) is out of scope; the page only reports "needs auth".
 - Decided (try-out): status badges are square and centered. The shell uses Astryx `AppShell`, so the nav collapses into a drawer on narrow widths instead of vanishing.
