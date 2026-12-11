@@ -50,8 +50,8 @@ describe("middleware", () => {
     const f = vi.fn(async () => new Response(JSON.stringify(pat), { status: 200 }));
     vi.stubGlobal("fetch", f);
     const r = await middleware(req("/runs"));
-    expect(r.status).toBe(307);
-    expect(new URL(r.headers.get("location")!).pathname).toBe("/signin");
+    const to = new URL(r.headers.get("x-middleware-rewrite")!);  // see app/auth-redirect: a relative Location
+    expect(to.searchParams.get("to")).toMatch(/^\/signin\?next=/);
     for (const p of ["/signin", "/register", "/web/api/me", "/_next/static/x.js"]) {
       const res = await middleware(req(p));
       expect(res.headers.get("location")).toBeNull();
@@ -63,7 +63,7 @@ describe("middleware", () => {
   it("root_redirect", async () => {
     vi.stubGlobal("fetch", vi.fn());
     const r = await middleware(req("/", "pat"));
-    expect(new URL(r.headers.get("location")!).pathname).toBe("/runs");
+    expect(new URL(r.headers.get("x-middleware-rewrite")!).searchParams.get("to")).toBe("/runs");
   });
 });
 

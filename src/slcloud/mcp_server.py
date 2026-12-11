@@ -52,7 +52,7 @@ def tools(engine, store, settings, whoami) -> dict:
     @guard
     def get_task(task_id: str):
         """Return one task."""
-        return runs.get_run(store, whoami(), task_id).public()
+        return runs.get_run(store, whoami(), task_id, need="view").public()
 
     @guard
     def list_tasks():
@@ -62,7 +62,7 @@ def tools(engine, store, settings, whoami) -> dict:
     @guard
     def get_question(task_id: str):
         """Return the current masked question for a task waiting for an answer."""
-        t = runs.get_run(store, whoami(), task_id)
+        t = runs.get_run(store, whoami(), task_id, need="view")
         rows = store.query(
             "SELECT e.data FROM events e JOIN tasks t ON t.id=e.task "
             "WHERE t.id=? AND t.status='waiting' AND t.waiting_on='question' AND e.kind='question' "
@@ -72,19 +72,19 @@ def tools(engine, store, settings, whoami) -> dict:
     @guard
     def respond(task_id: str, answer: str):
         """Answer a waiting task, for example approve."""
-        t = runs.get_run(store, whoami(), task_id)
+        t = runs.get_run(store, whoami(), task_id, need="edit")
         return engine.respond(ws(), t.id, answer).public()
 
     @guard
     def cancel_task(task_id: str):
         """Cancel a task."""
-        t = runs.get_run(store, whoami(), task_id)
+        t = runs.get_run(store, whoami(), task_id, need="edit")
         return engine.cancel(ws(), t.id).public()
 
     @guard
     def fetch_command(task_id: str):
         """Return the git command that fetches a finished task's branch."""
-        t = runs.get_run(store, whoami(), task_id).public()
+        t = runs.get_run(store, whoami(), task_id, need="view").public()
         if t["status"] != "done":
             return {"error": "task is not done"}
         res = t.get("result") or {}
@@ -119,9 +119,9 @@ def tools(engine, store, settings, whoami) -> dict:
         """Approved lessons the team has agreed on."""
         return learning.lessons(store, ws())
 
-    def load(ref):
+    def load(ref, need="view"):
         """The waiting run and its published row, or an error dict."""
-        task = runs.get_run(store, whoami(), ref)
+        task = runs.get_run(store, whoami(), ref, need=need)
         if task.status != "waiting":
             return None, None, {"error": f"run is {task.status}, not waiting"}
         if task.waiting_on == "question":
@@ -155,7 +155,7 @@ def tools(engine, store, settings, whoami) -> dict:
     @guard
     def write_file(ref: str, path: str, text: str):
         """Write one file of a waiting run as a new commit on top of the edits."""
-        task, row, err = load(ref)
+        task, row, err = load(ref, "edit")
         if err:
             return err
         sha, changed = files.write_file(

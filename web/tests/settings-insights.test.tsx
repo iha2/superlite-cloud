@@ -3,7 +3,7 @@ import { render, screen, fireEvent, waitFor, cleanup } from "@testing-library/re
 import { Theme } from "@astryxdesign/core/theme";
 import { themes } from "../astryx-themes";
 
-vi.mock("@/lib/api", () => ({ api: { me: vi.fn() } }));
+vi.mock("@/lib/api", () => ({ api: { me: vi.fn(), setEmail: vi.fn() } }));
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
   usePathname: () => "/settings",
@@ -108,6 +108,25 @@ describe("settings", () => {
     expect(screen.queryByRole("tab", { name: "Webhooks" })).toBeNull();
   });
 
+  it("account_email_saves", async () => {
+    const setEmail = (api as unknown as { setEmail: ReturnType<typeof vi.fn> }).setEmail;
+    setEmail.mockResolvedValueOnce({ error: "enter a valid email address" });
+    wrap(<Settings />);
+    await openTab("Account");
+    const box = (await screen.findByLabelText("Email")) as HTMLInputElement;
+    expect(box.value).toBe("chris@example.com");
+    fireEvent.change(box, { target: { value: "nope" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save email" }));
+    expect(await screen.findByText("enter a valid email address")).toBeTruthy();
+    setEmail.mockResolvedValueOnce({ me: { ...chris, email: "chris@new.example.com" } });
+    fireEvent.change(box, { target: { value: " chris@new.example.com " } });
+    fireEvent.click(screen.getByRole("button", { name: "Save email" }));
+    await waitFor(() => expect(setEmail).toHaveBeenLastCalledWith("chris@new.example.com"));
+    expect(await screen.findByText("Email saved")).toBeTruthy();
+    expect((screen.getByLabelText("Email") as HTMLInputElement).value).toBe("chris@new.example.com");
+    expect(screen.queryByText("enter a valid email address")).toBeNull();
+  });
+
   it("keys_admin_edit", async () => {
     w.saveProviderKey.mockResolvedValue({ error: "key rejected: 401" });
     wrap(<Settings />);
@@ -196,23 +215,23 @@ describe("settings", () => {
     expect((await screen.findAllByText("Appearance")).length).toBeGreaterThan(0);
     expect(screen.getByRole("radio", { name: "Dark" })).toBeTruthy();
     await openTab("Account");
-    expect(await screen.findByText("chris@example.com")).toBeTruthy();
+    expect(((await screen.findByLabelText("Email")) as HTMLInputElement).value).toBe("chris@example.com");
   });
 
   it("tab_panels_exclusive", async () => {
     wrap(<Settings />);
     await screen.findByRole("radio", { name: "Dark" });
     expect(screen.queryByRole("heading", { name: "Account" })).toBeNull();
-    expect(screen.queryByText("chris@example.com")).toBeNull();
+    expect(screen.queryByLabelText("Email")).toBeNull();
     await openTab("Account");
-    await screen.findByText("chris@example.com");
+    await screen.findByLabelText("Email");
     expect(screen.getByRole("heading", { name: "Account" })).toBeTruthy();
     expect(screen.queryByRole("radio", { name: "Dark" })).toBeNull();
     expect(screen.queryByRole("heading", { name: "Appearance" })).toBeNull();
     expect(screen.getAllByRole("tabpanel")).toHaveLength(1);
     await openTab("Model keys");
     await screen.findByText("****a1b2");
-    expect(screen.queryByText("chris@example.com")).toBeNull();
+    expect(screen.queryByLabelText("Email")).toBeNull();
     expect(screen.getAllByRole("tabpanel")).toHaveLength(1);
   });
 });

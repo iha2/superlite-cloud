@@ -62,6 +62,7 @@ class ClaudeDriver(Driver):
         e = _json(line)
         if not e:
             return
+        self._stream_usage(e)  # keeps total_cost_usd, which the result text path ignores
         if isinstance(e.get("session_id"), str):
             self.session = e["session_id"]
         if e.get("type") == "result" and isinstance(e.get("result"), str):

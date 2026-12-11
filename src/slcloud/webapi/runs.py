@@ -1,0 +1,255 @@
+"""Run routes of the cookie JSON API: list, detail, create, respond, cancel, nudge, shares, files, SSE."""
+from __future__ import annotations
+
+import functools
+import os
+
+from fastapi import APIRouter, Request
+from fastapi.responses import FileResponse, JSONResponse, Response
+
+from slcloud import files, filestore, members, repocache, runs, runviews, stream
+from slcloud.errors import BadTransition, Forbidden, NotFound, Rejected
+
+from .common import ApiError, deps_of, need_session
+
+router = APIRouter()
+_ENDED = ("done", "failed", "cancelled")
+
+
+def mapped(fn):
+    """Turn the domain errors into the API's statuses: 404 not found, 409 conflict, 400 bad input."""
+    @functools.wraps(fn)
+    async def inner(*a, **kw):
+        try:
+            return await fn(*a, **kw)
+        except (NotFound, runs.NoSuchMember):
+            raise ApiError(404, "not found") from None
+        except BadTransition as e:  # includes runviews.Conflict
+            raise ApiError(409, str(e) or "conflict") from None
+        except Forbidden as e:
+            raise ApiError(403, str(e) or "forbidden") from None
+        except (ValueError, Rejected) as e:
+            raise ApiError(400, str(e) or "bad request") from None
+    return inner
+
+
+async def _body(request: Request) -> dict:
+    try:
+        b = await request.json()
+    except ValueError:
+        return {}
+    return b if isinstance(b, dict) else {}
+
+
+def _s(b: dict, key: str) -> str:
+    v = b.get(key)
+    return v.strip() if isinstance(v, str) else ""
+
+
+def _handle(store, member: str) -> str:
+    rows = store.query("SELECT handle FROM members WHERE id=?", (member,))
+    return rows[0]["handle"] if rows else ""
+
+
+@router.get("/runs")
+@mapped
+async def runs_list(request: Request, scope: str = "team"):
+    who = need_session(request)
+    if scope not in runviews.SCOPES:
+        raise ApiError(400, "bad scope")
+    return runviews.team_runs(deps_of(request)["store"], who, scope)
+
+
+@router.post("/runs", status_code=201)
+@mapped
+async def run_create(request: Request):
+    who = need_session(request)
+    d = deps_of(request)
+    store = d["store"]
+    b = await _body(request)
+    prompt, repo = _s(b, "prompt"), _s(b, "repo")
+    if not prompt:
+        raise ApiError(400, "prompt required")
+    if not repo:
+        raise ApiError(400, "repo required")
+    row = store.query("SELECT email FROM members WHERE id=?", (who.member,))
+    if not (row and row[0]["email"]):
+        raise ApiError(400, "add your email in Settings first")
+    t = d["engine"].submit(who.workspace, repo, prompt, _s(b, "agent") or "claude", _s(b, "base") or "main",
+                           owner=who.member, name=_s(b, "name") or None,
+                           orchestrator="ai" if b.get("orchestrator") == "ai" else "human")
+    return {"ref": f"{who.handle}/{t.name}"}
+
+
+@router.get("/events")
+async def events(request: Request, after: int = 0):
+    who = need_session(request)
+    d = deps_of(request)
+    hdr = request.headers.get("last-event-id", "")
+    return stream.workspace_stream(d["engine"], d["store"], who, int(hdr) if hdr.isdigit() else after)
+
+
+@router.get("/run-events")
+async def run_events(request: Request, ref: str = "", after: int = 0):
+    who = need_session(request)
+    d = deps_of(request)
+    hdr = request.headers.get("last-event-id", "")
+    return stream.run_stream(d["engine"], d["store"], who, ref, int(hdr) if hdr.isdigit() else after)
+
+
+@router.get("/runs/{ref:path}/plan")
+@mapped
+async def run_plan(request: Request, ref: str):
+    who = need_session(request)
+    d = deps_of(request)
+    return {"plans": runviews.plan_docs(d["store"], d["settings"].data_dir, who, ref)}
+
+
+def _ready(store, task):
+    row = filestore.get(store, task.id)
+    if row is None or row["state"] != "ready":
+        raise NotFound("files not ready")
+    return row
+
+
+def _base(cache, task, sha: str) -> str:
+    p = files._git(cache, ["merge-base", sha, task.base], check=False)
+    return p.stdout.strip() if p.returncode == 0 and p.stdout.strip() else task.base
+
+
+@router.get("/runs/{ref:path}/files")
+@mapped
+async def run_files(request: Request, ref: str):
+    who = need_session(request)
+    d = deps_of(request)
+    task = runs.get_run(d["store"], who, ref, need="view")
+    row = _ready(d["store"], task)
+    sha = row["edits"]["sha"] if row["edits"] else row["sha"]
+    cache = repocache.cache_for(d["settings"].data_dir, task.ws, task.repo)
+    out = files._git(cache, ["diff", "--numstat", _base(cache, task, sha), sha], check=False).stdout
+    res = []
+    for ln in out.splitlines():
+        a, r, path = (ln.split("\t", 2) + ["", "", ""])[:3]
+        res.append({"path": path, "added": int(a) if a.isdigit() else 0, "removed": int(r) if r.isdigit() else 0})
+    return res
+
+
+@router.get("/runs/{ref:path}/diff")
+@mapped
+async def run_diff(request: Request, ref: str, path: str = ""):
+    who = need_session(request)
+    d = deps_of(request)
+    task = runs.get_run(d["store"], who, ref, need="view")
+    row = _ready(d["store"], task)
+    sha = row["edits"]["sha"] if row["edits"] else row["sha"]
+    if not path or path.startswith("-"):
+        raise NotFound("path")
+    cache = repocache.cache_for(d["settings"].data_dir, task.ws, task.repo)
+    p = files._git(cache, ["diff", _base(cache, task, sha), sha, "--", path], check=False)
+    if p.returncode != 0 or not p.stdout:
+        raise NotFound("path")
+    return Response(p.stdout, media_type="text/plain")
+
+
+@router.get("/runs/{ref:path}/bundle")
+@mapped
+async def run_bundle(request: Request, ref: str):
+    who = need_session(request)
+    d = deps_of(request)
+    task = runs.get_run(d["store"], who, ref, need="view")
+    row = _ready(d["store"], task)
+    out_dir = os.path.join(d["settings"].data_dir, "bundles")
+    cache = repocache.cache_for(d["settings"].data_dir, task.ws, task.repo)
+    out = files.make_bundle(cache, task.id, os.path.join(out_dir, f"{task.id}.{row['sha'][:8]}.bundle"))
+    return FileResponse(out, media_type="application/octet-stream", filename=f"{task.name}.bundle")
+
+
+@router.post("/runs/{ref:path}/give")
+@mapped
+async def run_give(request: Request, ref: str):
+    who = need_session(request)
+    d = deps_of(request)
+    store = d["store"]
+    task = runs.get_run(store, who, ref, need="owner")
+    to = _s(await _body(request), "to").lower()
+    target = members.member_by_handle(store, who.workspace, to) if to else None
+    if not to or (target and target["id"] == task.owner):
+        raise ApiError(400, "pick another member")
+    if not target or target["locked"]:
+        raise ApiError(404, "no such member")
+    if not target["email"]:
+        raise ApiError(400, "that member has no email")
+    new = runs.give(store, d["engine"], who, ref, target["email"])
+    return {"ref": f"{target['handle']}/{new.name}"}
+
+
+@router.post("/runs/{ref:path}/respond", status_code=202)
+@mapped
+async def run_respond(request: Request, ref: str):
+    who = need_session(request)
+    d = deps_of(request)
+    task = runs.get_run(d["store"], who, ref, need="edit")
+    answer = _s(await _body(request), "answer")
+    if not answer:
+        raise ApiError(400, "answer required")
+    d["engine"].respond(who.workspace, task.id, answer)
+    return {}
+
+
+@router.post("/runs/{ref:path}/cancel", status_code=202)
+@mapped
+async def run_cancel(request: Request, ref: str):
+    who = need_session(request)
+    d = deps_of(request)
+    task = runs.get_run(d["store"], who, ref, need="edit")
+    if task.status in _ENDED:
+        raise ApiError(409, "run has ended")
+    d["engine"].cancel(who.workspace, task.id)
+    return {}
+
+
+@router.post("/runs/{ref:path}/nudge", status_code=202)
+@mapped
+async def run_nudge(request: Request, ref: str):
+    who = need_session(request)
+    d = deps_of(request)
+    status, out = stream.nudge(d["engine"], d["store"], who, ref, _s(await _body(request), "text"))
+    return JSONResponse(out, status_code=status, headers={"Cache-Control": "no-store"})
+
+
+@router.get("/runs/{ref:path}/shares")
+@mapped
+async def shares_get(request: Request, ref: str):
+    who = need_session(request)
+    store = deps_of(request)["store"]
+    task = runs.get_run(store, who, ref, need="owner")
+    return runs.shares_of(store, task.id)
+
+
+@router.put("/runs/{ref:path}/shares/{handle}")
+@mapped
+async def share_put(request: Request, ref: str, handle: str):
+    who = need_session(request)
+    store = deps_of(request)["store"]
+    runs.share(store, who, ref, handle, _s(await _body(request), "level"))
+    return runs.shares_of(store, runs.get_run(store, who, ref, need="owner").id)
+
+
+@router.delete("/runs/{ref:path}/shares/{handle}")
+@mapped
+async def share_delete(request: Request, ref: str, handle: str):
+    runs.unshare(deps_of(request)["store"], need_session(request), ref, handle)
+    return {}
+
+
+@router.get("/runs/{ref:path}")
+@mapped
+async def run_get(request: Request, ref: str):
+    return runviews.view_run(deps_of(request)["store"], need_session(request), ref)
+
+
+@router.delete("/runs/{ref:path}")
+@mapped
+async def run_delete(request: Request, ref: str):
+    runviews.delete_run(deps_of(request)["store"], need_session(request), ref)
+    return {}

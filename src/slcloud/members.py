@@ -117,3 +117,48 @@ def lock(store: Store, member_id: str) -> None:
         store.exec("DELETE FROM web_sessions WHERE member=?", (member_id,))
         store.exec("DELETE FROM invites WHERE member=?", (member_id,))  # else /register would unlock them
         store.exec("UPDATE members SET password=NULL, locked=1 WHERE id=?", (member_id,))
+
+
+def _has_col(store: Store, table: str, col: str) -> bool:
+    return any(r["name"] == col for r in store.query(f"PRAGMA table_info({table})"))
+
+
+def unlock(store: Store, member_id: str) -> None:
+    """Allow sign-in again. The password stays cleared: the member needs a fresh invite."""
+    m = _get(store, member_id)
+    if _has_col(store, "members", "removed") and store.query(
+            "SELECT 1 FROM members WHERE id=? AND removed=1", (member_id,)):
+        raise ValueError(f"no such member: {member_id}")
+    store.exec("UPDATE members SET locked=0 WHERE id=?", (m["id"],))
+
+
+def admin_list(store: Store, workspace: str) -> list[dict]:
+    """Members for the admin page: like list_members, plus a `removed` flag."""
+    return store.query(
+        "SELECT id, handle, email, role, locked, removed FROM members WHERE workspace=? ORDER BY handle",
+        (workspace,))
+
+
+def is_removed(store: Store, member_id: str) -> bool:
+    return bool(store.query("SELECT 1 FROM members WHERE id=? AND removed=1", (member_id,)))
+
+
+def remove(store: Store, member_id: str, by: str) -> None:
+    """Remove a member: cut access, hand their runs to `by` (started_by keeps the old owner)."""
+    m = _get(store, member_id)
+    if member_id == by:
+        raise PermissionError("you can't remove yourself")
+    with store._lock:
+        if m["role"] == "admin" and not store.query(
+                "SELECT 1 FROM members WHERE workspace=? AND role='admin' AND id<>? AND locked=0 AND removed=0",
+                (m["workspace"], member_id)):
+            raise PermissionError("you can't remove the last admin")
+        if _has_col(store, "tasks", "started_by"):
+            store.exec("UPDATE tasks SET started_by=owner WHERE owner=? AND started_by IS NULL", (member_id,))
+        store.exec("UPDATE tasks SET owner=? WHERE owner=?", (by, member_id))
+        store.exec("DELETE FROM tokens WHERE member=?", (member_id,))
+        store.exec("DELETE FROM web_sessions WHERE member=?", (member_id,))
+        store.exec("DELETE FROM invites WHERE member=?", (member_id,))
+        if _has_col(store, "run_shares", "member"):
+            store.exec("DELETE FROM run_shares WHERE member=?", (member_id,))
+        store.exec("UPDATE members SET password=NULL, locked=1, removed=1 WHERE id=?", (member_id,))

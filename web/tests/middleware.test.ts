@@ -14,8 +14,14 @@ afterEach(() => {
 describe("middleware", () => {
   it("redirect_no_cookie", () => {
     const res = middleware(req("/runs"));
-    expect(res.status).toBe(307);
-    expect(res.headers.get("location")).toBe("http://web.test/signin?next=/runs");
+    expect(res.headers.get("location")).toBeNull();
+    const to = new URL(res.headers.get("x-middleware-rewrite")!);
+    expect(to.pathname).toBe("/auth-redirect");
+    expect(to.searchParams.get("to")).toBe("/signin?next=/runs");
+  });
+  it("redirect_root_relative", () => {
+    const to = new URL(middleware(req("/")).headers.get("x-middleware-rewrite")!);
+    expect(to.searchParams.get("to")).toBe("/runs");
   });
   it("signin_open", () => {
     for (const p of ["/signin", "/register"]) {
@@ -31,6 +37,18 @@ describe("middleware", () => {
       expect(safeNext(bad)).toBe("/runs");
     }
     expect(safeNext("/runs/a/b?x=1")).toBe("/runs/a/b?x=1");
+  });
+});
+
+describe("auth-redirect route", () => {
+  it("answers with a relative Location and never an off-site one", async () => {
+    const { GET } = await import("../app/auth-redirect/route");
+    const ask = (to: string) => GET(new Request(`http://web:3000/auth-redirect?to=${encodeURIComponent(to)}`));
+    const ok = ask("/signin?next=/runs");
+    expect(ok.status).toBe(307);
+    expect(ok.headers.get("location")).toBe("/signin?next=/runs");
+    expect(ask("//evil.com").headers.get("location")).toBe("/runs");
+    expect(ask("https://evil.com").headers.get("location")).toBe("/runs");
   });
 });
 

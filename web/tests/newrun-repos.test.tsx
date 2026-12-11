@@ -73,6 +73,18 @@ describe("new run", () => {
     expect(screen.getByRole("option", { name: "acme/billing" })).toBeTruthy();
   });
 
+  it("new_run_email_notice_links_settings", async () => {
+    me.mockResolvedValue({ ...chris, email: "" });
+    wrap(<NewRun />);
+    expect(await screen.findByText(/Set your email first/)).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Open Settings" }).getAttribute("href")).toBe("/settings");
+    cleanup();
+    me.mockResolvedValue(chris);
+    wrap(<NewRun />);
+    await screen.findByRole("combobox", { name: /repo/i });
+    expect(screen.queryByText(/Set your email first/)).toBeNull();
+  });
+
   it("new_run_submits", async () => {
     r.create.mockResolvedValue({ ref: "chris/fix the/login" });
     wrap(<NewRun />);

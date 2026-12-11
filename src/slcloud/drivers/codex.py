@@ -33,6 +33,7 @@ class RpcDriver(Driver):
         self._waiters: dict[int, tuple[threading.Event, list]] = {}
         self._lock = threading.Lock()
         self._id = 0
+        self._model: str | None = None
 
     # -- plumbing
     def _send(self, method: str, params: dict | None = None, *, notify: bool = False,
@@ -74,6 +75,7 @@ class RpcDriver(Driver):
                     box.append(msg)
                     ev.set()
                     continue
+                self._note_usage(msg)
                 self._q.put(line)
                 if self._finished(msg):
                     break
@@ -86,6 +88,9 @@ class RpcDriver(Driver):
 
     def _finished(self, msg) -> bool:
         return False
+
+    def _note_usage(self, msg) -> None:
+        """Hook: read token usage off one message from the agent. Never raises."""
 
     def _launch(self) -> None:
         self.proc = self._start(list(self.cmd))
@@ -129,6 +134,8 @@ class CodexDriver(RpcDriver):
             else:
                 res = self._call("thread/start", {})
             self.session = (res.get("thread") or {}).get("id") or self.session
+            if isinstance(res.get("model"), str):
+                self._model = res["model"]
             self._send("turn/start", {"threadId": self.session,
                                       "input": [{"type": "text", "text": prompt}]}, track=False)
         except BaseException:
@@ -149,6 +156,16 @@ class CodexDriver(RpcDriver):
 
     def _finished(self, msg) -> bool:
         return bool(msg) and msg.get("method") == "turn/completed"
+
+    def _note_usage(self, msg) -> None:
+        # thread/tokenUsage/updated carries running totals; codex reports no cost.
+        if not isinstance(msg, dict) or msg.get("method") != "thread/tokenUsage/updated":
+            return
+        p = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+        tu = p.get("tokenUsage") if isinstance(p.get("tokenUsage"), dict) else {}
+        total = tu.get("total") if isinstance(tu.get("total"), dict) else {}
+        model = p.get("model") or tu.get("model") or self._model
+        self._add_usage(model, total.get("inputTokens"), total.get("outputTokens"), replace=True)
 
     def events(self, line: str) -> list[dict]:
         msg = _parse(line)

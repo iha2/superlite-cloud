@@ -61,6 +61,10 @@ export const api = {
   signout: async (): Promise<void> => {
     await call("POST", "/signout", {});
   },
+  setEmail: async (email: string): Promise<{ me?: Me } & Err> => {
+    const r = await call("PUT", "/me/email", { email });
+    return r.ok ? { me: r.json as Me } : errOf(r);
+  },
   invite: async (code: string): Promise<{ handle: string; email: string } | null> => {
     const r = await call("GET", `/invites/${enc(code)}`);
     return r.ok ? (r.json as { handle: string; email: string }) : null;

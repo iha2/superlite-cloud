@@ -15,7 +15,7 @@ import time
 
 from fastapi import FastAPI
 
-from . import accounts, auth, members, setup, tokens_page, webauth
+from . import accounts, auth, members, operator, setup, webapi, webproxy
 from .api import create_app
 from .config import Settings
 from .engine import Engine
@@ -39,16 +39,22 @@ def _parts(settings: Settings, runner=None):
     return store, vault, engine, deps
 
 
-WEB_EXACT = frozenset({"/signin", "/register", "/signout", "/setup", "/members", "/invites"})
-WEB_TREES = ("/tokens", "/members")  # the path itself or anything below it; "/tokensX" is not one of these
+PAGE_EXACT = frozenset({"/", "/favicon.ico"})
+PAGE_TREES = ("/signin", "/register", "/runs", "/repos", "/insights", "/tokens", "/members",
+              "/operator", "/settings", "/setup", "/_next")  # the path itself or anything below it
+WEB_API = "/web/api"
 log = logging.getLogger("slcloud")
 
 
-class _Front:
-    """Sends cookie-session pages to the web app and everything else to the bearer-guarded app."""
+def _under(path: str, tree: str) -> bool:
+    return path == tree or path.startswith(tree + "/")
 
-    def __init__(self, api: FastAPI, web: FastAPI):
-        self.api, self.web = api, web
+
+class _Front:
+    """Routes /web/api to the cookie JSON app, pages and /_next to the web proxy, the rest to the bearer app."""
+
+    def __init__(self, api: FastAPI, web: FastAPI, proxy=None):
+        self.api, self.web, self.proxy = api, web, proxy
 
     def __getattr__(self, name):
         return getattr(self.api, name)
@@ -56,8 +62,10 @@ class _Front:
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http":
             path = scope["path"]
-            if path in WEB_EXACT or any(path == t or path.startswith(t + "/") for t in WEB_TREES):
+            if _under(path, WEB_API):
                 return await self.web(scope, receive, send)
+            if self.proxy is not None and (path in PAGE_EXACT or any(_under(path, t) for t in PAGE_TREES)):
+                return await self.proxy(scope, receive, send)
         await self.api(scope, receive, send)
 
 
@@ -84,12 +92,10 @@ def build(settings: Settings, runner=None) -> _Front:
     app.add_middleware(auth.BearerMiddleware, store=store)
     app.state.store, app.state.engine, app.state.worker_deps = store, engine, deps
 
-    who = webauth.session_principal(store, settings)
     web = FastAPI(title="slcloud web")
-    web.include_router(webauth.make_router(store, settings))
-    web.include_router(tokens_page.make_router(store, settings, who))
-    web.include_router(setup.page_router(who))
-    return _Front(app, web)
+    web.include_router(webapi.make_router(
+        {"store": store, "settings": settings, "engine": engine, "vault": vault}))
+    return _Front(app, web, webproxy.make_proxy(settings.web_url))
 
 
 def init_workspace(settings: Settings, name: str, member: str | None = None) -> tuple[str, str]:
@@ -109,11 +115,13 @@ def init_workspace(settings: Settings, name: str, member: str | None = None) -> 
     try:
         ws = auth.create_workspace(store, name)
         mid = members.create_member(store, ws, member, None, "admin")
+        operator.bootstrap(store, mid)
         token = auth.create_token(store, ws, "admin", mid, "setup")
         return token, accounts.create_invite(store, mid, time.time())
     except BaseException:
         if ws is not None:  # leave no half-made workspace behind
             with store._lock:
+                store.exec("DELETE FROM operators WHERE member IN (SELECT id FROM members WHERE workspace=?)", (ws,))
                 for table in ("invites", "tokens", "members"):
                     store.exec(f"DELETE FROM {table} WHERE workspace=?", (ws,))
                 store.exec("DELETE FROM workspaces WHERE id=?", (ws,))

@@ -157,6 +157,43 @@ Requirements: Docker with Compose, and a git repository your tasks can clone.
 | `slcloud backup`, `slcloud restore` | Copy the database out, or put a copy back. Restore needs the server and worker stopped |
 | `slcloud serve`, `slcloud worker` | Run the server or the worker (Compose does this for you) |
 
+## Web app
+
+The browser front end is a Next.js 15 service in `web/`, built to run in standalone server mode. The browser only talks to the server, on the same origin under `/web/api/*`. The server sends page requests to the web app, and the web app reaches the Python server to read and change data.
+
+Compose runs it as the `web` service. It publishes no port, mounts no volume and holds no secret. Only the server reaches it. Two settings join the pieces:
+
+| Setting | Read by | What it does |
+|---|---|---|
+| `SLCLOUD_WEB_URL` | the server | Where the server sends page requests. Compose sets `http://web:3000`, the default |
+| `SLCLOUD_INTERNAL_URL` | the web app | Where the web app reaches the Python server. Compose sets `http://server:8787`, the default |
+
+To work on the web app, run both halves on your machine. The web app serves on port 3000, and the server is pointed at it:
+
+```sh
+# terminal 1: the web app on http://localhost:3000
+cd web
+npm ci
+SLCLOUD_INTERNAL_URL=http://localhost:8787 npm run dev
+
+# terminal 2: the server, pointed at the web app
+SLCLOUD_WEB_URL=http://localhost:3000 SLCLOUD_DATA=./data slcloud serve
+```
+
+Then open http://localhost:8787. Without `SLCLOUD_DATA` the server looks for its data in `/data`, so point it at a folder you own.
+
+### Where data lives
+
+Everything the server keeps lives under `SLCLOUD_DATA`: the database `slcloud.db` and a `backups/` folder. In Compose it is a host bind mount (`/srv/slcloud/data` by default), not a container volume, so it survives restarts, rebuilds and redeploys. The database is migrated on start. Before a migration changes the schema, the database is copied to `backups/` first.
+
+### Operators
+
+The first admin created by setup becomes an operator. An operator can act on any workspace, through the operator routes, and an admin acts only on their own workspace. Deleting a workspace is a soft delete: it can be undone for 30 days, after which the purge removes it.
+
+### Run credit
+
+Commits from a run are authored with the login name and email of the person who started it. Add your email in Settings before you start a run. A run is refused until its starter has one, and it never falls back to a shared identity. For example, `chris` with `chris@example.com` shows up as the author of the commit.
+
 ## Configuration
 
 Set these in `.env`. Provider keys are never set here: store them with `slcloud key set`.

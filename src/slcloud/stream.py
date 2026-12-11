@@ -12,10 +12,10 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from .errors import NotFound
 
 
-def _get_run(store, who, ref):
+def _get_run(store, who, ref, need="owner"):
     from . import runs
 
-    return runs.get_run(store, who, ref)
+    return runs.get_run(store, who, ref, need=need)
 
 
 def _seen(store, who, task) -> None:
@@ -61,59 +61,113 @@ def sse_lines(engine, task_id: str, after: int, alive: Callable[[], bool],
             sleep(1.0)
 
 
+def _nf() -> JSONResponse:
+    return JSONResponse({"error": "not found"}, status_code=404)
+
+
+def _member_ok(store, member: str) -> bool:
+    rows = store.query("SELECT locked FROM members WHERE id=?", (member,))
+    return bool(rows) and not rows[0]["locked"]  # a locked or removed member's open stream closes
+
+
+def run_stream(engine, store, who, ref: str, after: int):
+    """SSE response for one run the caller may view (404 JSON if not). Closes when access is lost."""
+    try:
+        task = _get_run(store, who, ref, need="view")
+    except NotFound:
+        return _nf()
+    _seen(store, who, task)
+    tid = task.id  # pin: a later rename or give must not retarget the access and alive checks
+
+    def alive() -> bool:
+        if not _member_ok(store, who.member):
+            return False
+        try:
+            _get_run(store, who, tid, need="view")
+            return True
+        except NotFound:
+            return False
+
+    def finished() -> bool:
+        try:
+            return getattr(_get_run(store, who, tid, need="view"), "status", None) in TERMINAL
+        except NotFound:
+            return True
+
+    gen = sse_lines(engine, tid, after, alive, time.sleep, run=task.name, finished=finished)
+    return StreamingResponse(gen, media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+
+
+def _handle(store, member: str | None, cache: dict) -> str | None:
+    if member is None:
+        return None
+    if member not in cache:
+        rows = store.query("SELECT handle FROM members WHERE id=?", (member,))
+        cache[member] = rows[0]["handle"] if rows else member
+    return cache[member]
+
+
+def _workspace_lines(store, who, after: int, alive, sleep, keepalive_s: float = 15.0,
+                     clock=time.monotonic) -> Iterator[str]:
+    last, quiet, handles = after, clock(), {}
+    while alive():
+        rows = store.query(
+            "SELECT e.id, e.data, t.name, t.owner, t.started_by FROM events e JOIN tasks t ON t.id=e.task "
+            "WHERE e.kind='status' AND t.workspace=? AND e.id>? ORDER BY e.id", (who.workspace, last))
+        for r in rows:
+            try:
+                to = (json.loads(r["data"] or "{}") or {}).get("to")
+            except ValueError:
+                to = None
+            last = r["id"]
+            owner = _handle(store, r["owner"], handles)
+            data = {"run": r["name"], "ref": f"{owner}/{r['name']}", "owner_handle": owner,
+                    "started_by": _handle(store, r["started_by"] or r["owner"], handles), "to": to}
+            yield f"id: {r['id']}\nevent: status\ndata: {json.dumps(data, separators=(',', ':'))}\n\n"
+        if rows:
+            quiet = clock()
+        elif clock() - quiet >= keepalive_s:
+            yield ": keep-alive\n\n"
+            quiet = clock()
+        if not alive():
+            return
+        sleep(1.0)
+
+
+def workspace_stream(engine, store, who, after: int):
+    """SSE of status changes for every run in the caller's workspace; never closes by itself."""
+    gen = _workspace_lines(store, who, after, lambda: _member_ok(store, who.member), time.sleep)
+    return StreamingResponse(gen, media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+
+
+def nudge(engine, store, who, ref: str, text: str) -> tuple[int, dict]:
+    """Queue a nudge for a run the caller may edit: (202, body), or (400|404|409, {"error": ...})."""
+    try:
+        task = _get_run(store, who, ref, need="edit")
+    except NotFound:
+        return 404, {"error": "not found"}
+    text = str(text or "").strip()
+    if not text:
+        return 400, {"error": "text required"}
+    if getattr(task, "status", None) in TERMINAL:
+        return 409, {"error": f"{task.name} has ended"}
+    _seen(store, who, task)
+    return 202, {"id": engine.add_nudge(task.id, who.member, text), "status": "queued"}
+
+
 def make_router(store, engine, whoami: Callable) -> APIRouter:
     router = APIRouter()
 
-    def nf() -> JSONResponse:
-        return JSONResponse({"error": "not found"}, status_code=404)
-
     @router.get("/api/runs/{ref:path}/events")
     def events(ref: str, request: Request, after: int = 0):
-        who = whoami()
-        try:
-            task = _get_run(store, who, ref)
-        except NotFound:
-            return nf()
-        _seen(store, who, task)
-        ref = task.id  # pin: a later rename or give must not retarget the access and alive checks
         hdr = request.headers.get("last-event-id", "")
         if hdr.isdigit():
             after = int(hdr)
-
-        def alive() -> bool:
-            rows = store.query("SELECT locked FROM members WHERE id=?", (who.member,))
-            if not rows or rows[0]["locked"]:
-                return False  # a locked or removed member's open stream closes
-            try:
-                _get_run(store, who, ref)
-                return True
-            except NotFound:
-                return False
-
-        def finished() -> bool:
-            try:
-                return getattr(_get_run(store, who, ref), "status", None) in TERMINAL
-            except NotFound:
-                return True
-
-        gen = sse_lines(engine, task.id, after, alive, time.sleep, run=task.name, finished=finished)
-        return StreamingResponse(gen, media_type="text/event-stream",
-                                 headers={"Cache-Control": "no-cache"})
+        return run_stream(engine, store, whoami(), ref, after)
 
     @router.post("/api/runs/{ref:path}/nudge", status_code=202)
-    def nudge(ref: str, body: dict = Body(...)):
-        who = whoami()
-        try:
-            task = _get_run(store, who, ref)
-        except NotFound:
-            return nf()
-        text = str(body.get("text", "")).strip()
-        if not text:
-            return JSONResponse({"error": "text required"}, status_code=400)
-        if getattr(task, "status", None) in TERMINAL:
-            return JSONResponse({"error": f"{task.name} has ended"}, status_code=409)
-        _seen(store, who, task)
-        nid = engine.add_nudge(task.id, who.member, text)
-        return {"id": nid, "status": "queued"}
+    def nudge_route(ref: str, body: dict = Body(...)):
+        status, out = nudge(engine, store, whoami(), ref, body.get("text", ""))
+        return out if status == 202 else JSONResponse(out, status_code=status)
 
     return router

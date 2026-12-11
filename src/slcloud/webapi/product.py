@@ -1,0 +1,247 @@
+"""Product routes of the cookie JSON API: repos, model keys, webhooks, lessons, stats and analytics."""
+from __future__ import annotations
+
+import importlib
+import re
+import secrets
+import statistics
+from datetime import datetime, timezone
+
+from fastapi import Request
+from fastapi.responses import Response
+from starlette.concurrency import run_in_threadpool
+
+from slcloud import migrate
+
+from .common import ApiError, audit, need_admin, need_session
+from .runs import _body, _s, mapped
+
+CSV_NAME = "slcloud-analytics.csv"
+_RANGE = {"7d": 7, "30d": 30, "90d": 90}
+
+
+def _mod(name: str):
+    return importlib.import_module(f"slcloud.{name}")  # late: these modules land in parallel
+
+
+def repo_name(url: str) -> str:
+    """`owner/name` from an https or git@ URL (no scheme, host or .git)."""
+    path = re.sub(r"^(https?://[^/]+/|[^@/]+@[^:]+:)", "", url.rstrip("/"))
+    path = re.sub(r"\.git$", "", path)
+    return path or url
+
+
+def _repo_json(r: dict) -> dict:
+    return {"url": r["url"], "name": repo_name(r["url"]), "default_branch": r.get("default_branch") or "main",
+            "live_runs": r.get("live_runs", 0), "last_run": r.get("last_run"),
+            "read": r.get("read", True), "push": r.get("push", True), "error": r.get("error")}
+
+
+def _key_json(k: dict) -> dict:
+    tail = k.get("tail")
+    return {"provider": k["provider"], "label": k["provider"], "used_by": k.get("used_by", []),
+            "masked": f"…{tail}" if tail else None, "tested_at": k.get("tested_at")}
+
+
+def _all_providers(rows: list[dict]) -> list[dict]:
+    """One row per provider, set or not: the page adds a first key from the row of an unset provider."""
+    from slcloud.adapters import _ADAPTERS
+    from slcloud.vault import PROVIDERS
+
+    by = {r["provider"]: r for r in rows}
+    used = {p: sorted(a.name for a in _ADAPTERS.values() if a.provider == p) for p in PROVIDERS}
+    return [_key_json({**by.get(p, {"provider": p}), "used_by": used[p]}) for p in PROVIDERS]
+
+
+def _hook_json(h: dict) -> dict:
+    return {"id": h["id"], "url": h["url"], "events": [e.removeprefix("run.") for e in h.get("events") or []],
+            "last_status": h.get("last_status"), "last_at": h.get("last_at")}  # the secret is never listed
+
+
+def _lesson_json(r: dict) -> dict:
+    return {"id": r["id"], "text": r["text"], "state": r.get("status") or r.get("state") or "pending",
+            "from_run": r.get("from_run"), "by": r.get("by"), "at": r.get("at") or r.get("created") or ""}
+
+
+def analytics_response(out: dict | str, fmt: str) -> Response:
+    """JSON for a dict; a CSV download for format=csv. Shared with the bearer route in api.py."""
+    if fmt == "csv":
+        text = out if isinstance(out, str) else ""
+        return Response(text, media_type="text/csv; charset=utf-8", headers={
+            "Content-Disposition": f'attachment; filename="{CSV_NAME}"', "Cache-Control": "no-store"})
+    import json
+    return Response(json.dumps(out), media_type="application/json", headers={"Cache-Control": "no-store"})
+
+
+def register(router, deps: dict) -> None:
+    store, vault = deps["store"], deps.get("vault")
+
+    @router.get("/repos")
+    @mapped
+    async def repos_list(request: Request):
+        who = need_session(request)
+        return [_repo_json(r) for r in _mod("repos").list_repos(store, who.workspace)]
+
+    @router.post("/repos")
+    @mapped
+    async def repos_add(request: Request):
+        who = need_admin(request)
+        url = _s(await _body(request), "url")
+        if not url:
+            raise ApiError(400, "url required")
+        return {"repo": _repo_json(_mod("repos").add_repo(store, who.workspace, url, who.member))}
+
+    @router.post("/repos/check")
+    @mapped
+    async def repos_check(request: Request):
+        need_admin(request)
+        url = _s(await _body(request), "url")
+        if not url:
+            raise ApiError(400, "url required")
+        return await run_in_threadpool(_mod("repos").check, url)  # git runs off the event loop
+
+    @router.post("/repos/{name:path}/recheck")
+    @mapped
+    async def repos_recheck(request: Request, name: str):
+        who = need_admin(request)
+        m = _mod("repos")
+        match = [r for r in m.list_repos(store, who.workspace)
+                 if r.get("source", "added") == "added" and (repo_name(r["url"]) == name or r["url"] == name)]
+        if not match:
+            raise ApiError(404, "not found")
+        return await run_in_threadpool(m.recheck, store, who.workspace, match[0]["url"])
+
+    @router.delete("/repos/{name:path}")
+    @mapped
+    async def repos_remove(request: Request, name: str):
+        who = need_admin(request)
+        m = _mod("repos")
+        match = [r for r in m.list_repos(store, who.workspace) if repo_name(r["url"]) == name or r["url"] == name]
+        if not match:
+            raise ApiError(404, "not found")
+        m.remove_repo(store, who.workspace, match[0]["url"])
+        audit(store, who.member, who.workspace, "repo.remove", match[0]["url"])
+        return {}
+
+    @router.get("/provider-keys")
+    @mapped
+    async def keys_list(request: Request):
+        who = need_admin(request)
+        return _all_providers(_mod("keys").list_model_keys(store, vault, who.workspace))
+
+    @router.put("/provider-keys/{provider}")
+    @mapped
+    async def keys_set(request: Request, provider: str):
+        who = need_admin(request)
+        key = _s(await _body(request), "key")
+        if not key:
+            raise ApiError(400, "key required")
+        _mod("keys").set_model_key(store, vault, who.workspace, provider, key, who.member)
+        return {}
+
+    @router.delete("/provider-keys/{provider}")
+    @mapped
+    async def keys_remove(request: Request, provider: str):
+        who = need_admin(request)
+        _mod("keys").remove_model_key(store, vault, who.workspace, provider, who.member)
+        return {}
+
+    @router.get("/webhooks")
+    @mapped
+    async def hooks_list(request: Request):
+        who = need_admin(request)
+        return [_hook_json(h) for h in _mod("webhooks").list_hooks(store, who.workspace)]
+
+    @router.post("/webhooks")
+    @mapped
+    async def hooks_add(request: Request):
+        who = need_admin(request)
+        b = await _body(request)
+        url, secret = _s(b, "url"), _s(b, "secret")
+        if not url.startswith(("http://", "https://")):
+            raise ApiError(400, "url must be http(s)")
+        if not secret:
+            raise ApiError(400, "secret required")
+        events = [e for e in (b.get("events") if isinstance(b.get("events"), list) else [])
+                  if e in ("started", "waiting", "done", "failed")]
+        hid = "wh_" + secrets.token_hex(6)
+        if migrate.has_column(store, "webhooks", "events"):
+            import json
+            store.exec("INSERT INTO webhooks(id,workspace,url,secret,events) VALUES(?,?,?,?,?)",
+                       (hid, who.workspace, url, secret, json.dumps([f"run.{e}" for e in events])))
+        else:
+            store.exec("INSERT INTO webhooks(id,workspace,url,secret) VALUES(?,?,?,?)",
+                       (hid, who.workspace, url, secret))
+        return {"id": hid}
+
+    @router.post("/webhooks/{hook_id}/test")
+    @mapped
+    async def hooks_test(request: Request, hook_id: str):
+        who = need_admin(request)
+        out = _mod("webhooks").test_hook(store, who.workspace, hook_id)
+        return {"status": int(out.get("status") or 0)}
+
+    @router.delete("/webhooks/{hook_id}")
+    @mapped
+    async def hooks_remove(request: Request, hook_id: str):
+        who = need_admin(request)
+        _mod("webhooks").remove_hook(store, who.workspace, hook_id, who.member)
+        return {}
+
+    @router.get("/lessons")
+    @mapped
+    async def lessons_list(request: Request):
+        who = need_admin(request)
+        return [_lesson_json(r) for r in _mod("learning").all_lessons(store, who.workspace)]
+
+    @router.post("/lessons/{lesson_id}/approve")
+    @mapped
+    async def lesson_approve(request: Request, lesson_id: str):
+        who = need_admin(request)
+        _mod("learning").approve(store, who.workspace, lesson_id, who.member)
+        return {}
+
+    @router.post("/lessons/{lesson_id}/withdraw")
+    @mapped
+    async def lesson_withdraw(request: Request, lesson_id: str):
+        who = need_admin(request)
+        _mod("learning").withdraw(store, who.workspace, lesson_id)
+        return {}
+
+    @router.get("/analytics")
+    @mapped
+    async def analytics(request: Request, format: str = "json", group_by: str | None = None,
+                        since: str | None = None):
+        who = need_session(request)
+        q = request.query_params
+        if format not in ("json", "csv"):
+            raise ApiError(400, "format must be json or csv")
+        out = _mod("analytics").query(store, who, q.get("from") or None, q.get("to") or None,
+                                      group_by or None, format, since or None)
+        return analytics_response(out, format)
+
+    @router.get("/stats")
+    @mapped
+    async def stats(request: Request, range: str = "30d"):
+        who = need_session(request)
+        if range not in _RANGE:
+            raise ApiError(400, "range must be 7d, 30d or 90d")
+        days = _RANGE[range]
+        frm = datetime.fromtimestamp(datetime.now(timezone.utc).timestamp() - days * 86400,
+                                     timezone.utc).date().isoformat()
+        rows = _mod("analytics").query(store, who, frm, None, None).get("runs") or []
+        outcome = lambda r: r.get("outcome") or r.get("status")  # noqa: E731
+        mins = [r.get("total_min") or r.get("minutes") or 0 for r in rows]
+        agents: dict[str, list[dict]] = {}
+        for r in rows:
+            agents.setdefault(r.get("agent") or "", []).append(r)
+        return {"runs": len(rows), "done": sum(outcome(r) == "done" for r in rows),
+                "failed": sum(outcome(r) == "failed" for r in rows),
+                "cancelled": sum(outcome(r) == "cancelled" for r in rows),
+                "median_min": statistics.median(mins) if mins else 0,
+                "cost_usd": round(sum(r.get("cost_usd") or 0 for r in rows), 4),
+                "by_agent": [{"agent": a, "runs": len(rs), "done": sum(outcome(r) == "done" for r in rs),
+                              "median_min": statistics.median([r.get("total_min") or 0 for r in rs]),
+                              "cost_usd": round(sum(r.get("cost_usd") or 0 for r in rs), 4)}
+                             for a, rs in sorted(agents.items())],
+                "by_tier": []}

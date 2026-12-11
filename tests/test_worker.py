@@ -238,7 +238,7 @@ def test_no_key_fails(env):
     store.exec("DELETE FROM keys")
     t = submit(env, "Fix the login redirect")
     r = worker.run_task(t, env.deps)
-    assert r.status == "failed" and r.error == "no anthropic key"
+    assert r.status == "failed" and r.error == "no key for anthropic"
 
 
 def test_turn_end_shapes():

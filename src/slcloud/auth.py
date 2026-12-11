@@ -67,7 +67,8 @@ def check_token(store: Store, token: str) -> Principal | None:
     h = _hash(token)
     rows = store.query(
         "SELECT t.id, t.hash, t.workspace, t.role, t.member, m.handle, m.locked FROM tokens t "
-        "JOIN members m ON m.id = t.member WHERE t.hash=?", (h,))
+        "JOIN members m ON m.id = t.member WHERE t.hash=? AND "
+        "NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.id=t.workspace AND w.deleted_at IS NOT NULL)", (h,))
     for row in rows:
         if hmac.compare_digest(row["hash"], h):
             if row["locked"]:

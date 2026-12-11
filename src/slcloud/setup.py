@@ -1,20 +1,17 @@
-"""Setup page and key/agent REST routes."""
+"""Key and agent REST routes (the setup page is in the web app)."""
 
 from __future__ import annotations
 
 import subprocess
 from importlib import metadata
-from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
 
 from . import connect, keytest
 from .vault import mask
 
 AGENTS = ("claude", "codex", "gemini", "cursor")
 PROVIDERS = ("anthropic", "openai", "gemini", "cursor")
-_HTML = Path(__file__).parent / "static" / "setup.html"
 
 
 def _field(p, name, default=None):
@@ -28,19 +25,6 @@ def _superlite_version() -> str:
         return metadata.version("superlite")
     except metadata.PackageNotFoundError:
         return "unknown"
-
-
-def page_router(session) -> APIRouter:
-    """The /setup page, shown only to a signed-in member (session(request) -> principal or None)."""
-    r = APIRouter()
-
-    @r.get("/setup", response_class=HTMLResponse)
-    def page(request: Request):
-        if session(request) is None:
-            return RedirectResponse("/signin", status_code=303)
-        return HTMLResponse(_HTML.read_text(encoding="utf-8"), headers={"Cache-Control": "no-store"})
-
-    return r
 
 
 def make_router(vault, settings, whoami, run=subprocess.run, test_key=keytest.test_key) -> APIRouter:
@@ -62,10 +46,6 @@ def make_router(vault, settings, whoami, run=subprocess.run, test_key=keytest.te
             "version": _line([name, "--version"]),
             "superlite": _superlite_version() if name == "claude" else None,
         }
-
-    @r.get("/setup", response_class=HTMLResponse)
-    def page():
-        return HTMLResponse(_HTML.read_text(encoding="utf-8"))
 
     @r.get("/api/agents")
     def agents(who=Depends(whoami)):

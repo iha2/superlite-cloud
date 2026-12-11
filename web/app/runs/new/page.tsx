@@ -6,6 +6,7 @@ import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { Heading } from "@astryxdesign/core/Heading";
 import { HStack } from "@astryxdesign/core/HStack";
+import { Link } from "@astryxdesign/core/Link";
 import { Markdown } from "@astryxdesign/core/Markdown";
 import { RadioList, RadioListItem } from "@astryxdesign/core/RadioList";
 import { Selector } from "@astryxdesign/core/Selector";
@@ -80,6 +81,12 @@ export default function NewRunPage() {
       <VStack gap={4}>
         <Heading level={1}>New run</Heading>
         {error && <Banner status="error" title={error} />}
+        {!me.email && (
+          <HStack gap={3} align="center">
+            <Banner status="warning" title="Set your email first: runs use it as the git author." />
+            <Link href="/settings">Open Settings</Link>
+          </HStack>
+        )}
         <Selector
           label="Repo"
           value={repo}

@@ -1,26 +1,65 @@
 "use client";
 
 import { useState } from "react";
+import { Banner } from "@astryxdesign/core/Banner";
+import { Button } from "@astryxdesign/core/Button";
 import { Heading } from "@astryxdesign/core/Heading";
+import { HStack } from "@astryxdesign/core/HStack";
 import { SegmentedControl, SegmentedControlItem } from "@astryxdesign/core/SegmentedControl";
 import { Tab, TabList } from "@astryxdesign/core/TabList";
 import { Text } from "@astryxdesign/core/Text";
+import { TextInput } from "@astryxdesign/core/TextInput";
 import { VStack } from "@astryxdesign/core/VStack";
 import { WithMe } from "@/components/AppShell";
 import { ModelKeys } from "@/components/ModelKeys";
 import { useThemeMode, type Mode } from "@/components/ThemeMode";
 import { Webhooks } from "@/components/Webhooks";
+import { api } from "@/lib/api";
 import type { Me } from "@/lib/types";
 
 type TabId = "appearance" | "account" | "keys" | "webhooks";
 
-function SettingsBody({ me }: { me: Me }) {
+function EmailForm({ me, onSaved }: { me: Me; onSaved: (m: Me) => void }) {
+  const [email, setEmail] = useState(me.email);
+  const [error, setError] = useState<string | null>(null);
+  const [saved, setSaved] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  async function save() {
+    if (busy) return;
+    setBusy(true);
+    setSaved(false);
+    const r = await api.setEmail(email.trim());
+    setBusy(false);
+    if (r.error || !r.me) {
+      setError(r.error ?? "could not save the email");
+      return;
+    }
+    setError(null);
+    setSaved(true);
+    setEmail(r.me.email);
+    onSaved(r.me);
+  }
+
+  return (
+    <VStack gap={2}>
+      {error && <Banner status="error" title={error} />}
+      {saved && <Banner status="success" title="Email saved" />}
+      <HStack gap={3} align="end">
+        <TextInput label="Email" type="email" value={email} onChange={setEmail} onEnter={save} />
+        <Button label="Save email" variant="primary" isDisabled={busy} clickAction={save} />
+      </HStack>
+    </VStack>
+  );
+}
+
+function SettingsBody({ me: initial }: { me: Me }) {
+  const [me, setMe] = useState(initial);
   const { mode, setMode } = useThemeMode();
   const [tab, setTab] = useState<TabId>("appearance");
   const isAdmin = me.role === "admin";
   const rows: [string, string][] = [
     ["Handle", me.handle],
-    ["Email", me.email],
     ["Role", me.role],
     ["Workspace", me.workspace],
   ];
@@ -46,6 +85,7 @@ function SettingsBody({ me }: { me: Me }) {
       {tab === "account" && (
         <VStack gap={3} id="panel-account" role="tabpanel">
           <Heading level={2}>Account</Heading>
+          <EmailForm me={me} onSaved={setMe} />
           {rows.map(([k, v]) => (
             <VStack key={k}>
               <Text color="secondary">{k}</Text>

@@ -62,7 +62,9 @@ def create_invite(store: Store, member_id: str, now: float) -> str:
 
 def _live_invite(store: Store, code: str, now: float) -> dict | None:
     rows = store.query(
-        "SELECT member FROM invites WHERE code_hash=? AND used=0 AND expires>=?", (_sha(code), now)
+        "SELECT i.member FROM invites i JOIN members m ON m.id=i.member "
+        "WHERE i.code_hash=? AND i.used=0 AND i.expires>=? AND "
+        "NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.id=m.workspace AND w.deleted_at IS NOT NULL)", (_sha(code), now)
     )
     return rows[0] if rows else None
 
@@ -101,7 +103,9 @@ def redeem(store: Store, code: str, password: str, now: float) -> str:
 
 def sign_in(store: Store, handle: str, password: str, now: float) -> str | None:
     handle = handle.strip().lower()
-    rows = store.query("SELECT id, password, locked FROM members WHERE handle=?", (handle,))
+    rows = store.query(
+        "SELECT m.id, m.password, m.locked FROM members m WHERE m.handle=? AND "
+        "NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.id=m.workspace AND w.deleted_at IS NOT NULL)", (handle,))  # a deleted workspace looks like no such handle
     m = rows[0] if rows else None
     usable = bool(m and not m["locked"] and m["password"])
     ok = verify(password, m["password"] if usable else DUMMY_HASH)
@@ -175,3 +179,21 @@ def check_public_url(url: str, host: str) -> str | None:
     if (u.netloc or "").lower() != host.strip().lower():
         return f"Open {url} instead"
     return None
+
+
+def list_invites(store: Store, workspace: str, now: float) -> list[dict]:
+    """Live invites of a workspace. `code` is the stored hash: the real code is shown once, at creation."""
+    rows = store.query(
+        "SELECT i.code_hash, i.expires, m.handle FROM invites i JOIN members m ON m.id=i.member "
+        "WHERE i.workspace=? AND i.used=0 AND i.expires>=? ORDER BY i.expires, i.code_hash", (workspace, now))
+    from datetime import datetime, timezone
+    return [{"code": r["code_hash"], "handle": r["handle"],
+             "created": datetime.fromtimestamp(r["expires"] - INVITE_TTL, timezone.utc).isoformat()}
+            for r in rows]
+
+
+def cancel_invite(store: Store, workspace: str, code: str) -> bool:
+    """Cancel by the listed hash or by the real code. False when nothing matched in this workspace."""
+    n = store.exec("DELETE FROM invites WHERE workspace=? AND used=0 AND code_hash IN (?,?)",
+                   (workspace, code, _sha(code)))
+    return n > 0

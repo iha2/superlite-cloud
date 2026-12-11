@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import threading
 
@@ -24,20 +25,32 @@ CREATE TABLE IF NOT EXISTS task_files(task_id TEXT PRIMARY KEY, state TEXT NOT N
 """
 
 
+def _version() -> str:
+    try:
+        from . import __version__
+        return __version__
+    except ImportError:
+        try:
+            from importlib.metadata import version
+            return version("slcloud")
+        except Exception:
+            return "0.0.0"
+
+
 class Store:
-    def __init__(self, path: str):
+    def __init__(self, path: str, migrate: bool = True):
         self._lock = threading.RLock()
         self._db = sqlite3.connect(path, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA journal_mode=WAL")
         with self._lock:
+            self.existed = bool(self._db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks'").fetchone())
             self._db.executescript(SCHEMA)
-            for col in ("orchestrator", "waiting_on"):
-                try:
-                    self._db.execute(f"ALTER TABLE tasks ADD COLUMN {col} TEXT")
-                except sqlite3.OperationalError:
-                    pass  # column already exists
             self._db.commit()
+        if migrate:
+            from . import migrate as _m
+            _m.apply(self, os.path.dirname(path) if path != ":memory:" else "", _version())
 
     def query(self, sql: str, params: tuple = ()) -> list[dict]:
         with self._lock:

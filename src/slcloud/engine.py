@@ -51,6 +51,7 @@ class Task:
     dir: str | None = None
     orchestrator: str = "ai"
     waiting_on: str | None = None
+    started_by: str | None = None  # not in PUBLIC: /api shapes are frozen
 
     @classmethod
     def from_row(cls, r: dict) -> "Task":
@@ -58,7 +59,7 @@ class Task:
         return cls(r["id"], r["workspace"], r["repo"], r["prompt"], r["agent"], r["base"], r["status"],
                    r["session"], r["plan"], r["answer"], json.loads(res) if res else None,
                    r["error"], r["created"], r["updated"], r["name"], r["owner"], r.get("dir"),
-                   r.get("orchestrator") or "ai", r.get("waiting_on"))
+                   r.get("orchestrator") or "ai", r.get("waiting_on"), r.get("started_by"))
 
     def public(self) -> dict:
         return {k: getattr(self, k) for k in PUBLIC}
@@ -102,9 +103,9 @@ class Engine:
                 (ws, repo))
             name = names.free_name(name, {r["name"] for r in live})
             self.store.exec(
-                "INSERT INTO tasks(id,workspace,repo,prompt,agent,base,status,created,updated,owner,name,orchestrator)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                (tid, ws, repo, prompt, agent, base, "queued", now, now, owner, name, orchestrator))
+                "INSERT INTO tasks(id,workspace,repo,prompt,agent,base,status,created,updated,owner,name,orchestrator,started_by)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (tid, ws, repo, prompt, agent, base, "queued", now, now, owner, name, orchestrator, owner))
             self._event(tid, "queued")
         task = self._load(tid)
         self._fire(task)

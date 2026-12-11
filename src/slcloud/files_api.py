@@ -36,8 +36,8 @@ def make_files_router(store, engine, whoami, settings) -> APIRouter:
     def cache_of(task):
         return repocache.cache_for(settings.data_dir, task.ws, task.repo)
 
-    def resolve(ref):
-        task = runs.get_run(store, whoami(), ref)
+    def resolve(ref, need="view"):
+        task = runs.get_run(store, whoami(), ref, need=need)
         if task.status != "waiting":
             raise BadTransition(f"run is {task.status}, not waiting")
         if task.waiting_on == "question":
@@ -65,7 +65,7 @@ def make_files_router(store, engine, whoami, settings) -> APIRouter:
     @router.post("/api/tasks/{ref:path}/publish")
     def publish(ref: str):
         def go():
-            task = resolve(ref)
+            task = resolve(ref, "edit")
             if filestore.request_publish(store, task.id) == "pending":
                 return JSONResponse({"state": "pending"}, status_code=202)
             return files_body(store, task, cache_of(task))
@@ -101,7 +101,7 @@ def make_files_router(store, engine, whoami, settings) -> APIRouter:
                 jbody = None
 
         def go():
-            task = resolve(ref)
+            task = resolve(ref, "edit")
             row = ready_row(task)
             cache = cache_of(task)
             precheck = lambda: filestore.require_waiting(store, task.id)  # noqa: E731

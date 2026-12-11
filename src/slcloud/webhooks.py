@@ -4,10 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import json
+import socket
+from datetime import datetime, timezone
+from urllib.parse import urlsplit
 
 import httpx
 
+from . import migrate
+from .errors import NotFound, Rejected
 from .store import Store
 
 
@@ -42,3 +48,88 @@ class Notifier:
                 )
             except Exception:
                 continue
+
+
+def _client_post(url: str, **kw):
+    """httpx.post, but through a Client so `extensions` (the SNI name) can be passed."""
+    with httpx.Client() as c:
+        return c.post(url, **kw)
+
+
+def _pinned(url: str, ip: str) -> tuple[str, dict, dict]:
+    """The URL with its host swapped for the checked `ip`, plus the Host header and TLS name to keep."""
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    host_hdr = f"[{host}]" if ":" in host else host
+    if parts.port:
+        host_hdr += f":{parts.port}"
+    netloc = f"[{ip}]" if ":" in ip else ip
+    if parts.port:
+        netloc += f":{parts.port}"
+    userinfo, at, _ = parts.netloc.rpartition("@")
+    if at:
+        netloc = f"{userinfo}@{netloc}"
+    ext = {"sni_hostname": host} if parts.scheme == "https" else {}
+    return parts._replace(netloc=netloc).geturl(), {"Host": host_hdr}, ext
+
+
+def _public_url(url: str, resolve=socket.getaddrinfo) -> str:
+    """Refuse non-http(s) URLs and hosts that are, or resolve to, non-public addresses.
+
+    Returns one checked address; the caller connects to that address, so a second lookup cannot differ."""
+    parts = urlsplit(url or "")
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise Rejected("url must be http(s)")
+    try:
+        infos = resolve(parts.hostname, parts.port or (443 if parts.scheme == "https" else 80),
+                        proto=socket.IPPROTO_TCP)
+        addrs = {i[4][0].split("%")[0] for i in infos}
+    except OSError:
+        raise Rejected("host does not resolve") from None
+    for a in addrs:
+        ip = ipaddress.ip_address(a)
+        if getattr(ip, "ipv4_mapped", None):
+            ip = ip.ipv4_mapped
+        if not ip.is_global:
+            raise Rejected("url points at a private address")
+    return sorted(addrs)[0]
+
+
+def _events(raw) -> list[str]:
+    try:
+        v = json.loads(raw) if raw else []
+    except ValueError:
+        return []
+    return [e for e in v if isinstance(e, str)] if isinstance(v, list) else []
+
+
+def list_hooks(store: Store, workspace: str) -> list[dict]:
+    """The workspace's hooks; the signing secret is never returned."""
+    has_events = migrate.has_column(store, "webhooks", "events")
+    rows = store.query(f"SELECT id, url{', events' if has_events else ''} FROM webhooks WHERE workspace=? ORDER BY rowid",
+                       (workspace,))
+    return [{"id": r["id"], "url": r["url"], "events": _events(r.get("events")), "created": None} for r in rows]
+
+
+def remove_hook(store: Store, workspace: str, hook_id: str, by: str) -> None:
+    if store.exec("DELETE FROM webhooks WHERE id=? AND workspace=?", (hook_id, workspace)) < 1:
+        raise NotFound("no such webhook")
+    store.exec("INSERT INTO audit(at,actor,workspace,action,target,detail) VALUES(?,?,?,?,?,?)",
+               (datetime.now(timezone.utc).isoformat(), by, workspace, "webhook.remove", hook_id, ""))
+
+
+def test_hook(store: Store, workspace: str, hook_id: str, *, post=_client_post, resolve=socket.getaddrinfo) -> dict:
+    """Send a signed ping to one hook of this workspace (5 s timeout, no redirects, public hosts only)."""
+    rows = store.query("SELECT url, secret FROM webhooks WHERE id=? AND workspace=?", (hook_id, workspace))
+    if not rows:
+        raise NotFound("no such webhook")
+    ip = _public_url(rows[0]["url"], resolve)
+    url, host_hdr, ext = _pinned(rows[0]["url"], ip)  # connect to the checked address, keep Host and SNI
+    body = json.dumps({"event": "ping"}, sort_keys=True).encode()
+    try:
+        r = post(url, content=body, timeout=5, follow_redirects=False, extensions=ext,
+                 headers={"Content-Type": "application/json", **host_hdr,
+                          "X-Slcloud-Signature": sign(rows[0]["secret"] or "", body)})
+    except Exception:
+        return {"ok": False, "status": 0}
+    return {"ok": 200 <= r.status_code < 300, "status": r.status_code}

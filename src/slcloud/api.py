@@ -60,8 +60,8 @@ def create_app(settings: Settings, store: Store, engine, whoami) -> FastAPI:
     def health():
         return {"ok": True}
 
-    def run_of(ref: str):
-        return runs.get_run(store, whoami(), ref)
+    def run_of(ref: str, need: str = "view"):
+        return runs.get_run(store, whoami(), ref, need=need)
 
     @app.post("/api/tasks")
     def submit(body: dict = Body(...)):
@@ -90,6 +90,21 @@ def create_app(settings: Settings, store: Store, engine, whoami) -> FastAPI:
         runs.mark_seen(store, p.member)
         return out
 
+    @app.get("/api/analytics")
+    def analytics(request: Request, format: str = "json", group_by: str | None = None, since: str | None = None):
+        """Run metrics for the bearer principal: members see their own runs, admins their workspace."""
+        from .analytics import query
+        from .webapi.product import analytics_response
+        if format not in ("json", "csv"):
+            raise Rejected("format must be json or csv")
+        q = request.query_params
+        try:
+            out = query(store, whoami(), q.get("from") or None, q.get("to") or None, group_by or None,
+                        format, since or None)
+        except ValueError as e:
+            raise Rejected(str(e)) from None
+        return analytics_response(out, format)
+
     @app.get("/api/me")
     def me():
         return runs.me(store, whoami())
@@ -112,20 +127,20 @@ def create_app(settings: Settings, store: Store, engine, whoami) -> FastAPI:
 
     @app.get("/api/runs/{ref:path}/attach")
     def attach(ref: str):
-        t = run_of(ref)
+        t = run_of(ref, "edit")  # attaching marks notices seen
         runs.mark_seen_run(store, whoami().member, t.id)
         return {"run": t.name, "id": t.id, "status": t.status}
 
     @app.post("/api/tasks/{ref:path}/respond")
     def respond(ref: str, body: dict = Body(...)):
-        t = run_of(ref)
+        t = run_of(ref, "edit")
         if "answer" not in body:
             raise Rejected("missing field: answer")
         return engine.respond(whoami().workspace, t.id, body["answer"]).public()
 
     @app.post("/api/tasks/{ref:path}/cancel")
     def cancel(ref: str):
-        t = run_of(ref)
+        t = run_of(ref, "edit")
         return engine.cancel(whoami().workspace, t.id).public()
 
     @app.get("/api/tasks/{ref:path}/events")

@@ -16,18 +16,21 @@ from slcloud import files, filestore, gitops, names, repocache
 from slcloud.adapters import PLAN_MARKER, get_adapter, is_question, redact
 from slcloud.capture import Capture
 from slcloud.drivers import get_driver
+from slcloud.drivers.base import usage_of
+from slcloud.errors import Rejected
 from slcloud.sandbox import Job, Mount, remove_state
 from slcloud.vault import mask
 
 PLAN_MARK = PLAN_MARKER
 _TERMINAL = ("done", "failed", "cancelled")
+# The factory identity: it commits every run, but never authors one (the starter does).
 _GIT_ENV = {"GIT_TERMINAL_PROMPT": "0", "GIT_AUTHOR_NAME": "superlite",
             "GIT_AUTHOR_EMAIL": "superlite@localhost", "GIT_COMMITTER_NAME": "superlite",
             "GIT_COMMITTER_EMAIL": "superlite@localhost"}
 _SECRET_GLOBS = (".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ed25519*",
                  ".npmrc", ".netrc", ".pypirc", "credentials*.json")
 _COMMIT = ("git add -A -- . " + " ".join(f"':(exclude,glob)**/{g}'" for g in _SECRET_GLOBS) + " && "
-           "(git diff --cached --quiet || git commit --quiet -m \"$SL_MSG\")")
+           "(git diff --cached --quiet || git commit --quiet -m \"$SL_MSG\" -m \"Started-by: $SL_STARTER\")")
 
 
 @dataclass
@@ -76,9 +79,9 @@ def _has_run_refs(cache, task_id: str) -> bool:
     return p.returncode == 0 and bool(p.stdout.strip())
 
 
-def _gate(task, deps: Deps, cache, sb, branch: str) -> None:
+def _gate(task, deps: Deps, cache, sb, branch: str, who: dict | None = None) -> None:
     """Commit the checkout, copy it into the cache as the gate ref and record the plans."""
-    sb.sh(["sh", "-c", _COMMIT], {**_GIT_ENV, "SL_MSG": "superlite: plan gate"})
+    sb.sh(["sh", "-c", _COMMIT], {**(who or _GIT_ENV), "SL_MSG": "superlite: plan gate"})
     with cache.lock():
         sha = cache.fetch_from(sb.run_dir, branch, into=files.gate_ref(task.id))
         base = _base_sha(cache, task.base, sha)
@@ -145,14 +148,32 @@ def _fail(task, deps: Deps, message: str, secrets: list[str] | None = None):
     return deps.engine.transition(task.id, "failed", error=text[-2000:])
 
 
+def _record_metrics(task, deps: Deps, status: str | None, box: dict) -> None:
+    """One run_metrics row per run, when it ends (done, failed or cancelled)."""
+    if status not in _TERMINAL:
+        return
+    try:
+        from slcloud import metrics
+        metrics.record_run(deps.engine.store, task.id, usage_of(box.get("driver")))
+    except Exception:  # noqa: BLE001 - bookkeeping must not fail the run
+        pass
+
+
 def run_task(task, deps: Deps):
     run_dir = os.path.join(deps.settings.work_dir, task.id)
-    keep = False
+    keep, box, status = False, {}, None
     try:
-        res = _run_task(task, deps, run_dir)
-        keep = getattr(res, "status", None) == "waiting"
+        res = _run_task(task, deps, run_dir, box)
+        status = getattr(res, "status", None)
+        keep = status == "waiting"
         return res
     finally:
+        if status is None:  # an exception got out: use whatever status the row holds
+            try:
+                status = deps.engine._load(task.id).status
+            except Exception:  # noqa: BLE001
+                status = None
+        _record_metrics(task, deps, status, box)
         if not keep:
             shutil.rmtree(run_dir, ignore_errors=True)
             remove_state(run_dir)
@@ -200,6 +221,26 @@ def _handle(deps: Deps, member: str) -> str:
     except Exception:  # noqa: BLE001 - label only
         rows = []
     return rows[0]["handle"] if rows else member
+
+
+def starter_env(deps: Deps, task) -> dict[str, str]:
+    """Git env for one run: authored by the starter, committed by the factory, plus the trailer.
+    A starter without an email is refused: the run never falls back to the factory identity."""
+    rows = deps.engine.store.query(
+        "SELECT m.handle, m.email FROM tasks t JOIN members m ON m.id=COALESCE(t.started_by, t.owner) "
+        "WHERE t.id=?", (task.id,))
+    if not rows or not (rows[0]["email"] or "").strip():
+        raise Rejected("the person who started this run has no email: add one in Settings first")
+    return {**_GIT_ENV, **gitops.author_env(rows[0]["handle"], rows[0]["email"]),
+            "SL_STARTER": f"{rows[0]['handle']} {rows[0]['email']}"}
+
+
+def _resolve_key(deps: Deps, task, provider: str) -> str | None:
+    try:
+        from slcloud import keys
+    except ImportError:  # keys.py not there: the workspace vault is the only source
+        return deps.vault.get(task.ws, provider)
+    return keys.resolve_key(deps.engine.store, deps.vault, task.ws, provider)
 
 
 def _kill(driver) -> None:
@@ -266,14 +307,23 @@ def _pump_nudges(task, deps: Deps, driver, stop: threading.Event, secrets: list[
         stop.wait(deps.poll)
 
 
-def _run_task(task, deps: Deps, run_dir: str):
+def _run_task(task, deps: Deps, run_dir: str, box: dict | None = None):
     eng, st = deps.engine, deps.settings
     secrets: list[str] = []
+    box = box if box is not None else {}
     try:
+        try:
+            who = starter_env(deps, task)  # before anything is cloned or started
+        except Rejected as e:
+            return _fail(task, deps, str(e))
         adapter = get_adapter(task.agent)
-        key = deps.vault.get(task.ws, adapter.provider)
+        key = _resolve_key(deps, task, adapter.provider)
         if not key:
-            return _fail(task, deps, f"no {adapter.provider} key")
+            try:
+                from slcloud import keys  # noqa: F401
+                return _fail(task, deps, f"no key for {adapter.provider}")
+            except ImportError:
+                return _fail(task, deps, f"no {adapter.provider} key")
         secrets = [key]
         cache = repocache.cache_for(st.data_dir, task.ws, task.repo)
         sb = _Sandbox(task, deps, run_dir, cache, {**adapter.env, adapter.key_env: key})
@@ -320,6 +370,7 @@ def _run_task(task, deps: Deps, run_dir: str):
         cap = Capture(task.id, eng.add_live_event, secrets, deps.clock)
         driver = get_driver(task.agent, sb.start, session, slug=names.slug(task.name),
                             workdir=sb.workdir)
+        box["driver"] = driver
         driver.orchestrator = getattr(task, "orchestrator", None) or "ai"
         try:
             driver.start(prompt)
@@ -363,7 +414,7 @@ def _run_task(task, deps: Deps, run_dir: str):
         final = mask(res.text or res.plan or "", secrets)
         if res.plan or PLAN_MARK in (res.text or ""):
             eng.add_live_event(task.id, "result", {"text": final})
-            _gate(task, deps, cache, sb, "superlite/sessions/" + names.slug(state["name"]))
+            _gate(task, deps, cache, sb, "superlite/sessions/" + names.slug(state["name"]), who)
             return eng.transition(task.id, "waiting", session=driver.session or res.session,
                                   plan=mask(res.plan or res.text, secrets), waiting_on="plan")
         if driver.orchestrator == "human" and is_question(res.text or ""):
@@ -382,7 +433,7 @@ def _run_task(task, deps: Deps, run_dir: str):
             return new
 
         def commit() -> None:
-            sb.sh(["sh", "-c", _COMMIT], {**_GIT_ENV, "SL_MSG": f"superlite: {state['name']}"})
+            sb.sh(["sh", "-c", _COMMIT], {**who, "SL_MSG": f"superlite: {state['name']}"})
 
         def log(msg: str) -> None:
             eng.add_live_event(task.id, "notice", {"text": msg})

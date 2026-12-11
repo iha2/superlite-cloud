@@ -95,7 +95,9 @@ def _setup(tmp_path, monkeypatch):
     tok, _ = slapp.init_workspace(st, "team", member="chris")
     tok2, _ = slapp.init_workspace(st, "other", member="otto")
     store = app.state.store
-    ws = store.query("SELECT workspace FROM members WHERE handle='chris'")[0]["workspace"]
+    chris = store.query("SELECT id, workspace FROM members WHERE handle='chris'")[0]
+    members.set_email(store, chris["id"], "chris@example.com")  # the worker refuses a starter with no email
+    ws = chris["workspace"]
     Vault(store, "k").set(ws, "anthropic", "sk-dummy-1234")
     pat = members.create_member(store, ws, "pat", "pat@example.com", "member")
     tok3 = auth.create_token(store, ws, "member", pat, "pat")
@@ -147,6 +149,7 @@ def test_flow_approve(env):
     assert t["status"] == "done", t
     assert t["result"]["pushed"] is True
     assert t["result"]["branch"] in git("branch", cwd=remote)
+    assert git("log", "-1", "--format=%ae", t["result"]["branch"], cwd=remote).strip() == "chris@example.com"
     assert not loop_once(app.state.worker_deps)
 
 
