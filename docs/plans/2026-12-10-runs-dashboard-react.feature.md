@@ -414,6 +414,11 @@ The goal is to try out everything the server can do from the browser, not only f
 13. On a done run, open **Files** (changed files with diffs, fetch command, bundle). **Give** it to pat: it leaves chris's Mine tab and shows in pat's.
 14. **Settings → Model keys:** as chris, set an OpenAI key (it shows masked); pat sees "set" but cannot edit. **Settings → Webhooks:** add one, send a test, remove it.
 15. **/insights:** lessons list, with approve and withdraw for admins and read-only for members; stats show per-agent runs and cost.
+22. **Redeploy keeps everything.**
+    - With runs, shares, analytics rows, a factory token and a signed-in browser in place, run `podman compose up -d --build` (all containers rebuilt).
+    - Afterwards: the same logins work, the browser session is still valid, and /runs, /insights, the analytics endpoint and Setup show the same data.
+    - A pre-migration backup file sits in `$SLCLOUD_DATA/backups/`.
+    - Starting the same version twice runs no migration or backfill again.
 21. **Analytics.**
     - With a token from /tokens, run `curl -H "Authorization: Bearer slc_…" "$URL/api/analytics?group_by=person&from=2026-11-01&format=csv"`: it returns CSV with one row per person.
     - With no `group_by` it returns raw per-run rows and a `next` cursor; calling again with `since=<next>` returns only newer rows.
@@ -498,6 +503,12 @@ So the new paths must be added to `_Front`, or they get a 401: `/web/api/*` goes
     - Scope by role: a member sees their own runs, an admin the workspace, an operator may pass `workspace=all`.
   - Insights reads the same endpoint.
   - Assumption: SQLite is enough at this scale; no warehouse.
+- Decided (try-out): data survives redeploys.
+  - Every new table (`run_metrics`, `run_shares`, factory agent tokens, workspace soft-delete columns, audit) goes into the existing `$SLCLOUD_DATA/slcloud.db`, the same file as logins, sessions, tokens and runs. That directory is a host bind mount shared by server and worker, so rebuilding or replacing containers keeps it.
+  - The new Next.js `web` container is stateless: no volume, no database, no secrets beyond the internal URL. Anything it shows comes from the Python API.
+  - Schema changes are idempotent migrations that run at server start (`CREATE TABLE IF NOT EXISTS`, add-column-if-missing, a backfill marked done in a `meta` row), so a redeploy never drops or re-backfills data.
+  - Factory agent tokens are encrypted with the existing `SLCLOUD_MASTER_KEY`. The README warns that losing the key makes stored keys and tokens unreadable.
+  - A `slcloud backup` (the existing sqlite backup API) runs before migrations on the first start of a new version.
 - Decided (try-out): deletes.
   - Workspace delete is a soft delete: members are locked at once, there is a 30-day undo, then a purge. It is refused while runs are live.
   - Admins can also unlock or remove members, cancel invites and remove model keys. Owners or admins can delete finished runs.
