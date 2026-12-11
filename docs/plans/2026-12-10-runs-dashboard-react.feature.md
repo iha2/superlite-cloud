@@ -26,6 +26,7 @@ It is for every member of a workspace: admins and members, on desktop browsers.
 | `/tokens` | Your tokens: list, create (the token is shown once), revoke |
 | `/members` | Admin: members, lock, invite |
 | `/setup` | Agent CLIs, provider keys (masked), connect command |
+| `/settings` | **New.** Your settings: Appearance (Light / Dark / System theme, saved in this browser) and Account (handle, email, role, workspace). Reached from the user menu on your handle in the top-right corner, which also has Sign out |
 
 The app shell has a top or side nav (Runs, Tokens, Members for admins, Setup), your handle, and sign out.
 
