@@ -64,7 +64,7 @@ class FakeRuns:
         self.seen = []
         self.noted = [{"id": 1, "task": "t_1", "text": "given by chris to pat (pat@example.com)", "seen": 0}]
 
-    def get_run(self, store, who, ref):
+    def get_run(self, store, who, ref, need="owner"):
         if ref not in ("login_fix", "chris/login_fix", PUB["id"]) or (who.role != "admin" and who.member != "m1"):
             raise NotFound(ref)
         return FakeTask()

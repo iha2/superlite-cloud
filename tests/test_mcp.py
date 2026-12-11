@@ -59,7 +59,7 @@ def make(monkeypatch):
     def build(ws="w1", **kw):
         eng = FakeEngine(**kw)
 
-        def get_run(store, who, ref):
+        def get_run(store, who, ref, need="owner"):
             if who.workspace != "w1" or ref not in (ID, "login_fix"):
                 raise NotFound(ref)
             return FakeTask(pub(eng.status, eng.result))

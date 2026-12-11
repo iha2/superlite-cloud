@@ -64,7 +64,7 @@ def test_stream_ends_when_hidden():
 def client(monkeypatch, hidden=False):
     eng = FakeEngine()
 
-    def get_run(store, who, ref):
+    def get_run(store, who, ref, need="owner"):
         if hidden:
             raise NotFound(ref)
         return SimpleNamespace(id="t_1", name="login_fix")
@@ -168,7 +168,7 @@ def test_events_route_closes_for_finished_run(monkeypatch):
     c, eng = client(monkeypatch)
     eng.events = lambda task_id, after=0: [e for e in (_ev(1, "status", {"to": "done"}),) if e["id"] > after]
     monkeypatch.setattr(stream, "_get_run",
-                        lambda s, w, r: SimpleNamespace(id="t_1", name="login_fix", status="done"))
+                        lambda s, w, r, need="owner": SimpleNamespace(id="t_1", name="login_fix", status="done"))
     r = c.get("/api/runs/login_fix/events")
     assert r.status_code == 200 and r.text.count("event: status") == 1
     r = c.get("/api/runs/login_fix/events", headers={"Last-Event-ID": "1"})
@@ -178,7 +178,7 @@ def test_events_route_closes_for_finished_run(monkeypatch):
 def test_nudge_ended_run_409(monkeypatch):
     for status in ("done", "failed", "cancelled"):
         c, eng = client(monkeypatch)
-        monkeypatch.setattr(stream, "_get_run", lambda st, w, ref, s=status: SimpleNamespace(
+        monkeypatch.setattr(stream, "_get_run", lambda st, w, ref, need="owner", s=status: SimpleNamespace(
             id="t_1", name="login_fix", status=s))
         r = c.post("/api/runs/login_fix/nudge", json={"text": "x"})
         assert r.status_code == 409 and r.json() == {"error": "login_fix has ended"}
@@ -188,7 +188,7 @@ def test_nudge_ended_run_409(monkeypatch):
 def test_alive_and_finished_pinned_to_task_id(monkeypatch):
     refs = []
 
-    def get_run(store, who, ref):
+    def get_run(store, who, ref, need="owner"):
         refs.append(ref)
         return SimpleNamespace(id="t_1", name="login_fix", status="running")
 
@@ -215,7 +215,7 @@ def test_alive_and_finished_pinned_to_task_id(monkeypatch):
 def test_open_stream_closes_when_member_locked_or_removed(monkeypatch):
     captured = {}
     monkeypatch.setattr(stream, "_get_run",
-                        lambda s, w, r: SimpleNamespace(id="t_1", name="login_fix", status="running"))
+                        lambda s, w, r, need="owner": SimpleNamespace(id="t_1", name="login_fix", status="running"))
     monkeypatch.setattr(stream, "sse_lines", lambda e, t, a, alive, sl, **k: captured.update(alive=alive) or iter(()))
     store = Store(":memory:")
     store.exec("INSERT INTO members(id,workspace,handle,email,role,locked) VALUES('m_9f2c1a7e','w','pat','p@x.io','member',0)")
