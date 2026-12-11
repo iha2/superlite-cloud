@@ -47,22 +47,27 @@ def bootstrap(store, member_id: str) -> bool:
 
 def grant(store, member_id: str, by: str) -> None:
     with store._lock:
-        _need_op(store, by)
-        rows = store.query(
-            "SELECT m.password, m.locked, COALESCE(m.removed,0) AS removed, w.deleted_at FROM members m "
-            "LEFT JOIN workspaces w ON w.id=m.workspace WHERE m.id=?", (member_id,))
-        if not rows or rows[0]["removed"]:
-            raise NotFound("no such member")
-        m = rows[0]
-        # only a member who finished sign-up and can sign in now: an unenrolled member's pending invite
-        # would let whoever holds it set the new operator's password
-        if not m["password"] or m["locked"] or m["deleted_at"]:
-            raise Conflict("that member has not finished signing up")
-        # an invite issued before the promotion would reset the operator's password: spend them all
-        store.exec("DELETE FROM invites WHERE member=?", (member_id,))
-        store.exec("INSERT OR IGNORE INTO operators(member,granted_by,at) VALUES(?,?,?)",
-                   (member_id, by, _iso(_now())))
-        _audit(store, by, None, "operator.grant", member_id)
+        db = store._db
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            _need_op(store, by)
+            rows = store.query(
+                "SELECT m.password, m.locked, COALESCE(m.removed,0) AS removed, w.deleted_at FROM members m "
+                "LEFT JOIN workspaces w ON w.id=m.workspace WHERE m.id=?", (member_id,))
+            if not rows or rows[0]["removed"]:
+                raise NotFound("no such member")
+            m = rows[0]
+            if not m["password"] or m["locked"] or m["deleted_at"]:
+                raise Conflict("that member has not finished signing up")
+            db.execute("DELETE FROM invites WHERE member=?", (member_id,))
+            db.execute("INSERT OR IGNORE INTO operators(member,granted_by,at) VALUES(?,?,?)",
+                       (member_id, by, _iso(_now())))
+            db.execute("INSERT INTO audit(at,actor,workspace,action,target,detail) VALUES(?,?,?,?,?,?)",
+                       (_iso(_now()), by, None, "operator.grant", member_id, ""))
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
 
 
 def revoke(store, member_id: str, by: str) -> None:

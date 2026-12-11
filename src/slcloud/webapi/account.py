@@ -10,7 +10,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from slcloud import accounts, auth, members
-from slcloud.errors import HandleTaken
+from slcloud.errors import Forbidden, HandleTaken
 
 from . import common
 from .common import COOKIE, ApiError, audit, deps_of, err, need_admin, need_session
@@ -260,7 +260,10 @@ async def invite_create(request: Request):
             raise ApiError(409, "handle taken") from None
         except ValueError as e:
             raise ApiError(400, str(e)) from None
-    code = accounts.create_invite(store, mid, time.time())
+    try:
+        code = accounts.create_invite(store, mid, time.time(), actor=who.member)
+    except Forbidden:
+        raise ApiError(403, "forbidden") from None
     return {"code": code, "url": f"/register?code={code}"}
 
 

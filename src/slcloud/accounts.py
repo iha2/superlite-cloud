@@ -8,6 +8,8 @@ import secrets
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
+from .errors import Forbidden
+
 if TYPE_CHECKING:
     from slcloud.store import Store
 
@@ -48,15 +50,19 @@ def verify(pw: str, stored: str) -> bool:
 DUMMY_HASH = "scrypt$15$8$1$" + "00" * 16 + "$" + "00" * 64
 
 
-def create_invite(store: Store, member_id: str, now: float) -> str:
-    rows = store.query("SELECT workspace FROM members WHERE id=?", (member_id,))
-    if not rows:
-        raise ValueError("no such member")
+def create_invite(store: Store, member_id: str, now: float, *, actor: str | None = None) -> str:
     code = secrets.token_urlsafe(24)
-    store.exec(
-        "INSERT INTO invites(code_hash, workspace, member, expires, used) VALUES(?,?,?,?,0)",
-        (_sha(code), rows[0]["workspace"], member_id, now + INVITE_TTL),
+    inserted = store.exec(
+        "INSERT INTO invites(code_hash, workspace, member, expires, used) "
+        "SELECT ?, m.workspace, m.id, ?, 0 FROM members m WHERE m.id=? AND "
+        "(? IS NULL OR NOT EXISTS (SELECT 1 FROM operators WHERE member=m.id) "
+        "OR EXISTS (SELECT 1 FROM operators WHERE member=?))",
+        (_sha(code), now + INVITE_TTL, member_id, actor, actor),
     )
+    if not inserted:
+        if not store.query("SELECT 1 FROM members WHERE id=?", (member_id,)):
+            raise ValueError("no such member")
+        raise Forbidden("forbidden")
     return code
 
 
