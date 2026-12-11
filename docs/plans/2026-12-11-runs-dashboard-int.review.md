@@ -15,8 +15,8 @@ It turns the prototype into the real product. The Python server gains the data a
 | Area | Today in the real server | What this build adds |
 |---|---|---|
 | Run access | `get_run` = owner or admin only, at 20 call sites (REST, SSE, files, MCP) | view / edit / owner levels, `run_shares`; each call site states its level; default stays owner-or-admin, so a missed site fails closed |
-| Credit | commits authored as `superlite <superlite@localhost>` (worker.py:24, gitops.py:14); give overwrites `owner` | `tasks.started_by`; the starter is the git author and the factory the committer; a `Started-by:` trailer in the commit message |
-| Cost and tokens | no driver reads cost; Claude's final `result` line carries it but is ignored (drivers/claude.py:67) | Claude driver records usage and cost; others stay null until they report it |
+| Credit | commits authored as `superlite <superlite@localhost>` (worker.py:24, gitops.py:14); give overwrites `owner` | `tasks.started_by`; the starter's **login email** is the git author and the factory is the committer; a `Started-by:` trailer in the commit message; runs need an account email to start |
+| Cost and tokens | no driver reads cost; Claude's final `result` line carries it but is ignored (drivers/claude.py:67) | every agent with a key gets cost: Claude's reported cost is used as is; Codex, Gemini and Cursor runs record their token usage per model, priced from a **model price table** (seeded with current list prices, editable by operators on Setup). An agent that reports no usage shows "—" with the reason |
 | Migrations | one try/except ALTER; no version table | a `meta` table, add-column-if-missing, a backup to `$SLCLOUD_DATA/backups/` before the first migration of a new version |
 | Repos | caches are hashed dirs, so the URL can't be recovered; no list | a `repos` table (manual adds plus every repo a run used), with access checks via `git ls-remote` and a dry-run push |
 | Keys | vault has set/get/list, no delete; a missing key fails the run | delete; a **factory token** table (operators only); precedence at run start: workspace key, then factory token |
@@ -48,7 +48,10 @@ One plan per subsystem, each under the size cap. Plans 1 and 3 start together. P
 4. Operator core: `operators` + `audit`, the CLI, workspaces list and create.
 5. Operator management: soft delete, undo and a purge job after 30 days; cross-workspace members and roles; grant and revoke with the last-operator guard.
 6. Credit in git: starter as author, factory as committer, a `Started-by:` trailer, and the branch text.
-7. Metrics: Claude usage and cost capture; the `run_metrics` row written at the terminal transition; a one-time backfill.
+7. Metrics:
+   - Usage capture in every driver (Claude's reported cost; Codex, Gemini and Cursor token counts per model).
+   - A `model_prices` table with operator editing on Setup, and cost = tokens × price when the agent reports no cost.
+   - The `run_metrics` row is written at the terminal transition; a one-time backfill.
 8. Analytics: one query function behind `/api/analytics` (bearer) and `/web/api/analytics` (cookie): group_by, CSV, `since` cursor, role scope.
 
 **Plan 3: web app and shipping (about 7 tasks)**
@@ -64,9 +67,15 @@ Then come an **Opus security review** of shares, the operator role, keys and tok
 
 ## Decisions you can change
 
-- **Cost data:** only Claude reports cost now; Codex and Gemini show "—" until their drivers report usage. (Recommended: ship like this.)
+- **Decided: cost for every model.**
+  - Any agent whose key is added (workspace model key or factory token) gets cost tracking: Claude from its own reported cost, the others from token usage × the model price table.
+  - Settings → Model keys shows "cost tracked" per provider.
+  - If an agent version prints no usage, its runs show "—" with the reason, and the plan's end-to-end check covers one run per agent.
 - **Repo list:** the list = repos added by hand + every repo a run has used, backfilled from `tasks.repo`. (Recommended.)
-- **Git author email:** the member's account email; if a member has none, `<handle>@users.superlite.local`.
+- **Decided: the git author is the starter's login email** (the email on their account, set from their invite).
+  - No made-up fallback address.
+  - A member without an email is asked to add one in Settings → Account, and **New run** is disabled for them until they do.
+  - Admins can set it on /members.
 - **Old HTML pages** are removed, not kept side by side.
 - **Run the whole test suite at finish?** No: the affected tests plus the slow seam and e2e checks. (Default.)
 
