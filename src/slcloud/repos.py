@@ -189,7 +189,9 @@ def _https_proxy(host: str, port: int, addresses: list[tuple[int, tuple]],
                     scheme, proxy_host, proxy_port, auth = upstream_proxy
                     upstream = socket.create_connection((proxy_host, proxy_port), timeout=10)
                     if scheme == "https":
-                        upstream = ssl.create_default_context().wrap_socket(upstream, server_hostname=proxy_host)
+                        context = ssl.create_default_context()
+                        context.minimum_version = ssl.TLSVersion.TLSv1_2
+                        upstream = context.wrap_socket(upstream, server_hostname=proxy_host)
                     ip = addresses[0][1][0]
                     connect_target = f"[{ip}]:{port}" if ":" in ip else f"{ip}:{port}"
                     lines = [f"CONNECT {connect_target} HTTP/1.1", f"Host: {connect_target}"]
