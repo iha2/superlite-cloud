@@ -186,6 +186,149 @@ These are rough layouts. The prototype decides nav placement, density and colors
 +--------------------------------------------------------------------------------------+
 ```
 
+### Screens added at try-out
+
+**Nav and user menu** (the shell on every page; Members shows for admins, Operator for operators)
+
+```text
++--------------------------------------------------------------------------------------+
+| (logo) superlite cloud   Runs  Insights  Tokens  Setup  Members*  Operator**   [chris v]|
++-------------------------------------------------------------------------------+------+
+                                                                                | Settings |
+                                                                                | Sign out |
+                                                                                +----------+
+  On a narrow window the links fold into a [=] menu button on the left.
+```
+
+**Start a run** `/runs/new` (from the **+ New run** button at the top right of `/runs`)
+
+```text
++--------------------------------------------------------------------------------------+
+|  < Runs   New run                                                                    |
+|                                                                                      |
+|  Repo          [ iha2/superlite-cloud                                  v ]           |
+|                  recent: iha2/superlite · iha2/superlite-cloud · paste a git URL     |
+|  Base branch   [ main                    ]   Agent [ claude v ]                      |
+|  Name          [ login_fix               ]   (optional; picked for you if empty)     |
+|  Who approves the plan?   (•) Human: I approve the plan   ( ) AI: hands off          |
+|                                                                                      |
+|  Prompt                                              [ Write ] [ Preview ]           |
+|  +--------------------------------------------------------------------------------+  |
+|  | Fix the login redirect: after sign-in the `next=` param is dropped …           |  |
+|  |                                                                                |  |
+|  +--------------------------------------------------------------------------------+  |
+|  Secrets you paste here are visible to anyone the run is shared with.                |
+|                                                              ( Cancel ) ( Start run )|
++--------------------------------------------------------------------------------------+
+```
+
+**Run page: Give and Files** (owner or admin; Files for anyone with view access or more)
+
+```text
++--------------------------------------------------------------------------------------+
+|  < Runs   csv_export  [done]                 iha2/sl-cloud · claude   [ Give… ]      |
+|  [ Overview ]  [ Plan ]  [ Files (4) ]  [ Feed ]  [ Sharing ]                        |
+|  +-- Files ------------------------------------------------------------------------+ |
+|  | src/slcloud/export.py            +84  -3    |  @@ -12,6 +12,9 @@                 | |
+|  | src/slcloud/api.py               +12  -1  < |   def export(rows):                | |
+|  | tests/test_export.py             +61  -0    | +     writer = csv.writer(buf)     | |
+|  | README.md                         +5  -0    | +     for r in rows: …             | |
+|  +---------------------------------------------+------------------------------------+ |
+|  Result  git fetch origin superlite/sessions/csv-export        [copy]  [ Bundle ↓ ]   |
++--------------------------------------------------------------------------------------+
+
+  Give… dialog:
+  +------------------------------------------+
+  | Give csv_export to                       |
+  | [ pat (pat@example.com)            v ]   |
+  | They become the owner. Shares are        |
+  | cleared.          ( Cancel ) ( Give )    |
+  +------------------------------------------+
+```
+
+**Settings** `/settings` (Appearance and Account for everyone; Model keys editable and Webhooks for admins)
+
+```text
++--------------------------------------------------------------------------------------+
+|  Settings                                                                            |
+|  [ Appearance ] [ Account ] [ Model keys ] [ Webhooks* ]                             |
+|                                                                                      |
+|  Appearance   Theme  ( Light | Dark | System )                                       |
+|  Account      chris · chris@example.com · admin · workspace demo                     |
+|                                                                                      |
+|  Model keys (shared by the whole workspace)                                          |
+|  +-------------+----------------+-----------------------------+------------------+   |
+|  | Provider    | Used by        | Key                         |                  |   |
+|  +-------------+----------------+-----------------------------+------------------+   |
+|  | Anthropic   | claude         | ****a1b2  ✓ tested 2d ago   | [ Replace ]      |   |
+|  | OpenAI      | codex          | not set                     | [ Add key ]      |   |
+|  | Google      | gemini         | not set                     | [ Add key ]      |   |
+|  | Cursor      | cursor         | ****9f0c                    | [ Replace ]      |   |
+|  +-------------+----------------+-----------------------------+------------------+   |
+|  Add key: [ sk-…                      ]  ( Test and save )   ! key rejected: 401     |
+|  Members see "set / not set" only.                                                   |
+|                                                                                      |
+|  Webhooks (admins)                                                                   |
+|  +--------------------------------+-------------------------+--------+-----------+   |
+|  | URL                            | Events                  | Last   |           |   |
+|  +--------------------------------+-------------------------+--------+-----------+   |
+|  | https://hooks.slack.com/…/T01  | waiting, done, failed   | 200 1h | [Test][x] |   |
+|  +--------------------------------+-------------------------+--------+-----------+   |
+|  URL [ https://…              ]  Secret [ •••••• ]  [x] started [x] waiting          |
+|  [x] done  [x] failed      ( Add webhook )                                           |
++--------------------------------------------------------------------------------------+
+```
+
+**Insights** `/insights` (lessons and stats; approve and withdraw for admins)
+
+```text
++--------------------------------------------------------------------------------------+
+|  Insights                                       Range [ last 30 days v ]             |
+|  +-- Stats ---------------------------------------------------------------------+   |
+|  |  Runs 42   Done 35   Failed 4   Cancelled 3   Median time 11m   Cost $38.20  |   |
+|  |  Agent    Runs  Done  Median  Cost       Tier    Tasks  First-pass  Avg min  |   |
+|  |  claude    30    26    10m   $31.0       haiku     88     91%        1.9     |   |
+|  |  codex      9     7    14m    $5.9       sonnet   141     84%        3.6     |   |
+|  |  gemini     3     2    12m    $1.3       opus       9     78%        7.2     |   |
+|  +-------------------------------------------------------------------------------+   |
+|  +-- Lessons -------------------------------------------------------------------+   |
+|  | [pending]  "Run the Podman override when testing compose"   from login_fix   |   |
+|  |            proposed by superlite · 2d ago        ( Approve ) ( Withdraw )    |   |
+|  | [active]   "Never build in web/ while next dev runs"        from runs_ui     |   |
+|  |            approved by chris · 1h ago                         ( Withdraw )   |   |
+|  +-------------------------------------------------------------------------------+   |
++--------------------------------------------------------------------------------------+
+```
+
+**Operator console** `/operator` (operators only; anyone else gets a 404)
+
+```text
++--------------------------------------------------------------------------------------+
+|  Operator · all workspaces                                     ( + New workspace )   |
+|  +------------+---------+---------+-------------+------------+---------------------+ |
+|  | Workspace  | Members | Admins  | Live runs   | Runs (30d) | Created             | |
+|  +------------+---------+---------+-------------+------------+---------------------+ |
+|  | demo       |    3    | chris   |     2       |     42     | 2026-11-26          | |
+|  | acme       |    5    | dana    |     0       |     17     | 2026-12-01          | |
+|  +------------+---------+---------+-------------+------------+---------------------+ |
+|  Operators: chris, pat        Grant [ handle@workspace ] ( Grant )   [ Revoke pat ]  |
+|  The last operator can't be revoked. Every action here goes to the audit log.        |
+|                                                                                      |
+|  New workspace dialog:  Name [ acme ]  First admin [ dana@acme.com ]  ( Create )     |
+|    -> Invite link for dana: https://cloud.example.com/register?code=…   [copy]       |
++--------------------------------------------------------------------------------------+
+
+  /operator/acme (drill in)
++--------------------------------------------------------------------------------------+
+|  < Operator   acme                                                                   |
+|  [ Members ] [ Runs ] [ Audit ]                                                      |
+|  Members: dana admin active [Lock][Make member] · lee member active [Lock][Make admin]|
+|           ( Invite… )                                                                |
+|  Runs:    same table as /runs (Team); rows open the run with full access             |
+|  Audit:   10:42 chris granted operator to pat · 10:40 chris created workspace acme   |
++--------------------------------------------------------------------------------------+
+```
+
 ## Acceptance checks
 
 1. Open the live URL with no session: you land on `/signin`. Sign in: you land on `/runs`.
