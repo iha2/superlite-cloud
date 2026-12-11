@@ -1,0 +1,107 @@
+"use client";
+
+import { useCallback, useEffect, useState } from "react";
+import { Banner } from "@astryxdesign/core/Banner";
+import { Button } from "@astryxdesign/core/Button";
+import { CheckboxInput } from "@astryxdesign/core/CheckboxInput";
+import { HStack } from "@astryxdesign/core/HStack";
+import { Table } from "@astryxdesign/core/Table";
+import { Empty } from "@/components/Empty";
+import { Text } from "@astryxdesign/core/Text";
+import { TextInput } from "@astryxdesign/core/TextInput";
+import { VStack } from "@astryxdesign/core/VStack";
+import { wsApi } from "@/lib/apiWorkspace";
+import type { Webhook, WebhookEvent } from "@/lib/types";
+
+const EVENTS: WebhookEvent[] = ["started", "waiting", "done", "failed"];
+
+export function Webhooks() {
+  const [hooks, setHooks] = useState<Webhook[]>([]);
+  const [url, setUrl] = useState("");
+  const [secret, setSecret] = useState("");
+  const [events, setEvents] = useState<WebhookEvent[]>(["done", "failed"]);
+  const [error, setError] = useState<string | null>(null);
+  const [tested, setTested] = useState<Record<string, number>>({});
+
+  const load = useCallback(() => wsApi.webhooks().then(setHooks), []);
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  async function add() {
+    const r = await wsApi.addWebhook(url.trim(), secret, events);
+    if (r.error) {
+      setError(r.error);
+      return;
+    }
+    setError(null);
+    setUrl("");
+    setSecret("");
+    await load();
+  }
+  async function test(id: string) {
+    const r = await wsApi.testWebhook(id);
+    setTested((t) => ({ ...t, [id]: r.status }));
+  }
+  async function remove(id: string) {
+    const r = await wsApi.removeWebhook(id);
+    if (r.error) setError(r.error);
+    else await load();
+  }
+
+  return (
+    <VStack gap={4}>
+      {error && <Banner status="error" title={error} />}
+      <Table
+        data={hooks}
+        idKey="id"
+        columns={[
+          { key: "url", header: "URL" },
+          { key: "events", header: "Events", renderCell: (h: Webhook) => <Text>{h.events.join(", ")}</Text> },
+          {
+            key: "last_status",
+            header: "Last status",
+            renderCell: (h: Webhook) => (
+              <Text>
+                {tested[h.id] !== undefined ? `test ${tested[h.id]}` : (h.last_status ?? "never")}
+              </Text>
+            ),
+          },
+          {
+            key: "id",
+            header: "",
+            renderCell: (h: Webhook) => (
+              <HStack gap={2}>
+                <Button label="Test" size="sm" clickAction={() => test(h.id)} />
+                <Button label="Remove" size="sm" variant="destructive" clickAction={() => remove(h.id)} />
+              </HStack>
+            ),
+          },
+        ]}
+        emptyState={<Empty>No webhooks yet</Empty>}
+      />
+      <VStack gap={2}>
+        <TextInput label="Webhook URL" value={url} onChange={setUrl} />
+        <TextInput label="Secret" type="password" value={secret} onChange={setSecret} />
+        <HStack gap={3}>
+          {EVENTS.map((e) => (
+            <CheckboxInput
+              key={e}
+              label={e}
+              value={events.includes(e)}
+              onChange={(on) => setEvents((cur) => (on ? [...cur, e] : cur.filter((x) => x !== e)))}
+            />
+          ))}
+        </HStack>
+        <HStack>
+          <Button
+            label="Add webhook"
+            variant="primary"
+            isDisabled={!url.trim() || events.length === 0}
+            clickAction={add}
+          />
+        </HStack>
+      </VStack>
+    </VStack>
+  );
+}

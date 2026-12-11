@@ -1,0 +1,9 @@
+.editRow { display: flex; align-items: flex-end; gap: 8px; width: 100%; }
+.editRow > :first-child { flex: 1 1 auto; min-width: 0; }
+.noShrink { flex: 0 0 auto; white-space: nowrap; }
+.noShrink button { white-space: nowrap; overflow: visible; text-overflow: clip; max-width: none; }
+.actions { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+.actions > * { flex: 0 0 auto; }
+.actions button { white-space: nowrap; overflow: visible; text-overflow: clip; max-width: none; }
+.scrollX { overflow-x: auto; max-width: 100%; }
+.name { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; word-break: keep-all; overflow-wrap: normal; }

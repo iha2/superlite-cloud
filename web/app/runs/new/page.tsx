@@ -1,0 +1,128 @@
+"use client";
+
+import { useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
+import { Banner } from "@astryxdesign/core/Banner";
+import { Button } from "@astryxdesign/core/Button";
+import { Heading } from "@astryxdesign/core/Heading";
+import { HStack } from "@astryxdesign/core/HStack";
+import { Markdown } from "@astryxdesign/core/Markdown";
+import { RadioList, RadioListItem } from "@astryxdesign/core/RadioList";
+import { Selector } from "@astryxdesign/core/Selector";
+import { Tab, TabList } from "@astryxdesign/core/TabList";
+import { TextArea } from "@astryxdesign/core/TextArea";
+import { TextInput } from "@astryxdesign/core/TextInput";
+import { VStack } from "@astryxdesign/core/VStack";
+import { AppShell } from "@/components/AppShell";
+import { api } from "@/lib/api";
+import { runsApi } from "@/lib/apiRuns";
+import { wsApi } from "@/lib/apiWorkspace";
+import type { Me, Repo } from "@/lib/types";
+
+const AGENTS = ["claude", "codex"];
+
+export default function NewRunPage() {
+  const router = useRouter();
+  const [me, setMe] = useState<Me | null>(null);
+  const [repos, setRepos] = useState<Repo[]>([]);
+  const [repo, setRepo] = useState<string | undefined>(undefined);
+  const [base, setBase] = useState("main");
+  const [agent, setAgent] = useState("claude");
+  const [name, setName] = useState("");
+  const [orchestrator, setOrchestrator] = useState<"human" | "ai">("human");
+  const [prompt, setPrompt] = useState("");
+  const [tab, setTab] = useState<"write" | "preview">("write");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    api.me().then(setMe);
+    const wanted = new URLSearchParams(window.location.search).get("repo");
+    wsApi.repos().then((list) => {
+      setRepos(list);
+      const pick = list.find((r) => r.name === wanted) ?? (wanted ? undefined : list[0]);
+      if (pick) {
+        setRepo(pick.name);
+        setBase(pick.default_branch);
+      }
+    });
+  }, []);
+
+  function pickRepo(v: string | null) {
+    setRepo(v ?? undefined);
+    const r = repos.find((x) => x.name === v);
+    if (r) setBase(r.default_branch);
+  }
+
+  async function start() {
+    if (!repo || !prompt.trim() || busy) return;
+    setBusy(true);
+    setError(null);
+    const res = await runsApi.create({
+      repo,
+      base,
+      agent,
+      ...(name.trim() ? { name: name.trim() } : {}),
+      orchestrator,
+      prompt,
+    });
+    setBusy(false);
+    if (res.error || !res.ref) {
+      setError(res.error ?? "could not start the run");
+      return;
+    }
+    router.push(`/runs/${encodeURIComponent(res.ref)}`);
+  }
+
+  if (!me) return null;
+  return (
+    <AppShell me={me}>
+      <VStack gap={4}>
+        <Heading level={1}>New run</Heading>
+        {error && <Banner status="error" title={error} />}
+        <Selector
+          label="Repo"
+          value={repo}
+          onChange={pickRepo}
+          options={repos.map((r) => ({ value: r.name, label: r.name }))}
+        />
+        <HStack gap={3} align="end">
+          <TextInput label="Base branch" value={base} onChange={setBase} />
+          <Selector
+            label="Agent"
+            value={agent}
+            onChange={(v) => setAgent(v ?? "claude")}
+            options={AGENTS.map((a) => ({ value: a, label: a }))}
+          />
+          <TextInput label="Name" isOptional value={name} onChange={setName} />
+        </HStack>
+        <RadioList
+          label="Orchestrator"
+          value={orchestrator}
+          onChange={(v) => setOrchestrator(v as "human" | "ai")}
+          orientation="horizontal"
+        >
+          <RadioListItem value="human" label="Human" />
+          <RadioListItem value="ai" label="AI" />
+        </RadioList>
+        <TabList value={tab} onChange={(v) => setTab(v as "write" | "preview")} hasDivider>
+          <Tab value="write" label="Write" />
+          <Tab value="preview" label="Preview" />
+        </TabList>
+        {tab === "write" ? (
+          <TextArea label="Prompt" value={prompt} onChange={setPrompt} />
+        ) : (
+          <Markdown>{prompt}</Markdown>
+        )}
+        <HStack gap={2}>
+          <Button
+            label="Start run"
+            variant="primary"
+            isDisabled={!repo || !prompt.trim() || busy}
+            clickAction={start}
+          />
+        </HStack>
+      </VStack>
+    </AppShell>
+  );
+}

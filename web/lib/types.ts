@@ -1,0 +1,249 @@
+export type Status =
+  | "queued"
+  | "running"
+  | "waiting"
+  | "done"
+  | "failed"
+  | "cancelled";
+
+export type Access = "none" | "view" | "edit" | "owner";
+
+export type Me = {
+  handle: string;
+  email: string;
+  role: "admin" | "member";
+  workspace: string;
+  operator?: boolean;
+};
+
+export type Share = { handle: string; level: "view" | "edit" };
+
+export type RunSummary = {
+  id: string;
+  name: string;
+  ref: string;
+  owner_handle: string;
+  started_by: string;
+  repo: string;
+  agent: string;
+  status: Status;
+  step: string;
+  doing: string;
+  created: string;
+  updated: string;
+  access: Access;
+};
+
+export type RunDetail = RunSummary & {
+  prompt?: string;
+  plan?: string | null;
+  result?: { fetch?: string; author?: string; committer?: string; pr_note?: string } | null;
+  error?: string | null;
+  orchestrator?: "ai" | "human";
+  waiting_on?: "plan" | "question" | null;
+  question?: string | null;
+  shares?: Share[];
+};
+
+export type RunEvent = {
+  id: number;
+  kind: string;
+  data: Record<string, unknown>;
+  at: string;
+};
+
+export type StatusEvent = {
+  run: string;
+  ref: string;
+  owner_handle: string;
+  to: Status;
+};
+
+export type Token = {
+  id: string;
+  name: string;
+  created: string;
+  last_used: string | null;
+};
+
+export type Member = {
+  id: string;
+  handle: string;
+  email: string;
+  role: "admin" | "member";
+  locked: boolean;
+  removed?: boolean;
+};
+
+export type Invite = { code: string; handle: string; created: string };
+
+export type AgentInfo = { name: string; version: string | null; ok: boolean };
+
+export type KeyInfo = { provider: string; masked: string | null };
+
+export type PlanKind = "review" | "feature" | "machine" | "other";
+
+export type PlanDoc = { path: string; markdown: string; kind: PlanKind };
+
+export type NewRun = {
+  repo: string;
+  base: string;
+  agent: string;
+  name?: string;
+  orchestrator: "human" | "ai";
+  prompt: string;
+};
+
+export type RunFile = { path: string; added: number; removed: number };
+
+export type Repo = {
+  url: string;
+  name: string;
+  default_branch: string;
+  live_runs: number;
+  last_run: string | null;
+  read: boolean;
+  push: boolean;
+  error: string | null;
+};
+
+export type RepoCheck = {
+  read: boolean;
+  push: boolean;
+  default_branch: string | null;
+  error: string | null;
+};
+
+export type ProviderKey = {
+  provider: string;
+  label: string;
+  used_by: string[];
+  masked: string | null;
+  tested_at: string | null;
+};
+
+export type WebhookEvent = "started" | "waiting" | "done" | "failed";
+
+export type Webhook = {
+  id: string;
+  url: string;
+  events: WebhookEvent[];
+  last_status: number | null;
+  last_at: string | null;
+};
+
+export type Lesson = {
+  id: string;
+  text: string;
+  state: "pending" | "active" | "withdrawn";
+  from_run: string | null;
+  by: string | null;
+  at: string;
+};
+
+export type PersonStat = {
+  handle: string;
+  removed: boolean;
+  started: number;
+  done: number;
+  done_rate: number;
+  minutes_saved: number;
+  pushed: number;
+};
+
+export type Stats = {
+  runs: number;
+  done: number;
+  failed: number;
+  cancelled: number;
+  median_min: number;
+  cost_usd: number;
+  by_agent: {
+    agent: string;
+    runs: number;
+    done: number;
+    median_min: number;
+    cost_usd: number;
+  }[];
+  by_tier: {
+    tier: string;
+    tasks: number;
+    first_pass: number;
+    avg_min: number;
+  }[];
+  people?: PersonStat[];
+};
+
+export type Workspace = {
+  name: string;
+  members: number;
+  admins: string[];
+  live_runs: number;
+  runs_30d: number;
+  created: string;
+};
+
+export type AuditEntry = {
+  at: string;
+  actor: string;
+  action: string;
+  target: string;
+};
+
+export type AgentToken = {
+  agent: string;
+  version: string | null;
+  installed: boolean;
+  masked: string | null;
+  set_by: string | null;
+  tested_at: string | null;
+  ready: boolean;
+  hint: string;
+};
+
+// Analytics shapes served by /web/api/analytics.
+export type RunMetric = {
+  run_id: string;
+  workspace: string;
+  started_by: string;
+  owner: string;
+  agent: string;
+  repo: string;
+  outcome: "done" | "failed" | "cancelled";
+  created: string;
+  ended: string;
+  queued_min: number;
+  running_min: number;
+  waiting_min: number;
+  total_min: number;
+  human_wait_min: number;
+  nudges: number;
+  questions: number;
+  pushed: boolean;
+  files_changed: number;
+  tokens_in: number;
+  tokens_out: number;
+  cost_usd: number | null;
+};
+
+export type GroupBy = "person" | "agent" | "repo" | "day" | "week";
+export const GROUP_BYS: GroupBy[] = ["person", "agent", "repo", "day", "week"];
+
+export type Group = {
+  key: string;
+  runs: number;
+  done: number;
+  failed: number;
+  cancelled: number;
+  done_rate: number;
+  total_min: number;
+  human_wait_min: number;
+  cost_usd: number | null;
+  tokens_in: number;
+  tokens_out: number;
+  pushed: number;
+  removed?: boolean;
+};
+
+export type Grouped = { groups: Group[] };
+export type Raw = { rows: RunMetric[]; next: string | null };

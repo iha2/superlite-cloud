@@ -1,0 +1,84 @@
+import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
+import { render, screen, fireEvent, waitFor, cleanup } from "@testing-library/react";
+import { Theme } from "@astryxdesign/core/theme";
+import { themes } from "../astryx-themes";
+
+vi.mock("@/lib/api", () => ({ api: { me: vi.fn(), signout: vi.fn(), agents: vi.fn(), connect: vi.fn() } }));
+vi.mock("@/lib/apiFactory", () => ({
+  factoryApi: { tokens: vi.fn(), saveToken: vi.fn(), removeToken: vi.fn() },
+}));
+vi.mock("next/navigation", () => ({
+  useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
+  usePathname: () => "/setup",
+}));
+
+import { api } from "@/lib/api";
+import { factoryApi } from "@/lib/apiFactory";
+import Setup from "../app/setup/page";
+
+const a = api as unknown as Record<string, ReturnType<typeof vi.fn>>;
+const f = factoryApi as unknown as Record<string, ReturnType<typeof vi.fn>>;
+const wrap = (n: React.ReactNode) => <Theme theme={themes.neutral}>{n}</Theme>;
+const admin = { handle: "sam", email: "s@example.com", role: "admin" as const, workspace: "demo" };
+const rows = [
+  { agent: "claude", version: "2.4.1", installed: true, masked: "****x9Qa", set_by: "chris", tested_at: null, ready: true, hint: "claude setup-token" },
+  { agent: "codex", version: "0.9.0", installed: true, masked: null, set_by: null, tested_at: null, ready: false, hint: "codex login" },
+  { agent: "gemini", version: null, installed: false, masked: null, set_by: null, tested_at: null, ready: false, hint: "install gemini" },
+];
+
+afterEach(cleanup);
+beforeEach(() => {
+  vi.clearAllMocks();
+  a.agents.mockResolvedValue([{ name: "claude", version: "2.4.1", ok: true }]);
+  a.connect.mockResolvedValue({ command: "superlite-cli cloud login --url http://localhost:3100" });
+  f.tokens.mockResolvedValue(rows);
+  f.saveToken.mockResolvedValue({});
+});
+
+describe("setup page", () => {
+  it("operator_sees_inputs", async () => {
+    a.me.mockResolvedValue({ ...admin, handle: "chris", operator: true });
+    render(wrap(<Setup />));
+    expect(await screen.findByText("****x9Qa")).toBeTruthy();
+    expect(screen.queryByLabelText(/replace claude token/i)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Replace token for claude" }));
+    expect(await screen.findByLabelText(/replace claude token/i)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Add token for codex" }));
+    expect(await screen.findByLabelText(/add codex token/i)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /token for gemini/i })).toBeNull();
+    expect(screen.queryByLabelText(/gemini token/i)).toBeNull();
+    expect(screen.getByText("✓ ready")).toBeTruthy();
+    expect(screen.getByText("✗ no token")).toBeTruthy();
+    expect(screen.getByText("✗ not installed")).toBeTruthy();
+    expect(screen.getByText("claude setup-token")).toBeTruthy();
+    expect(screen.getByText(/which wins|, which wins\./)).toBeTruthy();
+    expect(await screen.findByText("superlite-cli cloud login --url http://localhost:3100")).toBeTruthy();
+  });
+
+  it("non_operator_admin_sees_none", async () => {
+    a.me.mockResolvedValue(admin);
+    render(wrap(<Setup />));
+    await screen.findByText("✓ ready");
+    expect(screen.queryByLabelText(/token/i)).toBeNull();
+    expect(screen.queryByRole("button", { name: /test and save/i })).toBeNull();
+  });
+
+  it("saving_clears_input", async () => {
+    a.me.mockResolvedValue({ ...admin, handle: "chris", operator: true });
+    render(wrap(<Setup />));
+    fireEvent.click(await screen.findByRole("button", { name: "Add token for codex" }));
+    const input = (await screen.findByLabelText(/add codex token/i)) as HTMLInputElement;
+    expect(input.type).toBe("password");
+    fireEvent.change(input, { target: { value: "sk-1234" } });
+    expect(input.value).toBe("sk-1234");
+    fireEvent.click(screen.getByRole("button", { name: /test and save codex/i }));
+    await waitFor(() => expect(f.saveToken).toHaveBeenCalledWith("codex", "sk-1234"));
+    await waitFor(() => expect(screen.queryByLabelText(/add codex token/i)).toBeNull());
+    f.saveToken.mockResolvedValue({ error: "token rejected: 401" });
+    fireEvent.click(await screen.findByRole("button", { name: "Add token for codex" }));
+    fireEvent.change(await screen.findByLabelText(/add codex token/i), { target: { value: "bad1" } });
+    fireEvent.click(screen.getByRole("button", { name: /test and save codex/i }));
+    expect(await screen.findByText("token rejected: 401")).toBeTruthy();
+    expect((screen.getByLabelText(/add codex token/i) as HTMLInputElement).value).toBe("");
+  });
+});
