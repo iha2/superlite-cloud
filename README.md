@@ -216,6 +216,10 @@ reports inventory as unavailable when no recent worker report is available. If w
 different sandbox images, the page reflects the most recent report, not a guarantee about
 every worker.
 
+Repository access checks ignore global Git and SSH configuration to prevent URL rewrites and
+proxy settings from bypassing network safeguards. Credential helpers, custom SSH identities,
+and custom CA settings configured there are therefore unavailable to these checks.
+
 ### Using Podman
 
 Set `SLCLOUD_DOCKER_BIN=podman` and point `DOCKER_HOST` at the Podman API socket, for example `DOCKER_HOST=unix:///run/user/1000/podman/podman.sock`. `podman info` prints the socket path. `DOCKER_HOST`, `DOCKER_CONTEXT`, `DOCKER_CONFIG`, `DOCKER_CERT_PATH` and `DOCKER_TLS_VERIFY` are passed through to the CLI. Job secrets are never passed to it except as `-e NAME` for the sandbox.
