@@ -203,6 +203,26 @@ These are rough layouts. The prototype decides nav placement, density and colors
 
 4b. **Sharing.** On your run, share it with pat as **view**. Pat sees it under **Shared with me**, with full detail and the live feed but no controls; pat's nudge, approve and cancel return 404 or 403. Change pat to **edit**: pat can now nudge, approve and cancel, from the web and from pat's terminal (`/superlite:watch chris/login_fix`, then a nudge). Pat cannot see Sharing, re-share or give the run. Remove pat: the run drops back to a summary for pat, and pat's open live feed closes within about 2 seconds. Give the run to sam: the existing shares are cleared.
 
+### Added at try-out: the whole product from the web
+
+The goal is to try out everything the server can do from the browser, not only from the terminal.
+
+| URL | Screen |
+|---|---|
+| `/runs/new` (and a **New run** button on `/runs`) | **Start a run:** repo (a recent-repos list or a URL), base branch, agent, prompt (a markdown editor with preview) and orchestrator (Human: I approve the plan / AI). It does the same as `submit_task` and lands on the new run's page |
+| `/runs/<ref>` additions | **Give** (owner or admin): hand the run to a teammate by handle or email. **Files** tab: the files the run changed (path, +/- lines) with a diff view, the fetch command and a bundle download |
+| `/settings` additions | **Model keys:** every provider the agents use (Anthropic, OpenAI, Google, …), masked, tested before saving. Admins edit; members see which are set. These are workspace keys, the same vault as today; `/setup` keeps agents and the connect command. **Webhooks** (admin): add a URL with a secret and the events to send (started, waiting, done, failed), test it, remove it |
+| `/insights` | **Lessons:** what superlite learned from past runs. Admins approve or withdraw; members read. **Stats:** runs, time and cost by agent, tier and week |
+| `/operator` (operators only) | **All workspaces on the server:** each with members and live or recent runs. Create a workspace (its first admin gets an invite link). Drill in to invite, lock or change members' roles and act on any run. Grant or revoke **operator** for any member |
+
+**Operator role.** It is new and server-wide, separate from workspace admin. The first operator is made from the command line (`slcloud operator add <handle>`). After that, operators can grant or revoke it in the UI. The last operator cannot be removed. Every operator action is written to an audit log.
+
+12. As chris, press **New run**, fill in repo, prompt and agent, and choose Human: you land on the new run, which goes queued, then running, then waiting with a plan you can read and approve.
+13. On a done run, open **Files** (changed files with diffs, fetch command, bundle). **Give** it to pat: it leaves chris's Mine tab and shows in pat's.
+14. **Settings → Model keys:** as chris, set an OpenAI key (it shows masked); pat sees "set" but cannot edit. **Settings → Webhooks:** add one, send a test, remove it.
+15. **/insights:** lessons list, with approve and withdraw for admins and read-only for members; stats show per-agent runs and cost.
+16. As operator chris, **/operator** lists every workspace. Create "acme" (you get an invite link), open it, lock a member, and grant pat operator: pat now sees /operator. Revoking the last operator is refused. A non-operator gets 404 on /operator and its API.
+
 ## Code map
 
 **How it is stood up.** `src/slcloud/app.py:64-92` `build()` makes two FastAPI apps behind the `_Front` ASGI dispatcher (`app.py:47-61`):
@@ -257,6 +277,7 @@ So the new paths must be added to `_Front`, or they get a 401: `/web/api/*` goes
 - Assumption: desktop first; Astryx's responsive layout covers mobile reasonably, with no mobile-specific work.
 - Prototype decides: nav layout (top or side), the table density, and the colors of the theme in light and dark mode.
 - Decided (try-out): a markdown plan reader on the run page, using Astryx `Markdown`, which injects no raw HTML and sanitizes links. In the real build it is served by `GET /web/api/runs/<ref>/plan` as `{plans:[{path, markdown}]}` for view access or more. The files are read from the run's plan-gate commit in the repo cache (`files.py` / `files_api.py` already publish them at plan waits), with masked secrets and a size cap.
+- Decided (try-out): the web covers the whole product (new run, give, files, lessons and stats, webhooks, model keys in Settings) and adds a new server-wide **operator** role with view-and-manage access to every workspace. The first operator comes from the CLI; after that, operators grant it in the UI. The last operator is protected, and operator actions are audited. Ruling: an Opus security review is required on the operator and key paths at integration.
 - Decided (try-out): status badges are square and centered. The shell uses Astryx `AppShell`, so the nav collapses into a drawer on narrow widths instead of vanishing.
 
 ## Prototype scope
