@@ -192,7 +192,7 @@ These are rough layouts. The prototype decides nav placement, density and colors
 
 ```text
 +--------------------------------------------------------------------------------------+
-| (logo) superlite cloud   Runs  Insights  Tokens  Setup  Members*  Operator**   [chris v]|
+| (logo) superlite cloud  Runs  Repos  Insights  Tokens  Setup  Members*  Operator** [chris v]|
 +-------------------------------------------------------------------------------+------+
                                                                                 | Settings |
                                                                                 | Sign out |
@@ -300,6 +300,33 @@ These are rough layouts. The prototype decides nav placement, density and colors
 +--------------------------------------------------------------------------------------+
 ```
 
+**Repos** `/repos`: the repos this workspace's factory works on (anyone can add; admins can remove)
+
+```text
++--------------------------------------------------------------------------------------+
+|  Repos                                                         ( + Add repo )        |
+|  +---------------------------+---------+-----------+------------+-------------------+ |
+|  | Repo                      | Default | Live runs | Last run   | Access            | |
+|  +---------------------------+---------+-----------+------------+-------------------+ |
+|  | iha2/superlite            | main    | 1 (●)     | 4m ago     | ✓ read · ✓ push   | |
+|  | iha2/superlite-cloud      | main    | 2 (●●)    | just now   | ✓ read · ✓ push   | |
+|  | acme/billing              | develop | 0         | 3d ago     | ✓ read · ✗ push   | |
+|  | acme/private-api          | main    | 0         | never      | ✗ read: needs auth| |
+|  +---------------------------+---------+-----------+------------+-------------------+ |
+|  Rows open the repo: its runs (live and past), branches superlite pushed, and         |
+|  [ New run here ] · admins: [ Re-check access ] [ Remove ]                            |
+|                                                                                      |
+|  Add repo dialog:                                                                    |
+|  +----------------------------------------------------------+                        |
+|  | Git URL  [ https://github.com/acme/billing.git       ]   |                        |
+|  | ( Check access )   ✓ cloned · default branch develop     |                        |
+|  |                    ✗ push refused: results come back as  |                        |
+|  |                      a bundle instead of a branch        |                        |
+|  |                                     ( Cancel ) ( Add )   |                        |
+|  +----------------------------------------------------------+                        |
++--------------------------------------------------------------------------------------+
+```
+
 **Operator console** `/operator` (operators only; anyone else gets a 404)
 
 ```text
@@ -355,6 +382,7 @@ The goal is to try out everything the server can do from the browser, not only f
 | `/runs/new` (and a **New run** button on `/runs`) | **Start a run:** repo (a recent-repos list or a URL), base branch, agent, prompt (a markdown editor with preview) and orchestrator (Human: I approve the plan / AI). It does the same as `submit_task` and lands on the new run's page |
 | `/runs/<ref>` additions | **Give** (owner or admin): hand the run to a teammate by handle or email. **Files** tab: the files the run changed (path, +/- lines) with a diff view, the fetch command and a bundle download |
 | `/settings` additions | **Model keys:** every provider the agents use (Anthropic, OpenAI, Google, …), masked, tested before saving. Admins edit; members see which are set. These are workspace keys, the same vault as today; `/setup` keeps agents and the connect command. **Webhooks** (admin): add a URL with a secret and the events to send (started, waiting, done, failed), test it, remove it |
+| `/repos` | **Repos the factory works on:** every repo the workspace has a cache for, with default branch, live and recent runs, and a read/push access check. **Add repo** takes a git URL: it checks access (clone, then a dry-run push), records the repo and fetches it. Admins can re-check or remove a repo (removing drops the cache; it is refused while runs are live). The New run form picks repos from this list |
 | `/insights` | **Lessons:** what superlite learned from past runs. Admins approve or withdraw; members read. **Stats:** runs, time and cost by agent, tier and week |
 | `/operator` (operators only) | **All workspaces on the server:** each with members and live or recent runs. Create a workspace (its first admin gets an invite link). Drill in to invite, lock or change members' roles and act on any run. Grant or revoke **operator** for any member |
 
@@ -364,6 +392,7 @@ The goal is to try out everything the server can do from the browser, not only f
 13. On a done run, open **Files** (changed files with diffs, fetch command, bundle). **Give** it to pat: it leaves chris's Mine tab and shows in pat's.
 14. **Settings → Model keys:** as chris, set an OpenAI key (it shows masked); pat sees "set" but cannot edit. **Settings → Webhooks:** add one, send a test, remove it.
 15. **/insights:** lessons list, with approve and withdraw for admins and read-only for members; stats show per-agent runs and cost.
+17. **/repos** lists the workspace's repos with live-run counts that update live. **Add repo** with a URL checks access before saving: a public repo without push access shows "✗ push" and is added with a warning, and an unreachable URL is refused with the git error. The new repo appears in New run's repo picker. As admin, removing a repo with live runs is refused.
 16. As operator chris, **/operator** lists every workspace. Create "acme" (you get an invite link), open it, lock a member, and grant pat operator: pat now sees /operator. Revoking the last operator is refused. A non-operator gets 404 on /operator and its API.
 
 ## Code map
@@ -421,6 +450,7 @@ So the new paths must be added to `_Front`, or they get a 401: `/web/api/*` goes
 - Prototype decides: nav layout (top or side), the table density, and the colors of the theme in light and dark mode.
 - Decided (try-out): a markdown plan reader on the run page, using Astryx `Markdown`, which injects no raw HTML and sanitizes links. In the real build it is served by `GET /web/api/runs/<ref>/plan` as `{plans:[{path, markdown}]}` for view access or more. The files are read from the run's plan-gate commit in the repo cache (`files.py` / `files_api.py` already publish them at plan waits), with masked secrets and a size cap.
 - Decided (try-out): the web covers the whole product (new run, give, files, lessons and stats, webhooks, model keys in Settings) and adds a new server-wide **operator** role with view-and-manage access to every workspace. The first operator comes from the CLI; after that, operators grant it in the UI. The last operator is protected, and operator actions are audited. Ruling: an Opus security review is required on the operator and key paths at integration.
+- Decided (try-out): a `/repos` page over the existing per-workspace repo caches (`repocache.py`), plus a small `repos` table for the ones added by hand. Its access check uses the worker's own git credentials. Assumption: setting up credentials for private repos (deploy keys or tokens) is out of scope; the page only reports "needs auth".
 - Decided (try-out): status badges are square and centered. The shell uses Astryx `AppShell`, so the nav collapses into a drawer on narrow widths instead of vanishing.
 
 ## Prototype scope
