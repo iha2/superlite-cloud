@@ -1,0 +1,271 @@
+# Feature plan: runs dashboard and Next.js web app
+
+**Session:** `superlite/sessions/runs-dashboard-react` · **Orchestrator:** human · **Full suite:** no (affected tests only)
+
+## Goal
+
+Signed-in members open the server's live URL and see what is running. They get two views: **Team** (every run in the workspace) and **Mine** (only their own runs). The dashboard is the page you land on after signing in, and it stays one click away on every page.
+
+Owners can also **share a run** with a teammate as **view** (full detail and live feed) or **edit** (also nudge, approve or answer, cancel). Shares work everywhere: web, terminal and MCP.
+
+The other web pages (sign-in, register, tokens, members and invites, setup) are rebuilt in the same **Next.js** app (App Router, React 19, running as its own server) with Meta's **Astryx** design system (`@astryxdesign/core`, StyleX), so the whole web front looks and works as one product.
+
+It is for every member of a workspace: admins and members, on desktop browsers.
+
+## What changes
+
+**Screens** (one Next.js app, reached through the server's URL, same URLs as today):
+
+| URL | Screen |
+|---|---|
+| `/` | Goes to `/runs` with a session, `/signin` without one |
+| `/signin` | Sign-in form (handle, password) |
+| `/register?code=…` | Invite redemption (shows handle and email, sets a password). The link format is unchanged |
+| `/runs` | **New.** Runs dashboard with Team / Mine / Shared with me tabs. A table of name, owner handle, repo, status (badge), what it is doing now, agent, started and updated. It updates live over one SSE stream for the workspace |
+| `/runs/<name>` | **New.** One run. A teammate's run shows a summary only (status, step, owner, repo, times). Your own run, a run shared with you, or any run for an admin shows the plan, result fetch command and the live event feed. Under the feed is a **nudge box**: type text while you watch it stream. **Approve** appears when the run waits on a plan, with an answer box when it waits on a question. **Cancel** while it is live. The nudge, approve, answer and cancel controls need edit access. The owner and admins also see a **Sharing** panel: add a teammate as view or edit, change their level, remove them |
+| `/tokens` | Your tokens: list, create (the token is shown once), revoke |
+| `/members` | Admin: members, lock, invite |
+| `/setup` | Agent CLIs, provider keys (masked), connect command |
+
+The app shell has a top or side nav (Runs, Tokens, Members for admins, Setup), your handle, and sign out.
+
+**Endpoints.** New session-cookie JSON endpoints that only the web app uses, under `/web/api/*`, with the same Origin check on every write (sign-in, tokens, members, invites, keys, approve/respond, nudge, cancel). Run shares: `GET/PUT/DELETE /web/api/runs/<ref>/shares[/<handle>]`, for the owner or an admin. Two SSE streams: the existing per-run stream reached by cookie, and a workspace stream of status changes only, built from the same generator. Every existing `/api/*`, `/mcp` route, bearer auth, `?all=1` and SSE format stays as it is. The one difference is that the run gate behind them now also admits members a run is shared with, at their level. So `/superlite:watch chris/login_fix`, nudge and approve work from a teammate's terminal.
+
+**Build and run.** A `web/` folder holds the Next.js app (App Router, TypeScript, React 19, Astryx with StyleX through its Next.js setup, `output: 'standalone'`). It runs as a new `web` service in `compose.yaml` (`Dockerfile.web`, Node 22, versions pinned), on the internal network only.
+
+The Python server stays the **one front door** on `:8787`. `/api/*`, `/mcp`, `/web/api/*` and SSE are served by Python as today. Page paths and `/_next/*` are forwarded to the Next.js service (`SLCLOUD_WEB_URL`, default `http://web:3000`) by a small streaming proxy in `_Front`. So the CLI's `SUPERLITE_CLOUD_URL`, Caddy and the cookie origin don't change.
+
+Next.js renders on the server: its middleware and server components read the `sid` cookie and call `SLCLOUD_INTERNAL_URL/web/api/me` server-to-server, redirecting to `/signin` before any page HTML is sent. The browser calls `/web/api/*` and the SSE streams on the same origin, straight to Python.
+
+```text
+browser ──► :8787 Python _Front ──┬─► /api/*, /mcp, /web/api/* (JSON + SSE)   Python
+                                  └─► /, /signin, /runs…, /_next/*  ──proxy──► web:3000 Next.js
+                                                                               │ SSR: GET /web/api/me
+                                                                               └──► server:8787 (internal)
+```
+
+## Screens (sketch)
+
+These are rough layouts. The prototype decides nav placement, density and colors.
+
+**Sign-in** `/signin` and **register** `/register?code=…`
+
+```text
++------------------------------------------+  +------------------------------------------+
+|             (logo) superlite cloud       |  |             (logo) superlite cloud       |
+|                                          |  |   You're invited as  chris               |
+|   Handle    [ chris                 ]    |  |   Email              chris@example.com   |
+|   Password  [ ••••••••••••          ]    |  |   Password  [ ••••••••••••          ]    |
+|                                          |  |             at least 12 characters       |
+|   ( Sign in )                            |  |   ( Create account )                     |
+|                                          |  |                                          |
+|   ! Wrong handle or password             |  |   ! Invite expired or already used       |
++------------------------------------------+  +------------------------------------------+
+```
+
+**App shell + runs dashboard** `/runs`: the landing page after sign-in
+
+```text
++--------------------------------------------------------------------------------------+
+| (logo) superlite cloud    Runs   Tokens   Members*   Setup            chris v [Sign out]|
++--------------------------------------------------------------------------------------+
+|  Runs                                                               ● live           |
+|  [ Team (7) ] [ Mine (2) ] [ Shared (1) ]                      Filter: [ all statuses v ]       |
+|  +--------------+--------+-----------------+-----------+---------------------+-------+
+|  | Run          | Owner  | Repo            | Status    | Doing               | Upd.  |
+|  +--------------+--------+-----------------+-----------+---------------------+-------+
+|  | login_fix    | chris  | iha2/superlite  | (running) | T3 tests: pytest -q | 4s    |
+|  | docs_site    | pat    | iha2/sl-cloud   | (waiting) | plan ready          | 1m    |
+|  | cache_bug    | sam    | iha2/superlite  | (queued)  | -                   | 2m    |
+|  | csv_export   | chris  | iha2/sl-cloud   | (done)    | branch pushed       | 1h    |
+|  | flaky_ci     | pat    | iha2/superlite  | (failed)  | tests timed out     | 3h    |
+|  +--------------+--------+-----------------+-----------+---------------------+-------+
+|  Rows open the run. Status badges update live; new runs appear at the top.           |
++--------------------------------------------------------------------------------------+
+  * Members shows only for admins.
+```
+
+**Your own run** `/runs/login_fix` (or any run, for an admin)
+
+```text
++--------------------------------------------------------------------------------------+
+| (logo) superlite cloud    Runs   Tokens   Members*   Setup            chris v [Sign out]|
++--------------------------------------------------------------------------------------+
+|  < Runs   login_fix   (waiting: plan)          iha2/superlite · claude · human orch. |
+|                                                          [ Approve ]   [ Cancel ]    |
+|  +----------------------------- Plan ---------------------------------------------+  |
+|  | docs/plans/2026-12-11-login-fix.review.md  (3 tasks, est. 9 min)        [open]  |  |
+|  +---------------------------------------------------------------------------------+  |
+|  +----------------------------- Live feed (● streaming) --------------------------+  |
+|  | 10:42:01  status   queued -> running                                          |  |
+|  | 10:42:07  T1 tool  Read src/slcloud/webauth.py                                |  |
+|  | 10:42:15  T1 text  The redirect drops the next= param when ...                |  |
+|  | 10:43:02  nudge    chris: run the tests first                                 |  |
+|  | 10:43:40  status   running -> waiting (plan)                                  |  |
+|  +---------------------------------------------------------------------------------+  |
+|  Nudge  [ type a nudge while you watch...                              ] ( Send )    |
+|                                                                                      |
+|  When waiting on a question, the box becomes:                                         |
+|  Answer [ Which DB, sqlite or postgres? -> sqlite                      ] ( Answer )  |
+|  When done:  Result  git fetch origin superlite/sessions/login-fix          [copy]   |
+|                                                                                      |
+|  +----------------------------- Sharing (owner and admins) -----------------------+  |
+|  | pat    [ edit v ]  [ Remove ]                                                  |  |
+|  | sam    [ view v ]  [ Remove ]                                                  |  |
+|  | Add  [ handle      ]  [ view v ]  ( Share )                                    |  |
+|  +---------------------------------------------------------------------------------+  |
++--------------------------------------------------------------------------------------+
+```
+
+**A run shared with you as view** looks like your own run, without the nudge, approve, answer and cancel controls or the Sharing panel. **Edit** adds the controls back, but not Sharing.
+
+**A teammate's run that isn't shared with you** `/runs/docs_site`: summary only, with no actions
+
+```text
++--------------------------------------------------------------------------------------+
+|  < Runs   docs_site   (waiting)                      owner pat · iha2/sl-cloud       |
+|  +---------------------------------------------------------------------------------+  |
+|  | Status    waiting (plan)          Agent    claude                               |  |
+|  | Step      plan ready              Started  10:31  ·  Updated 10:40              |  |
+|  +---------------------------------------------------------------------------------+  |
+|  Only pat, people pat shares it with, or an admin can see this run's prompt, plan and feed.                       |
++--------------------------------------------------------------------------------------+
+```
+
+**Tokens** `/tokens`
+
+```text
++--------------------------------------------------------------------------------------+
+|  Tokens                                                                              |
+|  Name [ laptop                         ]  ( Create token )                           |
+|  +-- New token: shown once, copy it now --------------------------------- [copy] --+ |
+|  | SUPERLITE_CLOUD_URL=https://cloud.example.com                                    | |
+|  | SUPERLITE_CLOUD_TOKEN=slc_4f9c...e21a                                            | |
+|  +----------------------------------------------------------------------------------+ |
+|  +------------+---------------------+---------------------+-------------+            |
+|  | Name       | Created             | Last used           |             |            |
+|  +------------+---------------------+---------------------+-------------+            |
+|  | laptop     | 2026-12-11 10:50    | never               | [ Revoke ]  |            |
+|  | ci         | 2026-11-30 09:12    | 2026-12-11 10:41    | [ Revoke ]  |            |
+|  +------------+---------------------+---------------------+-------------+            |
++--------------------------------------------------------------------------------------+
+```
+
+**Members** `/members` (admins only)
+
+```text
++--------------------------------------------------------------------------------------+
+|  Members                                         Invite  [ handle ] ( Create invite ) |
+|  +-- Invite link: send it to them (valid 7 days) ------------------------ [copy] --+ |
+|  | https://cloud.example.com/register?code=Qm9...                                   | |
+|  +----------------------------------------------------------------------------------+ |
+|  +--------+--------------------+--------+----------+--------------+                  |
+|  | Handle | Email              | Role   | State    |              |                  |
+|  +--------+--------------------+--------+----------+--------------+                  |
+|  | chris  | chris@example.com  | admin  | active   |              |                  |
+|  | pat    | pat@example.com    | member | active   | [ Lock ]     |                  |
+|  | sam    | sam@example.com    | member | locked   |              |                  |
+|  +--------+--------------------+--------+----------+--------------+                  |
++--------------------------------------------------------------------------------------+
+```
+
+**Setup** `/setup`
+
+```text
++--------------------------------------------------------------------------------------+
+|  Setup                                                                               |
+|  Agents                         Provider keys (admins can save)                      |
+|  +--------+---------+-------+   +-----------+------------+----------------------+    |
+|  | claude | 2.4.1   | ( ok )|   | anthropic | ****a1b2   | [ new key  ] (Save)  |    |
+|  | codex  | 0.9.0   | ( ok )|   | openai    | not set    | [ new key  ] (Save)  |    |
+|  | gemini | missing | (  - )|   +-----------+------------+----------------------+    |
+|  +--------+---------+-------+                                                        |
+|  Connect your terminal                                                               |
+|  [ claude v ]   superlite-cli cloud login --url https://cloud.example.com   [copy]   |
++--------------------------------------------------------------------------------------+
+```
+
+## Acceptance checks
+
+1. Open the live URL with no session: you land on `/signin`. Sign in: you land on `/runs`.
+2. `/runs`, **Mine** tab: only your runs. **Team** tab: every run in the workspace with its owner's handle. This works for a plain member, not just an admin.
+3. Start a cloud run from your terminal. It appears on `/runs` within about 2 seconds without a reload, and its status badge changes as it moves (queued, running, waiting, done). The page keeps one stream open the whole time.
+4. Open one of your runs: the live feed shows events as they arrive, and the stream stays open through `waiting` until the run is done, failed or cancelled. Type a nudge in the box under the feed: it appears in the feed as a nudge event. Open a teammate's run: you see status and summary, but not their prompt, plan or event feed, and no action controls.
+4a. On your own human-orchestrated run waiting on a plan, press **Approve**: it moves to queued and then running. On a question, type an answer and send it. Press **Cancel** on a live run: it ends as cancelled. A teammate (not an admin) gets a 404 from these endpoints.
+5. `/tokens`: create a token, see `SUPERLITE_CLOUD_URL=` and `SUPERLITE_CLOUD_TOKEN=slc_…` once; reload, and the token value is gone; revoke it.
+6. As an admin, `/members`: lock a member and create an invite; the invite link opens `/register?code=…`, and registering lands on `/runs`.
+7. `/setup`: agents and masked keys show; saving a key works as an admin.
+8. Sign out from any page returns to `/signin`, and `/runs` then sends you to sign-in.
+9. `superlite-cli cloud` commands and MCP runs work exactly as before (`/superlite:runs`, `/superlite:watch`).
+10. Everything renders in the Astryx theme, in light and dark mode.
+
+4b. **Sharing.** On your run, share it with pat as **view**. Pat sees it under **Shared with me**, with full detail and the live feed but no controls; pat's nudge, approve and cancel return 404 or 403. Change pat to **edit**: pat can now nudge, approve and cancel, from the web and from pat's terminal (`/superlite:watch chris/login_fix`, then a nudge). Pat cannot see Sharing, re-share or give the run. Remove pat: the run drops back to a summary for pat, and pat's open live feed closes within about 2 seconds. Give the run to sam: the existing shares are cleared.
+
+## Code map
+
+**How it is stood up.** `src/slcloud/app.py:64-92` `build()` makes two FastAPI apps behind the `_Front` ASGI dispatcher (`app.py:47-61`):
+- `web` handles cookie sessions. It gets only the exact paths `WEB_EXACT={/signin,/register,/signout,/setup,/members,/invites}` and the trees `WEB_TREES=("/tokens","/members")` (`app.py:42-43`).
+- `api` handles everything else behind `BearerMiddleware`. It holds `api.py`, `stream.py`, `files_api.py`, the setup JSON routes and `/mcp` mounted at `/`.
+
+So the new paths must be added to `_Front`, or they get a 401: `/web/api/*` goes to the web app, and the page paths plus `/_next/*` go to the new Next.js proxy. FastAPI 0.163 / Starlette 1.10, Python ≥3.12, built by hatchling (`packages=["src/slcloud"]`; it follows `.gitignore`, which ignores `dist/` and `build/`).
+
+**Touched files and their seams**
+- `webauth.py`: the sign-in, register and sign-out HTML and form handlers (urlencoded only). Keep the crypto, rate limit and Origin logic in `accounts.py` and call it from the JSON handlers.
+- `tokens_page.py`: tokens, members and invites, HTML only. Becomes JSON.
+- `setup.py` + `static/setup.html`: the setup JSON already exists under `/api/*`, bearer only; today the page pastes a token into sessionStorage. Its GET page moves into Next.js.
+- `runs.py:37-52` `get_run`: the single read/write gate (owner or admin), used by `api.py` (get, events, respond, cancel, bundle, give, attach), `stream.py` (SSE, nudge), `files_api.py` and `mcp_server.py`. It gains a level, `get_run(store, who, ref, need="view"|"edit"|"owner")`, and each call site states its need: reads are `view`; respond, cancel, nudge, attach and the file edits are `edit`; give and sharing are `owner`. An owner or admin passes every level. A `run_shares(task, member, level)` table is added by a migration in `store.py`. The `get_run` default stays owner-or-admin, so a missed call site fails closed. `live_runs` (125-146) is the safe-summary shape. Owner is a member id (`m_…`); there is no handle mapping in `PUBLIC`.
+- `stream.py:70-101`: SSE `GET /api/runs/{ref}/events` (bearer). The web needs a cookie-session twin, reusing the generator.
+- `app.py` routing, plus a new `webproxy.py` (an httpx streaming reverse proxy to `SLCLOUD_WEB_URL`; httpx is already a dependency); `config.py` (`SLCLOUD_WEB_URL`, `SLCLOUD_INTERNAL_URL`); `compose.yaml` (`web` service; the server depends on it) and the new `Dockerfile.web`; `tests/test_packaging.py` (the required services and pinned ARGs now include `web`); `.dockerignore` (add `web/node_modules`, `web/.next`, `docs-site`); `.github/workflows/tests.yml` (a node job: `npm ci`, lint, typecheck, `next build`, and build `Dockerfile.web`); the Podman `compose.override.yaml` needs `label=disable` for `web`. The Python image stays Node-free.
+
+**Tests that change** (they assert HTML today):
+- `tests/test_webauth.py`
+- `tests/test_tokens_page.py`
+- `tests/test_setup.py`: `"<html"` and the `textContent` checks
+- `tests/regression/test_final_front.py`: the exact path lists, cookie never opens bearer routes, bearer never opens cookie pages. Both rules are kept; the path lists grow.
+
+**Interfaces that must not change (FROZEN)**
+- `/api/tasks` (your own list) still returns only your own runs. Shared runs are reached by ref (`handle/name` or id), not listed there.
+- Every `/api/*` route, query string and JSON shape (`PUBLIC` keys, `{"error":…}`, 404 for runs you may not see).
+- `GET /api/tasks?all=1` stays admin-only.
+- The SSE frame format.
+- `/api/me` and `/api/status`, and the order in which notices are marked seen.
+- `/mcp` and its tool names; bearer auth and its 401 body.
+- `SUPERLITE_CLOUD_URL` / `SUPERLITE_CLOUD_TOKEN`.
+- `/register?code=`; `slcloud init` output; `app.build()` returning `_Front` with `.state.store`.
+- The cookie `sid` (HttpOnly, SameSite=Strict, 12h); scrypt hashing; the 5-miss lockout; the Origin check on every write.
+
+**Conventions.** Short module docstrings; versions pinned everywhere (`test_packaging.py` rejects `latest`; CI actions pinned by SHA); `Cache-Control: no-store` on web pages; there is no `tests/conftest.py` (each test builds `TestClient(slapp.build(settings))`); the fast run is `.venv/bin/python -m pytest -q -m "not slow"`.
+
+**UI component set.** None in the repo today: the pages are inline HTML strings. **Astryx** becomes the set (Table, Badge/StatusDot, TabList/Tabs, TopNav/SideNav, App Shell, TextInput, Field, FormLayout, Button, Dialog, Banner, Toast, Theme). Brand accents come from `docs-site/src/styles/custom.css` (indigo `#6366f1`, teal `#2dd4bf`, violet `#c084fc`) and the logo from `assets/superlite-cloud-logo.svg`. Astryx has no login component, so sign-in is composed from Field, TextInput and Button.
+
+## Decisions
+
+- Decided: the Team view shows teammates' runs as a summary only (name, owner handle, repo, agent, status, step and doing, times). Full detail, feed and actions are for the owner or an admin. `get_run` stays the gate for detail; `GET /api/tasks?all=1` stays admin-only (FROZEN).
+- Decided: approve, respond (question answer), cancel and a free-text nudge box under the live feed on your own runs. They reuse the engine functions behind the existing `/api` routes, under cookie auth with the Origin check.
+- Decided: the list goes live over the existing SSE generator (`stream.sse_lines`), extended to the workspace with `status` events only. That stream never closes on its own; it closes only on disconnect or when the member is locked. The per-run stream keeps its rule: it is open through `waiting` and closes only on done, failed or cancelled, which is set together with the hand-back result (`worker.py:400`).
+- Decided: every page is rebuilt (sign-in, register, runs, tokens, members, setup). The URLs stay; `/` is the entry.
+- Decided: sharing is per run, at view or edit, set by the owner or an admin, and it works everywhere through the single run gate. Shared members never give, re-share or see the Sharing panel.
+- Ruling: giving a run clears its shares (because the new owner decides who sees their run; cost if wrong: re-sharing after a give).
+- Ruling: the per-run stream re-checks access every second (`alive()`), so removing a share closes an open feed. Shares are workspace-only: a handle outside the workspace gets a 404.
+- Ruling: web data goes through a session JSON layer under `/web/api/*` rather than cookie auth on `/api/*` (because the regression tests require that cookies never open bearer routes, and external clients stay untouched; cost if wrong: a few duplicated read routes).
+- Ruling: the HTML form handlers are removed and their tests are rewritten against JSON (because Next.js replaces them and nothing external posts those forms; `/register?code=` stays a page URL).
+- Decided: Next.js runs as its own server (SSR, middleware), not as a static export.
+- Ruling: Python stays the front door and proxies pages to Next.js, rather than Next.js proxying `/api` and `/mcp` (because SSE and MCP streaming, the CLI URL, Caddy and the frozen interfaces stay untouched, and SSE never takes a Node hop; cost if wrong: one extra internal hop per page load).
+- Ruling: if the Next.js service is down, page paths return a plain 502 "web app unavailable" while `/api` and `/mcp` keep working. In dev, `npm run dev` runs on :3000 with `SLCLOUD_WEB_URL=http://localhost:3000`.
+- Assumption: desktop first; Astryx's responsive layout covers mobile reasonably, with no mobile-specific work.
+- Prototype decides: nav layout (top or side), the table density, and the colors of the theme in light and dark mode.
+
+## Prototype scope
+
+Level **L1**. A sandbox with the `web/` Next.js app run by `next dev`. Next.js route handlers in the sandbox only (dropped at integration) serve fake `/web/api/*` JSON and fake SSE (a fixed set of runs whose statuses advance over time, and a fake event feed). It has every screen: sign-in, register, runs (Team/Mine, live over a fake workspace SSE), run detail (fake per-run SSE feed, nudge box, approve, answer and cancel, the Sharing panel and a Shared with me tab, all against fake endpoints), tokens, members, setup. It uses the real Astryx theme. There is no real auth, database or worker. The prototype's purpose is look and flow.
+
+## Integration outline
+
+0. `store.py` + `runs.py`: the `run_shares` migration; `get_run(..., need=)`; `share`, `unshare` and `shares_of`; `give` clears shares; then every existing call site in `api.py`, `stream.py`, `files_api.py` and `mcp_server.py` states its need (sequential: the migration comes first). Tests: view or edit allowed and denied on each route, and the admin-only `?all=1` unchanged.
+1. `runs.py`: `team_runs(store, who, scope)` (scope `team|mine|shared`) (same-workspace safe summary with owner handles) and `view_run` (full detail for the owner or an admin, summary for others). `stream.py`: a workspace status-only variant of `sse_lines` plus a cookie twin of the per-run stream and of nudge.
+2. `web_api.py`: the session JSON router `/web/api/*`: me, signin, register, signout, tokens, members, invites, runs (`?scope=team|mine`), the run, approve/respond, cancel, nudge, and the two SSE streams; plus setup proxies that reuse `setup.py`'s functions. Origin check on writes.
+3. `app.py` + `webproxy.py` + `config.py`: routing (`/web/api/*` to the web app; page paths and `/_next/*` to the streaming proxy), security headers (no-store, X-Frame-Options, a CSP set by Next.js), the 502 fallback, and the removal of the HTML handlers from `webauth.py`, `tokens_page.py` and `setup.py`.
+4. `web/`: the Next.js app ported from the prototype (pages, layout and nav, middleware auth redirect, server-side `me` fetch, client API and SSE hooks), without the prototype's fake route handlers.
+5. Packaging: `Dockerfile.web` (standalone output, non-root, pinned Node), the compose `web` service, `.dockerignore`, `test_packaging.py`, and the CI node job.
+6. Tests: rewrite the four HTML test files against the JSON endpoints and the page routing; add tests for `team_runs` and `view_run` and the web SSE; a proxy test against a fake upstream (streaming, headers, 502 when it is down, no forwarding of `/api` or `/mcp`); and a seam check that runs the real Next.js build behind `_Front` (slow) and keeps bearer and cookie separate.
+7. README: the web app section.
