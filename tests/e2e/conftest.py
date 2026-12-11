@@ -21,9 +21,30 @@ SHOTS = ROOT / ".superlite" / "e2e" / "real"
 FAKE_KEY = "sk-test-0123456789wxyzabcd"  # fake: never a real provider key
 PASSWORD = "correct-horse-battery"
 REPO_URL = "https://git.example.test/acme/demo"
-PY_SERVER = ("import os, uvicorn; from slcloud import app; from slcloud.config import load_settings; "
-             "uvicorn.run(app.build(load_settings(dict(os.environ))), host='127.0.0.1', port=int(os.environ['E2E_PORT']), "
-             "log_level='warning')")
+PY_SERVER = f"""
+import os, subprocess, uvicorn
+from functools import partial
+from slcloud import app, keytest, repos, setup
+from slcloud.config import load_settings
+original_test_key = keytest.test_key
+def test_key(provider, key):
+    return (True, "works") if key == {FAKE_KEY!r} else original_test_key(provider, key)
+keytest.test_key = test_key
+setup.make_router = partial(setup.make_router, test_key=test_key)
+original_repo_check = repos.check
+def check_repo(url):
+    if repos.canonical(url) != {REPO_URL!r}:
+        return original_repo_check(url)
+    result = subprocess.run(["git", "ls-remote", "--symref", "--", os.environ["E2E_GIT_REPO"], "HEAD"],
+                            capture_output=True, text=True, timeout=20)
+    branch = next((line.split()[1].removeprefix("refs/heads/") for line in result.stdout.splitlines()
+                   if line.startswith("ref: refs/heads/") and line.endswith("\\tHEAD")), None)
+    return {{"read": result.returncode == 0, "push": None, "default_branch": branch,
+            "error": None if result.returncode == 0 else "cannot read the repository"}}
+repos.check = check_repo
+uvicorn.run(app.build(load_settings(dict(os.environ))), host="127.0.0.1",
+            port=int(os.environ["E2E_PORT"]), log_level="warning")
+"""
 
 
 def _free_port() -> int:
@@ -63,7 +84,8 @@ class Stack:
             "SLCLOUD_URL": self.url,
             "SLCLOUD_WEB_URL": f"http://127.0.0.1:{self.web_port}",
             "E2E_PORT": str(self.py_port),
-            # repo checks read a local clone through a rewrite, so no network is needed
+            "E2E_GIT_REPO": str(git_repo),
+            # Worker clones use a local rewrite; checks are faked in the test server above.
             "GIT_CONFIG_COUNT": "1",
             "GIT_CONFIG_KEY_0": f"url.file://{git_repo}.insteadOf",
             "GIT_CONFIG_VALUE_0": REPO_URL,

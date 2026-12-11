@@ -54,6 +54,21 @@ beforeEach(() => {
 });
 
 describe("tokens", () => {
+  it("retains the name on failure and clears the error after success", async () => {
+    m.tokens.mockResolvedValue([]);
+    m.createToken.mockResolvedValueOnce({ error: "token denied" }).mockResolvedValueOnce({ env });
+    render(wrap(<Tokens />));
+    const input = await screen.findByLabelText(/token name/i) as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "laptop" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create token" }));
+    expect(await screen.findByText("token denied")).toBeTruthy();
+    expect(input.value).toBe("laptop");
+    fireEvent.click(screen.getByRole("button", { name: "Create token" }));
+    expect(await screen.findByText(/SUPERLITE_CLOUD_TOKEN/)).toBeTruthy();
+    expect(input.value).toBe("");
+    expect(screen.queryByText("token denied")).toBeNull();
+  });
+
   it("token_once", async () => {
     m.tokens.mockResolvedValue([tk]);
     m.createToken.mockResolvedValue({ token: "slc_4f9c", env });
@@ -106,6 +121,22 @@ describe("tokens", () => {
 
 describe("members", () => {
   const mem = { id: "m_1", handle: "pat", email: "pat@example.com", role: "member", locked: false };
+
+  it("retains the invite handle on failure and clears the error on success", async () => {
+    m.members.mockResolvedValue([]);
+    m.createInvite.mockResolvedValueOnce({ error: "handle taken" }).mockResolvedValueOnce({ url: "/register?code=ok" });
+    render(wrap(<Members />));
+    const input = await screen.findByLabelText(/invite handle/i) as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "dana" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create invite" }));
+    expect(await screen.findByText("handle taken")).toBeTruthy();
+    expect(input.value).toBe("dana");
+    expect(screen.queryByText(/undefined/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Create invite" }));
+    expect(await screen.findByText(`${window.location.origin}/register?code=ok`)).toBeTruthy();
+    expect(input.value).toBe("");
+    expect(screen.queryByText("handle taken")).toBeNull();
+  });
 
   it("members_lock_invite", async () => {
     m.members.mockResolvedValue([mem]);

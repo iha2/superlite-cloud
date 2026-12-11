@@ -89,15 +89,18 @@ def fake_runs(monkeypatch):
     return f
 
 
-def client(role="admin", store=None, member="m1", engine=None):
+def client(role="admin", store=None, member="m1", engine=None, submitter=False):
     store = store or Store(":memory:")
+    if submitter:
+        store.exec("INSERT INTO members(id,workspace,handle,email,role) VALUES(?,?,?,?,?)",
+                   (member, "w1", member, f"{member}@example.com", role))
     s = Settings("/d", "/d/x.db", "/d/work", "k")
     who = lambda: SimpleNamespace(workspace="w1", role=role, member=member)
     return TestClient(create_app(s, store, engine or FakeEngine(), who)), store
 
 
 def test_health_and_task_routes():
-    c, _ = client()
+    c, _ = client(submitter=True)
     assert c.get("/api/health").json() == {"ok": True}
     r = c.post("/api/tasks", json={"repo": "r", "prompt": "p"})
     assert r.status_code == 200 and r.json()["status"] == "queued"
@@ -111,7 +114,7 @@ def test_health_and_task_routes():
 
 def test_submit_orchestrator_human():
     eng = FakeEngine()
-    c, _ = client(engine=eng)
+    c, _ = client(engine=eng, submitter=True)
     r = c.post("/api/tasks", json={"repo": "r", "prompt": "fix the login bug", "orchestrator": "human"})
     assert r.status_code == 200 and r.json()["orchestrator"] == "human"
     assert eng.submitted[-1]["orchestrator"] == "human"
@@ -121,7 +124,7 @@ def test_submit_orchestrator_human():
 
 def test_submit_orchestrator_rejected():
     eng = FakeEngine()
-    c, _ = client(engine=eng)
+    c, _ = client(engine=eng, submitter=True)
     r = c.post("/api/tasks", json={"repo": "r", "prompt": "p", "orchestrator": "robot"})
     assert r.status_code == 400 and eng.submitted == []
 
@@ -195,7 +198,7 @@ def test_give_unknown_member_404(monkeypatch):
 
 def test_body_owner_ignored():
     eng = FakeEngine()
-    c, _ = client("member", engine=eng)
+    c, _ = client("member", engine=eng, submitter=True)
     r = c.post("/api/tasks", json={"repo": "r", "prompt": "p", "owner": "m_other"})
     assert r.json()["owner"] == "m1" and eng.submitted[0]["owner"] == "m1"
 
@@ -328,6 +331,6 @@ def test_submit_value_error_is_400():
         def submit(self, *a, **k):
             raise ValueError("name must be 1-3 words of a-z0-9 joined by _")
 
-    c, _ = client(engine=Bad())
+    c, _ = client(engine=Bad(), submitter=True)
     r = c.post("/api/tasks", json={"repo": "r", "prompt": "p", "name": "Login Fix"})
     assert r.status_code == 400 and "name must be" in r.json()["error"]

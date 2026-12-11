@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import time
-from typing import Callable, Iterator
+from typing import AsyncIterator, Callable, Iterator
 
+import anyio
 from fastapi import APIRouter, Body, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
@@ -28,10 +29,10 @@ TERMINAL = ("done", "failed", "cancelled")
 
 
 def sse_lines(engine, task_id: str, after: int, alive: Callable[[], bool],
-              sleep: Callable[[float], None], keepalive_s: float = 15.0,
+              sleep: Callable[[float], None] | None, keepalive_s: float = 15.0,
               clock: Callable[[], float] = time.monotonic,
               run: str | None = None,
-              finished: Callable[[], bool] | None = None) -> Iterator[str]:
+              finished: Callable[[], bool] | None = None) -> Iterator[str | None]:
     """Yield SSE frames for events after `after` until alive() is False, or until the run is
     terminal (done, failed, cancelled) and its remaining events are flushed."""
     last = after
@@ -58,7 +59,44 @@ def sse_lines(engine, task_id: str, after: int, alive: Callable[[], bool],
         if not alive():
             return
         if not ending:
-            sleep(1.0)
+            if sleep is None:
+                yield None
+            else:
+                sleep(1.0)
+
+
+async def _async_lines(lines, alive) -> AsyncIterator[str]:
+    """Run one finite generator step at a time; never hold a worker while idle."""
+    end = object()
+
+    def step():
+        frame = next(lines, end)
+        if frame is not end and frame is not None and not alive():
+            return end
+        return frame
+
+    try:
+        while True:
+            frame = await anyio.to_thread.run_sync(step)
+            if frame is end:
+                return
+            if frame is None:
+                await anyio.sleep(1.0)
+            else:
+                yield frame
+    finally:
+        close = getattr(lines, "close", None)
+        if close is not None:
+            close()
+
+
+def async_sse_lines(engine, task_id: str, after: int, alive: Callable[[], bool],
+                    keepalive_s: float = 15.0, clock: Callable[[], float] = time.monotonic,
+                    run: str | None = None,
+                    finished: Callable[[], bool] | None = None) -> AsyncIterator[str]:
+    lines = sse_lines(engine, task_id, after, alive, None, keepalive_s=keepalive_s,
+                      clock=clock, run=run, finished=finished)
+    return _async_lines(lines, alive)
 
 
 def _nf() -> JSONResponse:
@@ -67,10 +105,23 @@ def _nf() -> JSONResponse:
 
 def _member_ok(store, member: str) -> bool:
     rows = store.query(
-        "SELECT m.locked FROM members m WHERE m.id=? AND "
+        "SELECT m.locked, m.removed FROM members m WHERE m.id=? AND "
         "NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.id=m.workspace AND w.deleted_at IS NOT NULL)", (member,))
     # a locked or removed member's open stream closes, and so does one whose workspace was soft-deleted
-    return bool(rows) and not rows[0]["locked"]
+    return bool(rows) and not rows[0]["locked"] and not rows[0]["removed"]
+
+
+def _current_who(store, who):
+    from .auth import Principal
+
+    rows = store.query(
+        "SELECT m.workspace, m.role, m.locked, m.removed FROM members m WHERE m.id=? AND "
+        "NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.id=m.workspace AND w.deleted_at IS NOT NULL)",
+        (who.member,))
+    if not rows or rows[0]["locked"] or rows[0]["removed"] or rows[0]["workspace"] != who.workspace:
+        return None
+    role = "admin" if who.role == rows[0]["role"] == "admin" else "member"
+    return Principal(who.workspace, role, who.member, getattr(who, "handle", ""))
 
 
 def run_stream(engine, store, who, ref: str, after: int):
@@ -83,10 +134,11 @@ def run_stream(engine, store, who, ref: str, after: int):
     tid = task.id  # pin: a later rename or give must not retarget the access and alive checks
 
     def alive() -> bool:
-        if not _member_ok(store, who.member):
+        current = _current_who(store, who)
+        if current is None:
             return False
         try:
-            _get_run(store, who, tid, need="view")
+            _get_run(store, current, tid, need="view")
             return True
         except NotFound:
             return False
@@ -97,7 +149,7 @@ def run_stream(engine, store, who, ref: str, after: int):
         except NotFound:
             return True
 
-    gen = sse_lines(engine, tid, after, alive, time.sleep, run=task.name, finished=finished)
+    gen = async_sse_lines(engine, tid, after, alive, run=task.name, finished=finished)
     return StreamingResponse(gen, media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
 
 
@@ -111,7 +163,7 @@ def _handle(store, member: str | None, cache: dict) -> str | None:
 
 
 def _workspace_lines(store, who, after: int, alive, sleep, keepalive_s: float = 15.0,
-                     clock=time.monotonic) -> Iterator[str]:
+                     clock=time.monotonic) -> Iterator[str | None]:
     last, quiet, handles = after, clock(), {}
     while alive():
         rows = store.query(
@@ -134,12 +186,18 @@ def _workspace_lines(store, who, after: int, alive, sleep, keepalive_s: float = 
             quiet = clock()
         if not alive():
             return
-        sleep(1.0)
+        if sleep is None:
+            yield None
+        else:
+            sleep(1.0)
 
 
-def workspace_stream(engine, store, who, after: int):
+def workspace_stream(engine, store, who, after: int | None):
     """SSE of status changes for every run in the caller's workspace; never closes by itself."""
-    gen = _workspace_lines(store, who, after, lambda: _member_ok(store, who.member), time.sleep)
+    if after is None:
+        after = store.query("SELECT COALESCE(MAX(id), 0) AS id FROM events")[0]["id"]
+    alive = lambda: _current_who(store, who) is not None
+    gen = _async_lines(_workspace_lines(store, who, after, alive, None), alive)
     return StreamingResponse(gen, media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
 
 

@@ -479,8 +479,10 @@ def _run_task(task, deps: Deps, run_dir: str, box: dict | None = None):
 def _cleanup(deps: Deps) -> None:
     try:
         st, eng = deps.settings, deps.engine
-        rows = eng.store.query(
-            "SELECT workspace, repo FROM tasks WHERE status NOT IN ('done','failed','cancelled')")
+        # A run can outlive its worker checkout: Files, Diff and Bundle still resolve commits in
+        # the shared cache after the run is done. Keep caches while any run row can reference them;
+        # deleting a run or purging its workspace releases that retention.
+        rows = eng.store.query("SELECT workspace, repo FROM tasks WHERE repo IS NOT NULL AND repo!=''")
         in_use = {repocache.cache_for(st.data_dir, r["workspace"], r["repo"]).path for r in rows}
         repocache.cleanup(st.data_dir, in_use, deps.clock())
     except Exception:  # noqa: BLE001 - housekeeping only

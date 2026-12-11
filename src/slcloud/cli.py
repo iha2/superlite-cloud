@@ -7,12 +7,13 @@ import os
 import socket
 import sys
 import time
+from datetime import datetime, timezone
 
 from slcloud import learning
 from slcloud.connect import AGENTS, connect_command
 from slcloud.errors import HandleTaken, Rejected
 
-USAGE = ("usage: slcloud init [name] --member H|token create <ws> <role> --member H [--email E]|member list|rename|email|role"
+USAGE = ("usage: slcloud init [name] --member H|operator bootstrap <handle>|token create <ws> <role> --member H [--email E]|member list|rename|email|role"
          "|invite H [--email E]|backup FILE|restore FILE|key set <provider>|connect <agent>|sync|serve|worker")
 
 
@@ -155,12 +156,56 @@ def _workspace(store, ref: str | None) -> str | None:
     return rows[0]["id"] if len(rows) == 1 else None
 
 
+def _operator_bootstrap(store, handle: str) -> bool:
+    """Bootstrap one eligible existing admin, atomically with invite invalidation and audit."""
+    with store._lock:
+        db = store._db
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            if db.execute("SELECT 1 FROM operators LIMIT 1").fetchone():
+                db.rollback()
+                return False
+            member = db.execute(
+                "SELECT m.id FROM members m JOIN workspaces w ON w.id=m.workspace "
+                "WHERE m.handle=? AND m.role='admin' AND m.password IS NOT NULL AND m.password<>'' "
+                "AND m.locked=0 AND COALESCE(m.removed,0)=0 AND w.deleted_at IS NULL", (handle,)).fetchone()
+            if member is None:
+                db.rollback()
+                return False
+            mid = member["id"]
+            now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            db.execute("DELETE FROM invites WHERE member=?", (mid,))
+            db.execute("INSERT INTO operators(member,granted_by,at) VALUES(?,?,?)", (mid, mid, now))
+            db.execute("INSERT INTO audit(at,actor,workspace,action,target,detail) VALUES(?,?,?,?,?,?)",
+                       (now, mid, None, "operator.bootstrap", mid, "local CLI"))
+            db.commit()
+            return True
+        except BaseException:
+            db.rollback()
+            raise
+
+
 def _admin(argv: list[str], env, out, err, server_running) -> int:
     from slcloud import accounts, app, auth, backup, members
     from slcloud.config import load_settings
     from slcloud.store import Store
 
     cmd, rest = argv[0], argv[1:]
+    if cmd == "operator":
+        if len(rest) != 2 or rest[0] != "bootstrap" or rest[1].startswith("--"):
+            return _usage(err)
+        if not os.path.isfile(_db_path(env)):
+            err.write("database not found\n")
+            return 2
+        store = Store(_db_path(env))
+        try:
+            if not _operator_bootstrap(store, rest[1]):
+                err.write("bootstrap refused: an operator exists or the member is not an active enrolled admin\n")
+                return 2
+        finally:
+            store._db.close()
+        out.write("operator bootstrapped\n")
+        return 0
     if cmd == "backup" or cmd == "restore":
         if len(rest) != 1:
             return _usage(err)
@@ -312,7 +357,7 @@ def main(argv=None, *, http=None, env=None, stdin=None, out=None, err=None, serv
             return _sync(env, http, out, err)
         if cmd == "key" and len(argv) == 3 and argv[1] == "set":
             return _key_set(argv[2], env, http, stdin, out, err)
-        if cmd in ("init", "member", "invite", "backup", "restore") or (cmd == "token" and argv[1:2] == ["create"]):
+        if cmd in ("init", "operator", "member", "invite", "backup", "restore") or (cmd == "token" and argv[1:2] == ["create"]):
             return _admin(argv, env, out, err, server_running or _port_open)
         if cmd in ("serve", "worker") and len(argv) == 1:
             return _server(argv, env, out)

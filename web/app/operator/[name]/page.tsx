@@ -54,6 +54,12 @@ function Drill({ ws }: { ws: string }) {
     const h = handle.trim();
     if (!h) return;
     const r = await opApi.invite(ws, h);
+    if (r.error || !r.url) {
+      setLink(null);
+      setError(r.error ?? "could not create invite");
+      return;
+    }
+    setError(null);
     setLink(`${window.location.origin}${r.url}`);
     setHandle("");
   }
@@ -137,7 +143,7 @@ function Drill({ ws }: { ws: string }) {
         </VStack>
       )}
       {tab === "runs" && (
-        <RunsTable runs={data.runs} hrefFor={(r) => `/operator/${encodeURIComponent(ws)}/runs/${encodeURIComponent(r.ref)}`} />
+        <RunsTable runs={data.runs} hrefFor={(r) => `/operator/${encodeURIComponent(ws)}/runs/${encodeURIComponent(r.id)}`} />
       )}
       {tab === "audit" && (
         <Table

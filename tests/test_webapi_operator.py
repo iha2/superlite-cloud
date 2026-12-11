@@ -44,16 +44,12 @@ class FakeKeys:
         self._audit(by, "factory_token.remove", provider)
 
 
-class _Proc:
-    def __init__(self, rc, out=""):
-        self.returncode, self.stdout = rc, out
-
-
 def _offline(monkeypatch):
-    """No network and no subprocess: every token tests good, every agent reports version 1.0."""
+    """No network or subprocess: every token tests good and every agent reports version 1.0."""
     from slcloud import keytest
     monkeypatch.setattr(keytest, "test_key", lambda provider, key, **kw: (True, "works"))
-    monkeypatch.setattr(operator_routes, "_run", lambda argv, **kw: _Proc(0, f"{argv[0]} 1.0\n"))
+    monkeypatch.setattr(operator_routes, "_installed",
+                        lambda data_dir: {name: f"{name} 1.0" for name in ("claude", "codex", "gemini", "cursor")})
 
 
 @pytest.fixture

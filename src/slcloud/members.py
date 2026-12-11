@@ -7,7 +7,8 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
-from slcloud.errors import HandleTaken
+from slcloud.errors import HandleTaken, Rejected
+from slcloud import names
 
 if TYPE_CHECKING:
     from slcloud.store import Store
@@ -102,6 +103,12 @@ def set_email(store: Store, member_id: str, email: str) -> None:
         raise ValueError("email already in use") from e
 
 
+def require_email(store: Store, workspace: str, member_id: str) -> None:
+    rows = store.query("SELECT email FROM members WHERE id=? AND workspace=?", (member_id, workspace))
+    if not rows or not (rows[0]["email"] or "").strip():
+        raise Rejected("add your email in Settings first")
+
+
 def set_role(store: Store, member_id: str, role: str) -> None:
     _role(role)
     _get(store, member_id)
@@ -173,7 +180,13 @@ def remove(store: Store, member_id: str, by: str) -> None:
         heir = _heir(store, m, by)
         if _has_col(store, "tasks", "started_by"):
             store.exec("UPDATE tasks SET started_by=owner WHERE owner=? AND started_by IS NULL", (member_id,))
-        store.exec("UPDATE tasks SET owner=? WHERE owner=?", (heir, member_id))
+        for task in store.query("SELECT id,workspace,repo,name FROM tasks WHERE owner=? ORDER BY rowid", (member_id,)):
+            live = store.query(
+                "SELECT name FROM tasks WHERE workspace=? AND repo IS ? AND id<>? "
+                "AND status NOT IN ('done','failed','cancelled')",
+                (task["workspace"], task["repo"], task["id"]))
+            name = names.free_name(task["name"], {r["name"] for r in live})
+            store.exec("UPDATE tasks SET owner=?,name=? WHERE id=?", (heir, name, task["id"]))
         store.exec("DELETE FROM tokens WHERE member=?", (member_id,))
         store.exec("DELETE FROM web_sessions WHERE member=?", (member_id,))
         store.exec("DELETE FROM invites WHERE member=?", (member_id,))

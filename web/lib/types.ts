@@ -99,17 +99,17 @@ export type RunFile = { path: string; added: number; removed: number };
 export type Repo = {
   url: string;
   name: string;
-  default_branch: string;
+  default_branch: string | null;
   live_runs: number;
   last_run: string | null;
-  read: boolean;
-  push: boolean;
+  read: boolean | null;
+  push: boolean | null;
   error: string | null;
 };
 
 export type RepoCheck = {
   read: boolean;
-  push: boolean;
+  push: boolean | null;
   default_branch: string | null;
   error: string | null;
 };

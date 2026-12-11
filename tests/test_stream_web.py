@@ -73,14 +73,14 @@ def test_unshare_closes_feed(env, monkeypatch):
     runs.share(st, who["chris"], "login_fix", "pat", "view")
     ticks = []
 
-    def sleep(s):
+    async def sleep(s):
         ticks.append(1)
         if len(ticks) == 1:
             runs.unshare(st, who["chris"], "login_fix", "pat")
-    monkeypatch.setattr(stream.time, "sleep", sleep)
+    monkeypatch.setattr(stream.anyio, "sleep", sleep)
     resp = stream.run_stream(eng, st, who["pat"], "chris/login_fix", 10**9)
     assert frames(resp) == []
-    assert len(ticks) <= 2
+    assert len(ticks) == 1
 
 
 def test_workspace_status_only(env):

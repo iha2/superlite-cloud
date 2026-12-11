@@ -137,6 +137,30 @@ describe("operator console", () => {
 });
 
 describe("operator drill", () => {
+  it("retains a failed invite and clears the error after success", async () => {
+    o.invite.mockResolvedValueOnce({ error: "invite denied" }).mockResolvedValueOnce({ url: "/register?code=ok" });
+    render(wrap(<Drill />));
+    const input = await screen.findByLabelText(/invite handle/i) as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "sam" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create invite" }));
+    expect(await screen.findByText("invite denied")).toBeTruthy();
+    expect(input.value).toBe("sam");
+    expect(screen.queryByText(/undefined/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Create invite" }));
+    expect(await screen.findByText(`${window.location.origin}/register?code=ok`)).toBeTruthy();
+    expect(input.value).toBe("");
+    expect(screen.queryByText("invite denied")).toBeNull();
+  });
+
+  it("links operator runs by task id", async () => {
+    o.workspace.mockResolvedValue({ ...detail, runs: [
+      { id: "t_1", ref: "dana/duplicate", name: "duplicate", owner_handle: "dana", started_by: "dana", repo: "acme/web", status: "done", updated: new Date().toISOString() },
+    ] });
+    render(wrap(<Drill />));
+    fireEvent.click(await screen.findByRole("tab", { name: "Runs" }));
+    expect((await screen.findByRole("link", { name: "duplicate" })).getAttribute("href")).toBe("/operator/acme/runs/t_1");
+  });
+
   it("operator_drill", async () => {
     o.setRole.mockResolvedValue({});
     o.lock.mockResolvedValue({});

@@ -79,9 +79,9 @@ describe("runs dashboard", () => {
   });
 
   it("row_link", () => {
-    wrap(<RunsTable runs={data} />);
-    const a = screen.getByText("docs_site").closest("a")!;
-    expect(a.getAttribute("href")).toBe("/runs/pat%2Fdocs_site");
+    wrap(<RunsTable runs={[mk({ id: "t_1", name: "old" }), mk({ id: "t_2", name: "new" })]} />);
+    expect(screen.getByRole("link", { name: "old" }).getAttribute("href")).toBe("/runs/t_1");
+    expect(screen.getByRole("link", { name: "new" }).getAttribute("href")).toBe("/runs/t_2");
   });
 
   it("live_dot", async () => {

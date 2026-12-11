@@ -29,9 +29,9 @@ class HandBack:
 
 
 def author_env(name: str, email: str) -> dict[str, str]:
-    """GIT_AUTHOR_* for one person. A newline, NUL or `=` in either value is rejected."""
+    """GIT_AUTHOR_* for one person. Newlines and NULs are rejected."""
     for what, v in (("name", name), ("email", email)):
-        if not isinstance(v, str) or not v.strip() or any(c in v for c in "\n\r\x00="):
+        if not isinstance(v, str) or not v.strip() or any(c in v for c in "\n\r\x00"):
             raise Rejected(f"invalid author {what}")
     return {"GIT_AUTHOR_NAME": name.strip(), "GIT_AUTHOR_EMAIL": email.strip()}
 

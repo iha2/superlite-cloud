@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import os
+import ipaddress
 import re
+import select
+import socket
+import socketserver
 import subprocess
+import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 
-from . import gitops
 from .errors import NotFound, Rejected
 
 CHECK_TIMEOUT = 20  # seconds for one `git ls-remote`
@@ -73,13 +79,24 @@ def list_repos(store, workspace: str) -> list[dict]:
     return out
 
 
-def add_repo(store, workspace: str, url: str, by: str) -> dict:
+def add_repo(store, workspace: str, url: str, by: str, *, verify: bool = False) -> dict:
     u = canonical(url)
+    result = check(u) if verify else None
     with store._lock:
-        if not any(_key(r["url"]) == _key(u) for r in store.query("SELECT url FROM repos WHERE workspace=?", (workspace,))):
+        existing = next((r["url"] for r in store.query("SELECT url FROM repos WHERE workspace=?", (workspace,))
+                         if _key(r["url"]) == _key(u)), None)
+        if existing is None:
             name = u.rsplit("/", 1)[-1].rsplit(":", 1)[-1]
-            store.exec("INSERT INTO repos(workspace,url,name,added_by,checked_at) VALUES(?,?,?,?,?)",
-                       (workspace, u, name, by, datetime.now(timezone.utc).isoformat()))
+            store.exec("INSERT INTO repos(workspace,url,name,added_by,checked_at,default_branch,read_ok,push_ok,error) "
+                       "VALUES(?,?,?,?,?,?,?,?,?)",
+                       (workspace, u, name, by, datetime.now(timezone.utc).isoformat(),
+                        result["default_branch"] if result else None, int(result["read"]) if result else None,
+                        None, result["error"] if result else None))
+        elif result is not None:
+            store.exec("UPDATE repos SET default_branch=?,read_ok=?,push_ok=NULL,error=?,checked_at=? "
+                       "WHERE workspace=? AND url=?",
+                       (result["default_branch"], int(result["read"]), result["error"],
+                        datetime.now(timezone.utc).isoformat(), workspace, existing))
     return next(r for r in list_repos(store, workspace) if _key(r["url"]) == _key(u) and r["source"] == "added")
 
 
@@ -93,9 +110,108 @@ def remove_repo(store, workspace: str, url: str) -> None:
     raise NotFound("repo not found")
 
 
+def _destination(url: str) -> tuple[str, int, list[tuple[int, tuple]]]:
+    if url.startswith("https://"):
+        parsed = urlsplit(url)
+        host = parsed.hostname
+        try:
+            port = 443 if parsed.port is None else parsed.port
+        except ValueError:
+            raise Rejected("invalid repository port") from None
+    else:
+        host = url.split("@", 1)[1].split(":", 1)[0]
+        port = 22
+    if not host or not 1 <= port <= 65535:
+        raise Rejected("invalid repository host or port")
+    addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    if not addresses:
+        raise socket.gaierror("cannot resolve repository host")
+    for family, _, _, _, address in addresses:
+        ip = ipaddress.ip_address(address[0])
+        if (not ip.is_global or ip.is_multicast or ip.is_reserved
+                or ip in ipaddress.ip_network("192.0.0.0/24")
+                or ip in ipaddress.ip_network("192.88.99.0/24")
+                or ip in ipaddress.ip_network("2001::/23")):
+            raise Rejected("repository host resolves to a non-global address")
+    return host, port, [(family, address) for family, _, _, _, address in addresses]
+
+
+@contextmanager
+def _https_proxy(host: str, port: int, addresses: list[tuple[int, tuple]]):
+    """Tunnel only to the already validated address, retaining the hostname for TLS."""
+    class Handler(socketserver.BaseRequestHandler):
+        def handle(self):
+            self.request.settimeout(10)
+            data = b""
+            try:
+                while b"\r\n\r\n" not in data and len(data) < 16384:
+                    chunk = self.request.recv(4096)
+                    if not chunk:
+                        return
+                    data += chunk
+                header, remainder = data.split(b"\r\n\r\n", 1)
+                expected = f"CONNECT {host}:{port} HTTP/".encode("ascii")
+                if not header.split(b"\r\n", 1)[0].lower().startswith(expected.lower()):
+                    return
+                upstream = None
+                for family, address in addresses:
+                    candidate = socket.socket(family, socket.SOCK_STREAM)
+                    candidate.settimeout(10)
+                    try:
+                        candidate.connect(address)
+                    except OSError:
+                        candidate.close()
+                        continue
+                    upstream = candidate
+                    break
+                if upstream is None:
+                    return
+                with upstream:
+                    self.request.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                    if remainder:
+                        upstream.sendall(remainder)
+                    while True:
+                        ready, _, _ = select.select([self.request, upstream], [], [], 30)
+                        if not ready:
+                            return
+                        for source in ready:
+                            chunk = source.recv(65536)
+                            if not chunk:
+                                return
+                            (upstream if source is self.request else self.request).sendall(chunk)
+            except (OSError, ValueError):
+                return
+
+    class Server(socketserver.ThreadingTCPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    with Server(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield server.server_address[1]
+        finally:
+            server.shutdown()
+            thread.join()
+
+
 def _run(args: list[str], timeout: float) -> subprocess.CompletedProcess:
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": gitops._ENV["GIT_ALLOW_PROTOCOL"],
-           "GIT_SSH_COMMAND": "ssh -o BatchMode=yes -o ConnectTimeout=10"}
+    url = args[-2]
+    host, port, addresses = _destination(url)
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("GIT_CONFIG_") and k not in
+           {"GIT_DIR", "GIT_WORK_TREE", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_PROXY_COMMAND"}}
+    env.update({"GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "https:ssh",
+                "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_DIR": os.devnull,
+                "NO_PROXY": "", "no_proxy": ""})
+    if url.startswith("https://"):
+        with _https_proxy(host, port, addresses) as proxy_port:
+            return subprocess.run(["git", "-c", f"http.proxy=http://127.0.0.1:{proxy_port}",
+                                   "-c", "http.followRedirects=false", *args],
+                                  env=env, capture_output=True, text=True, timeout=timeout)
+    env["GIT_SSH_COMMAND"] = (f"ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=10 "
+                              f"-o HostName={addresses[0][1][0]} -o HostKeyAlias={host}")
     return subprocess.run(["git", *args], env=env, capture_output=True, text=True, timeout=timeout)
 
 
@@ -110,6 +226,9 @@ def check(url: str) -> dict:
         r = _run(["ls-remote", "--symref", "--", u, "HEAD"], CHECK_TIMEOUT)
     except subprocess.TimeoutExpired:
         out["error"] = "timed out reading the repository"
+        return out
+    except socket.gaierror:
+        out["error"] = "cannot resolve repository host"
         return out
     except OSError:
         out["error"] = "git is not available"

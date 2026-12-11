@@ -149,6 +149,7 @@ Requirements: Docker with Compose, and a git repository your tasks can clone.
 | Command | What it does |
 |---|---|
 | `slcloud init [name] [--member <handle>]` | Create a workspace and print its admin token and invite |
+| `slcloud operator bootstrap <handle>` | Bootstrap an existing enrolled admin as the first operator |
 | `slcloud token create <workspace> <role> --member <handle>` | Make a token for a member. The role is `admin` or `member` |
 | `slcloud member ...`, `slcloud invite <handle>` | Manage members: lock them, rename them, invite them |
 | `slcloud key set <provider>` | Store a provider key, read from stdin |
@@ -184,11 +185,11 @@ Then open http://localhost:8787. Without `SLCLOUD_DATA` the server looks for its
 
 ### Where data lives
 
-Everything the server keeps lives under `SLCLOUD_DATA`: the database `slcloud.db` and a `backups/` folder. In Compose it is a host bind mount (`/srv/slcloud/data` by default), not a container volume, so it survives restarts, rebuilds and redeploys. The database is migrated on start. Before a migration changes the schema, the database is copied to `backups/` first.
+Everything the server keeps lives under `SLCLOUD_DATA`: the database `slcloud.db` and a `backups/` folder. In Compose it is a host bind mount (`/srv/slcloud/data` by default), not a container volume, so it survives restarts, rebuilds and redeploys. The database is migrated on start. Before a version change or pending schema changes or backfills, even on the same package version, an existing database is copied to `backups/`. A no-op migration creates no backup.
 
 ### Operators
 
-The first admin created by setup becomes an operator. An operator can act on any workspace, through the operator routes, and an admin acts only on their own workspace. Deleting a workspace is a soft delete: it can be undone for 30 days, after which the purge removes it.
+The first admin created by setup becomes an operator. For an existing installation with no operators, run `docker compose exec server slcloud operator bootstrap <handle>` locally against its data directory. Choose an active, enrolled workspace admin; the command invalidates that member's outstanding invites and refuses if any operator already exists. Access to the server and its data directory is privileged; do not expose this command to untrusted users. An operator can act on any workspace, through the operator routes, and an admin acts only on their own workspace. Deleting a workspace is a soft delete: it can be undone for 30 days, after which the purge removes it.
 
 ### Run credit
 
@@ -208,6 +209,12 @@ Set these in `.env`. Provider keys are never set here: store them with `slcloud 
 | `SLCLOUD_GVISOR` | `0` | `1` runs sandboxes under gVisor (`runsc`) if it is installed |
 | `SLCLOUD_DOCKER_BIN` | `docker` | The container CLI for sandboxes: `docker` or `podman` |
 | `SLCLOUD_WORKER_IMAGE` | `slcloud-worker:0.1.0` | The sandbox image |
+
+The worker periodically probes the configured sandbox image (or the worker host in process
+mode) and publishes its agent versions in the shared data directory. The operator token page
+reports inventory as unavailable when no recent worker report is available. If workers use
+different sandbox images, the page reflects the most recent report, not a guarantee about
+every worker.
 
 ### Using Podman
 

@@ -62,6 +62,8 @@ def test_conflict_maps_409(st):
     assert r.status_code == 409 and r.json() == {"error": "clash"}
 
     from slcloud import mcp_server
+    st.exec("INSERT INTO members(id,workspace,handle,email,role) VALUES(?,?,?,?,?)",
+            ("m", "w", "h", "h@example.com", "admin"))
 
     class Eng:
         def submit(self, *a, **k):

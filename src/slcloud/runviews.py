@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import json
 import os
+import time
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
+from .auth import Principal
 from . import files, filestore, migrate, repocache, runs
 from .adapters import redact
 from .errors import BadTransition, NotFound
 
 if TYPE_CHECKING:
-    from .auth import Principal
     from .engine import Task
     from .store import Store
 
@@ -167,39 +169,113 @@ def plan_docs(store: Store, data_dir: str, who: Principal, ref: str) -> list[dic
 def delete_run(store: Store, who: Principal, ref: str, data_dir: str | None = None) -> None:
     """Owner or admin deletes a finished run; its run_metrics row stays so stats survive.
 
-    Its refs/final/<id> ref is dropped from the repo cache too (`data_dir` defaults to the database folder)."""
+    Its bundles and refs are removed before the row is committed deleted, so an I/O failure leaves
+    the run available for a retry (`data_dir` defaults to the database folder)."""
     task = runs.get_run(store, who, ref, need="owner")
+    if task.status not in DEAD:
+        raise Conflict("run is still live")
     share_col = "task" if migrate.has_column(store, "run_shares", "task") else "task_id"
-    with store._lock:
-        db = store._db
-        try:
-            gone = db.execute(f"DELETE FROM tasks WHERE id=? AND status IN {DEAD!r}",
-                              (task.id,)).rowcount
-            if gone != 1:
-                db.rollback()
-                raise Conflict("run is still live")
-            for sql in ("DELETE FROM events WHERE task=?", f"DELETE FROM run_shares WHERE {share_col}=?",
-                        "DELETE FROM task_files WHERE task_id=?", "DELETE FROM nudges WHERE task=?",
-                        "DELETE FROM notices WHERE task=?", "DELETE FROM run_usage WHERE task=?"):
-                db.execute(sql, (task.id,))
-            db.execute("INSERT INTO audit(at,actor,workspace,action,target,detail) VALUES(?,?,?,?,?,?)",
-                       (datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), who.member, task.ws,
-                        "run.delete", task.id, ""))
-            db.commit()
-        except Exception:
-            db.rollback()
-            raise
-    _drop_final_ref(store, task, data_dir)
-
-
-def _drop_final_ref(store: Store, task: Task, data_dir: str | None) -> None:
     if data_dir is None:
         data_dir = "" if store.path == ":memory:" else os.path.dirname(store.path)
+    cache = _artifact_cache(data_dir, task.ws, task.repo)
+    lock = cache.lock() if cache is not None else nullcontext()
+    with lock:
+        # Keep lock ordering consistent with worker publish paths: repo cache before store.
+        with store._lock:
+            db = store._db
+            try:
+                # The caller may have lost run access or operator privileges while waiting for
+                # the cache lock. Rebuild the principal from current membership before resolving.
+                member = store.query(
+                    "SELECT m.workspace, m.role, m.handle, m.locked, COALESCE(m.removed,0) AS removed, "
+                    "source.deleted_at AS source_deleted, target.deleted_at AS target_deleted, "
+                    "EXISTS(SELECT 1 FROM operators o WHERE o.member=m.id) AS is_operator "
+                    "FROM members m JOIN workspaces source ON source.id=m.workspace "
+                    "JOIN workspaces target ON target.id=? WHERE m.id=?",
+                    (who.workspace, who.member))
+                if not member:
+                    raise NotFound("not found")
+                m = member[0]
+                if m["locked"] or m["removed"] or m["source_deleted"] or m["target_deleted"]:
+                    raise NotFound("not found")
+                projected_operator = m["workspace"] != who.workspace
+                if projected_operator and not m["is_operator"]:
+                    raise NotFound("not found")
+                if who.role == "admin" and m["is_operator"]:
+                    projected_operator = True
+                current_who = Principal(
+                    who.workspace if projected_operator else m["workspace"],
+                    "admin" if projected_operator else m["role"],
+                    who.member, m["handle"])
+                current = runs.get_run(store, current_who, task.id, need="owner")
+                if current.status not in DEAD:
+                    raise Conflict("run is still live")
+                if current.ws != task.ws or current.repo != task.repo:
+                    raise Conflict("run changed while waiting; retry")
+                _drop_run_artifacts_locked(data_dir, current.ws, current.repo, current.id, cache)
+                gone = db.execute(f"DELETE FROM tasks WHERE id=? AND status IN {DEAD!r}",
+                                  (current.id,)).rowcount
+                if gone != 1:
+                    db.rollback()
+                    raise Conflict("run is still live")
+                for sql in ("DELETE FROM events WHERE task=?", f"DELETE FROM run_shares WHERE {share_col}=?",
+                            "DELETE FROM task_files WHERE task_id=?", "DELETE FROM nudges WHERE task=?",
+                            "DELETE FROM notices WHERE task=?", "DELETE FROM run_usage WHERE task=?"):
+                    db.execute(sql, (task.id,))
+                db.execute("INSERT INTO audit(at,actor,workspace,action,target,detail) VALUES(?,?,?,?,?,?)",
+                           (datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), who.member, current.ws,
+                            "run.delete", current.id, ""))
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise
+
+
+def _artifact_cache(data_dir: str | None, workspace: str, repo: str):
     if not data_dir:
-        return
-    try:
-        cache = repocache.cache_for(data_dir, task.ws, task.repo or "")
-        if os.path.isdir(os.path.join(cache.path, "objects")):
-            cache.drop_ref(files.final_ref(task.id))
-    except Exception:  # noqa: BLE001 - the run is already deleted; a stale ref is only garbage
-        pass
+        return None
+    cache = repocache.cache_for(data_dir, workspace, repo or "")
+    return cache if os.path.isdir(os.path.join(cache.path, "objects")) else None
+
+
+def _drop_run_artifacts_locked(data_dir: str | None, workspace: str, repo: str, task_id: str,
+                               cache=None) -> None:
+    """Drop bundles and refs while the caller holds the repo-cache lock, if one exists."""
+    if os.path.basename(task_id) != task_id or task_id in ("", ".", ".."):
+        raise ValueError("invalid task id")
+    if data_dir:
+        _remove_run_bundles(os.path.join(data_dir, "bundles"), task_id)
+    if cache is not None:
+        files.drop_refs(cache, task_id)
+        cache.drop_ref(files.final_ref(task_id))
+        cache.drop_ref(f"refs/published/{task_id}")
+
+
+def _drop_run_artifacts(data_dir: str | None, workspace: str, repo: str, task_id: str) -> None:
+    """Remove artifacts and surface persistent errors so callers can retain rows and retry."""
+    cache = _artifact_cache(data_dir, workspace, repo)
+    lock = cache.lock() if cache is not None else nullcontext()
+    with lock:
+        _drop_run_artifacts_locked(data_dir, workspace, repo, task_id, cache)
+
+
+def _remove_run_bundles(bundle_dir: str, task_id: str) -> None:
+    """Idempotently remove this run's named bundle files; surface persistent I/O errors."""
+    for attempt in range(3):
+        try:
+            with os.scandir(bundle_dir) as entries:
+                paths = [entry.path for entry in entries
+                         if entry.name.startswith(task_id + ".")
+                         and (entry.is_file(follow_symlinks=False) or entry.is_symlink())]
+            for path in paths:
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:  # another request already removed it
+                    continue
+            return
+        except FileNotFoundError:  # no bundle directory/files is already clean
+            return
+        except OSError:
+            if attempt == 2:
+                raise
+            time.sleep(0.05 * (attempt + 1))

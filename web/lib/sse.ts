@@ -60,7 +60,10 @@ export function useRuns(scope: "team" | "mine" | "shared"): {
 
     const connect = () => {
       es = new EventSource("/web/api/events");
-      es.onopen = () => setLive(true);
+      es.onopen = () => {
+        setLive(true);
+        void load();
+      };
       es.addEventListener("status", (m) => {
         let ev: StatusEvent;
         try {
@@ -71,7 +74,9 @@ export function useRuns(scope: "team" | "mine" | "shared"): {
         if (known.has(ev.ref)) {
           // Show the new status at once, then replace the whole row: updated, step and doing changed too.
           setRuns((cur) =>
-            cur.map((r) => (r.ref === ev.ref ? { ...r, status: ev.to } : r)),
+            cur.filter((r) => r.ref === ev.ref).length === 1
+              ? cur.map((r) => (r.ref === ev.ref ? { ...r, status: ev.to } : r))
+              : cur,
           );
         }
         void load();

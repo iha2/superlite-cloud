@@ -5,7 +5,7 @@ from __future__ import annotations
 import functools
 import json
 
-from slcloud import auth, files, filestore, learning, repocache, runs
+from slcloud import auth, files, filestore, learning, members, repocache, runs
 from slcloud.errors import BadTransition, NotFound, Rejected
 
 try:  # mcp 1.x
@@ -45,14 +45,16 @@ def tools(engine, store, settings, whoami) -> dict:
         """Queue a task: the agent plans first and waits for approval.
 
         orchestrator "human" makes the run stop on questions and the plan until you reply."""
-        t = engine.submit(ws(), repo, prompt, agent, base, owner=whoami().member,
+        p = whoami()
+        members.require_email(store, p.workspace, p.member)
+        t = engine.submit(p.workspace, repo, prompt, agent, base, owner=p.member,
                           orchestrator=orchestrator).public()
         return {"task_id": t["id"], "status": t["status"]}
 
     @guard
     def get_task(task_id: str):
         """Return one task."""
-        return runs.get_run(store, whoami(), task_id, need="view").public()
+        return runs.get_run(store, whoami(), task_id, need="owner").public()
 
     @guard
     def list_tasks():

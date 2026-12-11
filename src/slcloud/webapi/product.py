@@ -30,10 +30,10 @@ def repo_name(url: str) -> str:
 
 
 def _repo_json(r: dict) -> dict:
-    return {"url": r["url"], "name": repo_name(r["url"]), "default_branch": r.get("default_branch") or "main",
+    return {"url": r["url"], "name": repo_name(r["url"]), "default_branch": r.get("default_branch"),
             "live_runs": r.get("live_runs") or 0, "last_run": r.get("last_run"),
-            "read": r.get("read_ok") != 0,  # never checked (NULL) reads as reachable; only a failed check says no
-            "push": r["push_ok"] != 0 if r.get("push_ok") is not None else r.get("read_ok") != 0,
+            "read": bool(r["read_ok"]) if r.get("read_ok") is not None else None,
+            "push": bool(r["push_ok"]) if r.get("push_ok") is not None else None,
             "error": r.get("error")}
 
 
@@ -92,7 +92,8 @@ def register(router, deps: dict) -> None:
         url = _s(await _body(request), "url")
         if not url:
             raise ApiError(400, "url required")
-        return {"repo": _repo_json(_mod("repos").add_repo(store, who.workspace, url, who.member))}
+        repo = await run_in_threadpool(_mod("repos").add_repo, store, who.workspace, url, who.member, verify=True)
+        return {"repo": _repo_json(repo)}
 
     @router.post("/repos/check")
     @mapped

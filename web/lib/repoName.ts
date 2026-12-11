@@ -22,5 +22,8 @@ export function canonicalRepo(url: string): string {
 /** Does a run's `repo` field (a Git URL for terminal runs, a display name for older ones) belong to this repo? */
 export function sameRepo(runRepo: string, repo: { url: string; name: string } | null, name: string): boolean {
   if (repo && canonicalRepo(runRepo) === canonicalRepo(repo.url)) return true;
-  return repoName(runRepo) === (repo?.name ?? name);
+  const ref = runRepo.trim();
+  const host = /^(?:[a-z][a-z\d+.-]*:\/\/|[^@/]+@[^:/]+:)/i.test(ref)
+    || /^(?:localhost|[^/]*[.:][^/]*)\//i.test(ref);
+  return !host && repoName(ref) === (repo?.name ?? name);
 }

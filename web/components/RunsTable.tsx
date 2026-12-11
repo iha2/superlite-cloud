@@ -39,7 +39,7 @@ export function RunsTable({ runs, hrefFor }: { runs: RunSummary[]; hrefFor?: (r:
       width: proportional(1, { minWidth: narrow ? 80 : 120 }),
       renderCell: (r: RunSummary) => (
         <span className={cells.name}>
-          <Link href={hrefFor ? hrefFor(r) : `/runs/${encodeURIComponent(r.ref)}`}>{r.name}</Link>
+          <Link href={hrefFor ? hrefFor(r) : `/runs/${encodeURIComponent(r.id)}`}>{r.name}</Link>
         </span>
       ),
     },
@@ -81,7 +81,7 @@ export function RunsTable({ runs, hrefFor }: { runs: RunSummary[]; hrefFor?: (r:
     <div className={cells.scrollX}>
       <Table
         data={runs}
-        idKey="ref"
+        idKey="id"
         hasHover
         columns={columns}
         emptyState={<Empty>No runs yet</Empty>}

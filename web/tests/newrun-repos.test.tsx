@@ -66,6 +66,49 @@ beforeEach(() => {
 });
 
 describe("new run", () => {
+  it("requires an explicit branch when the selected repo has no known default", async () => {
+    w.repos.mockResolvedValue([
+      repo({}),
+      repo({ name: "acme/legacy", default_branch: null, url: "https://github.com/acme/legacy" }),
+    ]);
+    r.create.mockResolvedValue({ ref: "t_123" });
+    wrap(<NewRun />);
+    const picker = await screen.findByRole("combobox", { name: /repo/i });
+    await waitFor(() => expect((screen.getByLabelText(/base branch/i) as HTMLInputElement).value).toBe("main"));
+    fireEvent.click(picker);
+    fireEvent.click(await screen.findByRole("option", { name: "acme/legacy" }));
+    const branch = screen.getByLabelText(/base branch/i) as HTMLInputElement;
+    const start = screen.getByRole("button", { name: "Start run" }) as HTMLButtonElement;
+    expect(branch.value).toBe("");
+    fireEvent.change(screen.getByLabelText(/prompt/i), { target: { value: "Fix it" } });
+    fireEvent.change(branch, { target: { value: "  " } });
+    expect(start.disabled || start.getAttribute("aria-disabled") === "true").toBe(true);
+    fireEvent.click(start);
+    expect(r.create).not.toHaveBeenCalled();
+    fireEvent.change(branch, { target: { value: " develop " } });
+    expect(start.disabled || start.getAttribute("aria-disabled") === "true").toBe(false);
+    fireEvent.click(start);
+    await waitFor(() => expect(r.create).toHaveBeenCalledWith(expect.objectContaining({
+      repo: "https://github.com/acme/legacy", base: "develop",
+    })));
+  });
+
+  it("codex forces AI orchestration and human is selectable again for claude", async () => {
+    r.create.mockResolvedValue({ ref: "chris/task" });
+    wrap(<NewRun />);
+    fireEvent.click(await screen.findByRole("combobox", { name: "Agent" }));
+    fireEvent.click(await screen.findByRole("option", { name: "codex" }));
+    expect(screen.queryByRole("radio", { name: "Human" })).toBeNull();
+    expect((screen.getByRole("radio", { name: "AI" }) as HTMLInputElement).checked).toBe(true);
+    fireEvent.change(screen.getByLabelText(/prompt/i), { target: { value: "Fix it" } });
+    fireEvent.click(screen.getByRole("button", { name: "Start run" }));
+    await waitFor(() => expect(r.create).toHaveBeenCalledWith(expect.objectContaining({ agent: "codex", orchestrator: "ai" })));
+    fireEvent.click(screen.getByRole("combobox", { name: "Agent" }));
+    fireEvent.click(await screen.findByRole("option", { name: "claude" }));
+    fireEvent.click(screen.getByRole("radio", { name: "Human" }));
+    expect((screen.getByRole("radio", { name: "Human" }) as HTMLInputElement).checked).toBe(true);
+  });
+
   it("new_run_repo_picker", async () => {
     wrap(<NewRun />);
     fireEvent.click(await screen.findByRole("combobox", { name: /repo/i }));
@@ -86,7 +129,7 @@ describe("new run", () => {
   });
 
   it("new_run_submits", async () => {
-    r.create.mockResolvedValue({ ref: "chris/fix the/login" });
+    r.create.mockResolvedValue({ ref: "t_123" });
     wrap(<NewRun />);
     await screen.findByRole("combobox", { name: /repo/i });
     await waitFor(() => expect((screen.getByLabelText(/base branch/i) as HTMLInputElement).value).toBe("main"));
@@ -97,7 +140,7 @@ describe("new run", () => {
         repo: "https://github.com/iha2/superlite", base: "main", agent: "claude", orchestrator: "human", prompt: "Fix the login redirect",
       }),
     );
-    expect(push).toHaveBeenCalledWith("/runs/chris%2Ffix%20the%2Flogin");
+    expect(push).toHaveBeenCalledWith("/runs/t_123");
   });
 
   it("new_run_error_stays", async () => {
@@ -145,6 +188,22 @@ describe("runs", () => {
 });
 
 describe("repos", () => {
+  it("distinguishes unknown access from denied access", async () => {
+    w.repos.mockResolvedValue([
+      repo({ read: null, push: null }),
+      repo({ name: "acme/denied", read: false, push: false }),
+    ]);
+    w.checkRepo.mockResolvedValue({ read: true, push: null, default_branch: null, error: null });
+    wrap(<Repos />);
+    expect(await screen.findByText("read unknown")).toBeTruthy();
+    expect(screen.getByText("push unknown")).toBeTruthy();
+    expect(screen.getByText("read no")).toBeTruthy();
+    expect(screen.getByText("push no")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText(/repo url/i), { target: { value: "https://github.com/acme/web" } });
+    fireEvent.click(screen.getByRole("button", { name: "Check access" }));
+    expect(await screen.findByText("read ok, push unknown")).toBeTruthy();
+  });
+
   it("repos_table", async () => {
     wrap(<Repos />);
     await screen.findByText("acme/billing");

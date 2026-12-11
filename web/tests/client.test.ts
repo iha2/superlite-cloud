@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { api } from "@/lib/api";
+import { opApi } from "@/lib/apiOperator";
 import { useRunFeed, useRuns } from "@/lib/sse";
 
 function reply(status: number, body: unknown) {
@@ -66,6 +67,21 @@ describe("api", () => {
     vi.stubGlobal("fetch", reply(404, { error: "not found" }));
     expect(await api.cancel("chris/x")).toEqual({ error: "not found" });
     expect(await api.run("chris/x")).toBeNull();
+  });
+
+  it("creation_errors_include_server_and_fallback_messages", async () => {
+    vi.stubGlobal("fetch", reply(400, { error: "invalid input" }));
+    expect(await api.createToken("bad")).toEqual({ error: "invalid input" });
+    expect(await api.createInvite("bad")).toEqual({ error: "invalid input" });
+    expect(await opApi.invite("acme", "bad")).toEqual({ error: "invalid input" });
+    vi.stubGlobal("fetch", reply(503, null));
+    expect(await api.createToken("bad")).toEqual({ error: "request failed (503)" });
+    expect(await api.createInvite("bad")).toEqual({ error: "request failed (503)" });
+    expect(await opApi.invite("acme", "bad")).toEqual({ error: "request failed (503)" });
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("offline")));
+    expect(await api.createToken("bad")).toEqual({ error: "request failed (network error)" });
+    expect(await api.createInvite("bad")).toEqual({ error: "request failed (network error)" });
+    expect(await opApi.invite("acme", "bad")).toEqual({ error: "request failed (network error)" });
   });
 
   it("approve_is_respond", async () => {

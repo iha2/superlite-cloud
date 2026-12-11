@@ -42,8 +42,13 @@ def test_cursor_fixture():
 def test_codex_fixture_no_cost():
     d = CodexDriver(None)
     d._model = "gpt-5"
-    u = feed_rpc(d, [{"method": "thread/tokenUsage/updated",
-                      "params": {"tokenUsage": {"total": {"inputTokens": 900, "outputTokens": 120}}}}])
+    breakdown = {"totalTokens": 1_020, "inputTokens": 900, "cachedInputTokens": 0,
+                 "cacheWriteInputTokens": 0, "outputTokens": 120, "reasoningOutputTokens": 0}
+    u = feed_rpc(d, [{"method": "turn/started", "params": {"threadId": "thread-1", "turn": {
+                         "id": "turn-1", "status": "inProgress", "items": [], "error": None}}},
+                     {"method": "thread/tokenUsage/updated", "params": {
+                         "threadId": "thread-1", "turnId": "turn-1", "tokenUsage": {
+                             "total": breakdown, "last": breakdown, "modelContextWindow": None}}}])
     assert u == {"model": "gpt-5", "input_tokens": 900, "output_tokens": 120, "cost_usd": None}
 
 

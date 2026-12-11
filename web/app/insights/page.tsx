@@ -35,7 +35,7 @@ const money = (c: number | null) => (c === null ? "\u2014" : `$${c.toFixed(2)}`)
 const sum = (gs: Group[], f: (g: Group) => number) => gs.reduce((n, g) => n + f(g), 0);
 const pct = (n: number) => `${Math.round(n * 100)}%`;
 
-function InsightsBody({ isAdmin }: { isAdmin: boolean }) {
+function InsightsBody({ isAdmin, workspace }: { isAdmin: boolean; workspace: string }) {
   const [range, setRange] = useState<Range>("30d");
   const [by, setBy] = useState<By>("repo");
   const [stats, setStats] = useState<Stats | null>(null);
@@ -44,7 +44,7 @@ function InsightsBody({ isAdmin }: { isAdmin: boolean }) {
   const [rows, setRows] = useState<Group[]>([]);
   const [lessons, setLessons] = useState<Lesson[]>([]);
 
-  const range_ = useMemo(() => ({ from: ymd(Date.now() - DAYS[range] * 86400000), to: ymd(Date.now()) }), [range]);
+  const range_ = useMemo(() => ({ from: ymd(Date.now() - DAYS[range] * 86400000), to: ymd(Date.now()), workspace }), [range, workspace]);
 
   useEffect(() => {
     let live = true;
@@ -218,5 +218,5 @@ function InsightsBody({ isAdmin }: { isAdmin: boolean }) {
 }
 
 export default function InsightsPage() {
-  return <WithMe>{(me) => <InsightsBody isAdmin={me.role === "admin"} />}</WithMe>;
+  return <WithMe>{(me) => <InsightsBody isAdmin={me.role === "admin"} workspace={me.workspace} />}</WithMe>;
 }

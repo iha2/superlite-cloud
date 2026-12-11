@@ -63,6 +63,12 @@ function MembersBody({ me }: { me: Me }) {
     const h = handle.trim();
     if (!h) return;
     const r = await api.createInvite(h);
+    if (r.error || !r.url) {
+      setLink(null);
+      setError(r.error ?? "could not create invite");
+      return;
+    }
+    setError(null);
     setLink(`${window.location.origin}${r.url}`);
     setHandle("");
     await load();

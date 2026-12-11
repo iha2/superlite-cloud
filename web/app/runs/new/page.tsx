@@ -27,7 +27,7 @@ export default function NewRunPage() {
   const me = useMe();
   const [repos, setRepos] = useState<Repo[]>([]);
   const [repo, setRepo] = useState<string | undefined>(undefined);
-  const [base, setBase] = useState("main");
+  const [base, setBase] = useState("");
   const [agent, setAgent] = useState("claude");
   const [name, setName] = useState("");
   const [orchestrator, setOrchestrator] = useState<"human" | "ai">("human");
@@ -43,7 +43,7 @@ export default function NewRunPage() {
       const pick = list.find((r) => r.name === wanted) ?? (wanted ? undefined : list[0]);
       if (pick) {
         setRepo(pick.name);
-        setBase(pick.default_branch);
+        setBase(pick.default_branch ?? "");
       }
     });
   }, []);
@@ -51,11 +51,11 @@ export default function NewRunPage() {
   function pickRepo(v: string | null) {
     setRepo(v ?? undefined);
     const r = repos.find((x) => x.name === v);
-    if (r) setBase(r.default_branch);
+    setBase(r?.default_branch ?? "");
   }
 
   async function start() {
-    if (!repo || !prompt.trim() || busy) return;
+    if (!repo || !base.trim() || !prompt.trim() || busy) return;
     setBusy(true);
     setError(null);
     // The server hands this to the worker as the Git remote, so send the repo's URL, not its display name.
@@ -67,10 +67,10 @@ export default function NewRunPage() {
     }
     const res = await runsApi.create({
       repo: url,
-      base,
+      base: base.trim(),
       agent,
       ...(name.trim() ? { name: name.trim() } : {}),
-      orchestrator,
+      orchestrator: agent === "codex" ? "ai" : orchestrator,
       prompt,
     });
     setBusy(false);
@@ -104,7 +104,11 @@ export default function NewRunPage() {
           <Selector
             label="Agent"
             value={agent}
-            onChange={(v) => setAgent(v ?? "claude")}
+            onChange={(v) => {
+              const next = v ?? "claude";
+              setAgent(next);
+              if (next === "codex") setOrchestrator("ai");
+            }}
             options={AGENTS.map((a) => ({ value: a, label: a }))}
           />
           <TextInput label="Name" isOptional value={name} onChange={setName} />
@@ -112,10 +116,10 @@ export default function NewRunPage() {
         <RadioList
           label="Orchestrator"
           value={orchestrator}
-          onChange={(v) => setOrchestrator(v as "human" | "ai")}
+          onChange={(v) => setOrchestrator(agent === "codex" ? "ai" : v as "human" | "ai")}
           orientation="horizontal"
         >
-          <RadioListItem value="human" label="Human" />
+          {agent !== "codex" && <RadioListItem value="human" label="Human" />}
           <RadioListItem value="ai" label="AI" />
         </RadioList>
         <TabList value={tab} onChange={(v) => setTab(v as "write" | "preview")} hasDivider>
@@ -131,7 +135,7 @@ export default function NewRunPage() {
           <Button
             label="Start run"
             variant="primary"
-            isDisabled={!repo || !prompt.trim() || busy}
+            isDisabled={!repo || !base.trim() || !prompt.trim() || busy}
             clickAction={start}
           />
         </HStack>

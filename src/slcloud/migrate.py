@@ -69,7 +69,7 @@ def _backup(store: Store, data_dir: str, version: str) -> None:
         out.close()
 
 
-def apply(store: Store, data_dir: str, version: str) -> list[str]:
+def apply(store: Store, data_dir: str, version: str, *, schema: str = "") -> list[str]:
     """Bring the schema up to date; return the steps done, [] when nothing was left to do.
 
     The whole step runs inside one BEGIN IMMEDIATE write transaction, so a second Store or process
@@ -83,18 +83,26 @@ def apply(store: Store, data_dir: str, version: str) -> list[str]:
         db.execute("BEGIN IMMEDIATE")
         try:
             have = {r["name"] for r in store.query("SELECT name FROM sqlite_master WHERE type='table'")}
+            if schema:
+                # Check existence under the same write lock that protects schema creation.
+                store.existed = any(not name.startswith("sqlite_") for name in have)
+            base_statements = [sql.strip() for sql in schema.split(";") if sql.strip()]
+            missing_base = [sql for sql in base_statements if sql.split("(", 1)[0].split()[-1] not in have]
             missing_tables = [t for t in TABLES if t not in have]
             missing_cols = [c for c in COLUMNS if not has_column(store, c[0], c[1])]
             old_missing = [c for c in OLD_COLUMNS if not has_column(store, c[0], c[1])]
             backfill = _meta(store, "backfill.started_by") != "done"
-            if getattr(store, "existed", False) and _meta(store, "version") != version and data_dir \
+            pending = missing_base or missing_tables or missing_cols or old_missing or backfill
+            if getattr(store, "existed", False) and (pending or _meta(store, "version") != version) and data_dir \
                     and getattr(store, "path", "") != ":memory:":
                 _backup(store, data_dir, version)
+            for sql in missing_base:
+                db.execute(sql)
             for t, col, typ in old_missing:
                 db.execute(f"ALTER TABLE {t} ADD COLUMN {col} {typ}")
             for t in missing_tables:
                 db.execute(f"CREATE TABLE IF NOT EXISTS {TABLES[t]}")
-            if missing_tables:
+            if missing_tables or missing_base:
                 done.append("tables")
             for t, col, typ in missing_cols:
                 db.execute(f"ALTER TABLE {t} ADD COLUMN {col} {typ}")

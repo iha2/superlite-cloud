@@ -70,6 +70,7 @@ def create_app(settings: Settings, store: Store, engine, whoami) -> FastAPI:
             repo, prompt = body["repo"], body["prompt"]
         except KeyError as e:
             raise Rejected(f"missing field: {e.args[0]}") from None
+        members.require_email(store, p.workspace, p.member)
         # the owner is always the caller; a body "owner" is ignored
         try:
             t = engine.submit(p.workspace, repo, prompt, body.get("agent", "claude"), body.get("base", "HEAD"),
@@ -151,7 +152,7 @@ def create_app(settings: Settings, store: Store, engine, whoami) -> FastAPI:
 
     @app.get("/api/tasks/{ref:path}/events")
     def events(ref: str):
-        return engine.events(run_of(ref).id)
+        return engine.events(run_of(ref, "owner").id)
 
     @app.get("/api/tasks/{ref:path}/bundle")
     def bundle(ref: str):
@@ -163,7 +164,7 @@ def create_app(settings: Settings, store: Store, engine, whoami) -> FastAPI:
 
     @app.get("/api/tasks/{ref:path}")
     def get_task(ref: str):
-        return run_of(ref).public()
+        return run_of(ref, "owner").public()
 
     @app.post("/api/learn/rows")
     def learn_rows(body: dict = Body(...)):

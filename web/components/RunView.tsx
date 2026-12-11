@@ -200,13 +200,18 @@ export function RunView({ ws }: { ws?: string }) {
     if (lastId !== null) void load();
   }, [lastId, load]);
 
-  // The old ref is gone after a give: follow the new ref if the caller can still see it, else go to the dashboard.
   const given = useCallback(
-    async (newRef?: string) => {
-      const next = newRef ? await api.run(newRef) : null;
-      router.push(next && newRef && next.access !== "none" ? `/runs/${encodeURIComponent(newRef)}` : "/runs");
+    async () => {
+      const id = run?.id;
+      const next = id ? await api.run(id) : null;
+      if (next && id && next.access !== "none") {
+        setRun(next);
+        router.push(`/runs/${encodeURIComponent(id)}`);
+      } else {
+        router.push("/runs");
+      }
     },
-    [router],
+    [router, run?.id],
   );
 
   const act = async (p: Promise<{ error?: string }>) => {

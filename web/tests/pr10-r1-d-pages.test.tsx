@@ -39,7 +39,7 @@ const m = <T,>(f: unknown) => f as ReturnType<typeof vi.fn<(...a: unknown[]) => 
 const wrap = (ui: React.ReactElement) => render(<Theme theme={themes.neutral}>{ui}</Theme>);
 const me = { handle: "chris", email: "chris@example.com", role: "admin", workspace: "demo" };
 const detail = (o: Partial<RunDetail>): RunDetail => ({
-  id: "1", name: "csv_export", ref: "chris/csv_export", owner_handle: "chris", started_by: "chris",
+  id: "t_1", name: "csv_export", ref: "chris/csv_export", owner_handle: "chris", started_by: "chris",
   repo: "app", agent: "claude", status: "running", step: "T1", doing: "", created: "", updated: "",
   access: "owner", shares: [], ...o,
 });
@@ -75,11 +75,12 @@ async function give(newRef: string | undefined) {
 }
 
 describe("after give (c4893987175)", () => {
-  it("follows_the_new_ref_when_still_visible", async () => {
+  it("follows_the_task_id_when_still_visible", async () => {
     m(api.run).mockImplementation(async (ref) =>
       ref === "chris/csv_export" ? detail({}) : detail({ ref: "pat/csv_export", owner_handle: "pat", access: "view" }));
     await give("pat/csv_export");
-    await waitFor(() => expect(push).toHaveBeenCalledWith("/runs/pat%2Fcsv_export"));
+    await waitFor(() => expect(push).toHaveBeenCalledWith("/runs/t_1"));
+    expect(api.run).toHaveBeenCalledWith("t_1");
     expect(m(api.run).mock.calls.filter((c) => c[0] === "chris/csv_export")).toHaveLength(1); // old ref not reloaded
   });
 

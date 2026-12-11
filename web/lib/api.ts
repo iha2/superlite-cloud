@@ -94,9 +94,13 @@ export const api = {
   unshare: (ref: string, handle: string) =>
     write("DELETE", `/runs/${enc(ref)}/shares/${enc(handle)}`),
   tokens: () => read<Token[]>("/tokens", []),
-  createToken: async (name: string): Promise<{ token: string; env: string }> => {
-    const r = await call("POST", "/tokens", { name });
-    return r.json as { token: string; env: string };
+  createToken: async (name: string): Promise<{ token?: string; env?: string } & Err> => {
+    try {
+      const r = await call("POST", "/tokens", { name });
+      return r.ok ? ((r.json ?? {}) as { token?: string; env?: string }) : errOf(r);
+    } catch {
+      return { error: "request failed (network error)" };
+    }
   },
   revokeToken: (id: string) => write("POST", `/tokens/${enc(id)}/revoke`),
   members: () => read<Member[]>("/members", []),
@@ -105,9 +109,13 @@ export const api = {
   removeMember: (id: string) => write("DELETE", `/members/${enc(id)}`),
   invites: () => read<Invite[]>("/invites", []),
   cancelInvite: (code: string) => write("DELETE", `/invites/${enc(code)}`),
-  createInvite: async (member: string): Promise<{ code: string; url: string }> => {
-    const r = await call("POST", "/invites", { member });
-    return r.json as { code: string; url: string };
+  createInvite: async (member: string): Promise<{ code?: string; url?: string } & Err> => {
+    try {
+      const r = await call("POST", "/invites", { member });
+      return r.ok ? ((r.json ?? {}) as { code?: string; url?: string }) : errOf(r);
+    } catch {
+      return { error: "request failed (network error)" };
+    }
   },
   agents: () => read<AgentInfo[]>("/agents", []),
   keys: () => read<KeyInfo[]>("/keys", []),

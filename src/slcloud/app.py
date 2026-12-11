@@ -12,10 +12,11 @@ import socket
 import tempfile
 import threading
 import time
+from datetime import datetime, timezone
 
 from fastapi import FastAPI
 
-from . import accounts, auth, members, operator, setup, webapi, webproxy
+from . import accounts, auth, members, setup, webapi, webproxy
 from .api import create_app
 from .config import Settings
 from .engine import Engine
@@ -115,7 +116,22 @@ def init_workspace(settings: Settings, name: str, member: str | None = None) -> 
     try:
         ws = auth.create_workspace(store, name)
         mid = members.create_member(store, ws, member, None, "admin")
-        operator.bootstrap(store, mid)
+        # Only the first workspace gets an automatic operator. Existing installations must
+        # explicitly bootstrap an enrolled admin, even if they have no operators yet.
+        with store._lock:
+            db = store._db
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                first = db.execute("SELECT COUNT(*) FROM workspaces").fetchone()[0] == 1
+                if first and not db.execute("SELECT 1 FROM operators LIMIT 1").fetchone():
+                    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    db.execute("INSERT INTO operators(member,granted_by,at) VALUES(?,?,?)", (mid, mid, now))
+                    db.execute("INSERT INTO audit(at,actor,workspace,action,target,detail) VALUES(?,?,?,?,?,?)",
+                               (now, mid, None, "operator.bootstrap", mid, ""))
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
         token = auth.create_token(store, ws, "admin", mid, "setup")
         return token, accounts.create_invite(store, mid, time.time())
     except BaseException:
@@ -130,13 +146,21 @@ def init_workspace(settings: Settings, name: str, member: str | None = None) -> 
 
 def run_worker(settings: Settings, runner=None, poll: float = 2.0, stop=lambda: False) -> None:
     """Claim and run tasks until `stop()` is true or the process is interrupted."""
+    from . import inventory
+
     *_, deps = _parts(settings, runner)
+    inventory_stop = threading.Event()
+    inventory_thread = threading.Thread(target=inventory.maintain, args=(settings, deps.runner, inventory_stop),
+                                        daemon=True)
+    inventory_thread.start()
     try:
         while not stop():
             if not loop_once(deps):
                 time.sleep(poll)
     except KeyboardInterrupt:
         pass
+    finally:
+        inventory_stop.set()
 
 
 class _ProbeServer:

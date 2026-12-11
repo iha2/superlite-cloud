@@ -6,6 +6,7 @@ import os
 
 from fastapi import APIRouter, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
+from starlette.concurrency import run_in_threadpool
 
 from slcloud import files, filestore, members, repocache, runs, runviews, stream
 from slcloud.errors import BadTransition, Forbidden, NotFound, Rejected
@@ -75,14 +76,14 @@ async def run_create(request: Request):
     row = store.query("SELECT email FROM members WHERE id=?", (who.member,))
     if not (row and row[0]["email"]):
         raise ApiError(400, "add your email in Settings first")
-    t = d["engine"].submit(who.workspace, repo, prompt, _s(b, "agent") or "claude", _s(b, "base") or "main",
+    t = d["engine"].submit(who.workspace, repo, prompt, _s(b, "agent") or "claude", _s(b, "base") or "HEAD",
                            owner=who.member, name=_s(b, "name") or None,
                            orchestrator="ai" if b.get("orchestrator") == "ai" else "human")
-    return {"ref": f"{who.handle}/{t.name}"}
+    return {"ref": t.id}
 
 
 @router.get("/events")
-async def events(request: Request, after: int = 0):
+async def events(request: Request, after: int | None = None):
     who = need_session(request)
     d = deps_of(request)
     hdr = request.headers.get("last-event-id", "")
@@ -105,14 +106,15 @@ async def run_plan(request: Request, ref: str):
     return {"plans": runviews.plan_docs(d["store"], d["settings"].data_dir, who, ref)}
 
 
-def _artifact(store, task) -> dict:
-    """The commit the run's Files, Diff and Bundle show: the edits when there are some, else the gate
-    while the run waits, else the handed-back commit. Served from what is there; no publish needed."""
+def _artifact(store, task, cache=None) -> dict:
+    """Choose edits first, then a retained final ref, else the gate; never require publishing."""
     row = filestore.get(store, task.id)
     if row is not None and row["sha"]:
         if row["edits"]:
             return {"sha": row["edits"]["sha"], "ref": files.edits_ref(task.id), "bundle": ""}
-        ref = files.final_ref(task.id) if task.status in runviews.DEAD else files.gate_ref(task.id)
+        final_ref = files.final_ref(task.id)
+        has_final = cache is not None and files._has(cache, final_ref)
+        ref = final_ref if task.status == "done" or has_final else files.gate_ref(task.id)
         return {"sha": row["sha"], "ref": ref, "bundle": row["bundle"]}
     res = task.result if isinstance(task.result, dict) else {}
     if task.status == "done" and isinstance(res.get("sha"), str) and res["sha"]:
@@ -125,20 +127,38 @@ def _base(cache, task, sha: str) -> str:
     return p.stdout.strip() if p.returncode == 0 and p.stdout.strip() else task.base
 
 
+def _numstat_rows(out: str) -> list[dict]:
+    """Parse `git diff --numstat -z`, including paths with tabs/newlines and renames."""
+    fields = out.split("\0")
+    result = []
+    i = 0
+    while i < len(fields) and fields[i]:
+        stats = fields[i].split("\t", 2)
+        i += 1
+        if len(stats) != 3:
+            continue
+        added, removed, path = stats
+        if not path:  # With -z a renamed path is represented by two following NUL fields.
+            if i + 1 >= len(fields):
+                break
+            i += 1
+            path = fields[i]
+            i += 1
+        result.append({"path": path, "added": int(added) if added.isdigit() else 0,
+                       "removed": int(removed) if removed.isdigit() else 0})
+    return result
+
+
 @router.get("/runs/{ref:path}/files")
 @mapped
 async def run_files(request: Request, ref: str):
     who = need_session(request)
     d = deps_of(request)
     task = runs.get_run(d["store"], who, ref, need="view")
-    sha = _artifact(d["store"], task)["sha"]
     cache = repocache.cache_for(d["settings"].data_dir, task.ws, task.repo)
-    out = files._git(cache, ["diff", "--numstat", _base(cache, task, sha), sha], check=False).stdout
-    res = []
-    for ln in out.splitlines():
-        a, r, path = (ln.split("\t", 2) + ["", "", ""])[:3]
-        res.append({"path": path, "added": int(a) if a.isdigit() else 0, "removed": int(r) if r.isdigit() else 0})
-    return res
+    sha = _artifact(d["store"], task, cache)["sha"]
+    out = files._git(cache, ["diff", "--numstat", "-z", _base(cache, task, sha), sha], check=False).stdout
+    return _numstat_rows(out)
 
 
 @router.get("/runs/{ref:path}/diff")
@@ -147,10 +167,10 @@ async def run_diff(request: Request, ref: str, path: str = ""):
     who = need_session(request)
     d = deps_of(request)
     task = runs.get_run(d["store"], who, ref, need="view")
-    sha = _artifact(d["store"], task)["sha"]
+    cache = repocache.cache_for(d["settings"].data_dir, task.ws, task.repo)
+    sha = _artifact(d["store"], task, cache)["sha"]
     if not path or path.startswith("-"):
         raise NotFound("path")
-    cache = repocache.cache_for(d["settings"].data_dir, task.ws, task.repo)
     p = files._git(cache, ["diff", _base(cache, task, sha), sha, "--", path], check=False)
     if p.returncode != 0 or not p.stdout:
         raise NotFound("path")
@@ -163,16 +183,24 @@ async def run_bundle(request: Request, ref: str):
     who = need_session(request)
     d = deps_of(request)
     task = runs.get_run(d["store"], who, ref, need="view")
-    art = _artifact(d["store"], task)
     cache = repocache.cache_for(d["settings"].data_dir, task.ws, task.repo)
+    art = _artifact(d["store"], task, cache)
     if art["ref"] and files._has(cache, art["ref"]):  # the same commit Files and Diff show
-        out = files.make_bundle(cache, task.id, os.path.join(d["settings"].data_dir, "bundles",
-                                                             f"{task.id}.{art['sha'][:8]}.bundle"), art["ref"])
+        out = await run_in_threadpool(
+            _make_bundle, cache, task.id,
+            os.path.join(d["settings"].data_dir, "bundles", f"{task.id}.{art['sha'][:8]}.bundle"),
+            art["ref"])
     elif art["bundle"] and os.path.isfile(art["bundle"]):
         out = art["bundle"]
     else:
         raise NotFound("files not ready")
     return FileResponse(out, media_type="application/octet-stream", filename=f"{task.name}.bundle")
+
+
+def _make_bundle(cache, task_id: str, out: str, ref: str) -> str:
+    """Serialize bundle creation with run deletion so cleanup cannot miss a late file."""
+    with cache.lock():
+        return files.make_bundle(cache, task_id, out, ref)
 
 
 @router.post("/runs/{ref:path}/give")

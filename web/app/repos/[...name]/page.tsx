@@ -40,7 +40,7 @@ export default function RepoDetailPage() {
             href={`/runs/new?repo=${encodeURIComponent(name)}`}
           />
         </HStack>
-        {repo && <Text color="secondary">Default branch {repo.default_branch}</Text>}
+        {repo && <Text color="secondary">Default branch {repo.default_branch ?? "unknown"}</Text>}
         <RunsTable runs={runs} />
       </VStack>
     </AppShell>

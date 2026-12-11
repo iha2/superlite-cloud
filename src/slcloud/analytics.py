@@ -150,7 +150,7 @@ def query(store: Store, who: Principal, frm: str | None, to: str | None, group_b
                            "pushed": sum(1 for r in b if r["pushed"])})
         return _csv(GROUP_FIELDS, groups) if fmt == "csv" else {"groups": groups}
 
-    page = rows[:limit]
+    page = rows if fmt == "csv" else rows[:limit]
     out = []
     for r in page:
         o = {f: r.get(f) for f in RAW_FIELDS if f != "run_id"}

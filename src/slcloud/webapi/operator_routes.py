@@ -8,9 +8,8 @@ from __future__ import annotations
 import functools
 import importlib
 import re
-import subprocess
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -94,6 +93,8 @@ def _member(store, ws: dict, member_id: str) -> dict:
 async def workspaces(request: Request):
     need_operator(request)
     store = deps_of(request)["store"]
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(days=30)
     out = []
     for w in _mod("operator").list_workspaces(store):
         row = store.query("SELECT id, created FROM workspaces WHERE name=?", (w["name"],))
@@ -103,7 +104,10 @@ async def workspaces(request: Request):
             (wid,))]
         live = store.query("SELECT COUNT(*) n FROM tasks WHERE workspace=? AND status NOT IN "
                            "('done','failed','cancelled')", (wid,))[0]["n"]
-        out.append({**w, "admins": admins, "live_runs": live, "runs_30d": w.get("runs", 0),
+        runs_30d = store.query(
+            "SELECT COUNT(*) n FROM tasks WHERE workspace=? AND julianday(created) BETWEEN julianday(?) AND julianday(?)",
+            (wid, cutoff.isoformat(), now.isoformat()))[0]["n"]
+        out.append({**w, "admins": admins, "live_runs": live, "runs_30d": runs_30d,
                     "created": row[0]["created"] if row else ""})
     return out
 
@@ -203,7 +207,7 @@ async def op_run_events(request: Request, name: str, ref: str = "", after: int =
         rows = store.query("SELECT status FROM tasks WHERE id=?", (tid,))
         return not rows or rows[0]["status"] in stream.TERMINAL
 
-    gen = stream.sse_lines(engine, tid, after, alive, time.sleep, run=task.name, finished=finished)
+    gen = stream.async_sse_lines(engine, tid, after, alive, run=task.name, finished=finished)
     return StreamingResponse(gen, media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
 
 
@@ -428,14 +432,10 @@ async def price_set(request: Request, model: str):
 
 
 # -- factory tokens: GET/PUT/DELETE /web/api/agent-tokens
-_run = subprocess.run  # tests swap this for a fake
-
-
-def _installed() -> list[dict]:
-    """The agents this server has, via the same `<agent> --version` probe as the bearer GET /api/agents."""
-    probe = setup.make_router(None, None, lambda: None, run=_run)
-    agents = next(r.endpoint for r in probe.routes if getattr(r, "path", "") == "/api/agents")
-    return agents(who=None)
+def _installed(data_dir: str) -> dict[str, str | None] | None:
+    """Read the inventory published by the worker."""
+    from slcloud import inventory
+    return inventory.read(data_dir)
 
 
 def _provider_of(agent: str) -> str:
@@ -458,11 +458,13 @@ async def tokens(request: Request):
     is_op = _mod("operator").is_operator(d["store"], who.member)
     rows = {r["provider"]: r for r in _mod("keys").list_factory_tokens(d["store"], d["vault"])}
     out = []
-    for info in await run_in_threadpool(_installed):
-        agent, version = info["name"], info["version"]
+    versions = await run_in_threadpool(_installed, d["settings"].data_dir)
+    for agent in setup.AGENTS:
+        version = versions.get(agent) if versions is not None else None
         row = rows.get(_provider_of(agent))
         installed = version is not None
-        hint = ("not installed on this server" if not installed
+        hint = ("worker inventory unavailable" if versions is None
+                else "not installed in worker sandbox" if not installed
                 else "" if row else "no factory token set")
         out.append({"agent": agent, "version": version or None, "installed": installed,
                     "masked": f"••••{row['tail']}" if row and is_op else None,

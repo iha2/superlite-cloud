@@ -193,11 +193,6 @@ _A_PW = "correct horse battery"
 _A_BASE = "/web/api/operator"
 
 
-class _AProc:
-    def __init__(self, rc, out=""):
-        self.returncode, self.stdout = rc, out
-
-
 @_a_pytest.fixture
 def a_env(tmp_path, monkeypatch):
     store = _a_Store(str(tmp_path / "s.db"))
@@ -217,9 +212,10 @@ def a_env(tmp_path, monkeypatch):
     for m in ids.values():
         store.exec("UPDATE members SET password=? WHERE id=?", (_a_accounts.hash_password(_A_PW), m))
     _a_operator.bootstrap(store, ids["op"])
-    # only claude and codex are installed on this server
-    monkeypatch.setattr(_a_routes, "_run", lambda argv, **kw: _AProc(0, f"{argv[0]} 1.2.3\n")
-                        if argv[0] in ("claude", "codex") else _AProc(127))
+    # only claude and codex are installed in the worker sandbox
+    monkeypatch.setattr(_a_routes, "_installed", lambda data_dir: {
+        name: f"{name} 1.2.3" if name in ("claude", "codex") else None
+        for name in ("claude", "codex", "gemini", "cursor")})
     tested = []
     monkeypatch.setattr(_a_keytest, "test_key",
                         lambda provider, key, **kw: (tested.append((provider, key)) or

@@ -44,14 +44,15 @@ class Store:
         self._db = sqlite3.connect(path, check_same_thread=False, timeout=30)
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA journal_mode=WAL")
-        with self._lock:
-            self.existed = bool(self._db.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks'").fetchone())
-            self._db.executescript(SCHEMA)
-            self._db.commit()
         if migrate:
             from . import migrate as _m
-            _m.apply(self, os.path.dirname(path) if path != ":memory:" else "", _version())
+            _m.apply(self, os.path.dirname(path) if path != ":memory:" else "", _version(), schema=SCHEMA)
+        else:
+            with self._lock:
+                self.existed = bool(self._db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks'").fetchone())
+                self._db.executescript(SCHEMA)
+                self._db.commit()
 
     def query(self, sql: str, params: tuple = ()) -> list[dict]:
         with self._lock:

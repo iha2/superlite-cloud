@@ -237,6 +237,16 @@ describe("settings", () => {
 });
 
 describe("insights", () => {
+  it("scopes every analytics request and export to an operator's workspace", async () => {
+    me.mockResolvedValue({ ...chris, operator: true });
+    wrap(<Insights />);
+    await screen.findByRole("link", { name: "Download CSV" });
+    expect(an.query).toHaveBeenCalledTimes(3);
+    for (const [params] of an.query.mock.calls) expect(params.workspace).toBe("demo");
+    expect(an.csvUrl).toHaveBeenLastCalledWith(expect.objectContaining({ workspace: "demo" }));
+    expect(an.curl).toHaveBeenLastCalledWith(expect.objectContaining({ workspace: "demo" }), expect.any(String));
+  });
+
   it("insights_stats", async () => {
     wrap(<Insights />);
     expect(await screen.findByText("42")).toBeTruthy();

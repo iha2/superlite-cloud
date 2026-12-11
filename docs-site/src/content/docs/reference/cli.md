@@ -11,6 +11,7 @@ sidebar:
 
 ```text
 slcloud init [name] --member H
+slcloud operator bootstrap <handle>
 slcloud token create <ws> <role> --member H [--email E]
 slcloud member list | rename | email | role
 slcloud invite H [--email E]
@@ -26,6 +27,7 @@ slcloud serve | worker
 | Command | What it does |
 |---|---|
 | `slcloud init [name] [--member <handle>]` | Creates a workspace (default name `team`) and its admin member, then prints `token:` and `invite:`. Without `--member` the handle is `<name>-admin`. |
+| `slcloud operator bootstrap <handle>` | Locally promotes an active, enrolled admin when no operator exists; invalidates their outstanding invites. |
 | `slcloud token create <workspace> <role> --member <handle> [--email <email>]` | Prints a new token. The role is `admin` or `member`; the workspace is its id or name. A new handle needs `--email`. |
 | `slcloud member list [--workspace W]` | Prints `handle  email  role` for each member. |
 | `slcloud member rename <handle> <new>` | Renames a member. |

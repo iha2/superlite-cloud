@@ -30,6 +30,12 @@ function TokensBody() {
     const n = name.trim().slice(0, MAX_NAME);
     if (!n) return;
     const r = await api.createToken(n);
+    if (r.error || !r.env) {
+      setCreated(null);
+      setError(r.error ?? "could not create token");
+      return;
+    }
+    setError(null);
     setCreated(r.env);
     setName("");
     await load();

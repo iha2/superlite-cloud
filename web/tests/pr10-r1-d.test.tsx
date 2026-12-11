@@ -73,6 +73,40 @@ describe("run feed event kinds (c4893987225)", () => {
 });
 
 describe("run list refresh (c4893987293)", () => {
+  it("refreshes on stream open and reconnect without replayed events", async () => {
+    const real = globalThis.setTimeout;
+    let reconnect: (() => void) | undefined;
+    vi.stubGlobal("setTimeout", ((fn: () => void, ms?: number) => {
+      if (ms === 2000) {
+        reconnect = fn;
+        return 0 as unknown as ReturnType<typeof setTimeout>;
+      }
+      return real(fn, ms);
+    }) as typeof setTimeout);
+    runs.mockResolvedValue([row({ status: "queued" })]);
+    const { result } = renderHook(() => useRuns("team"));
+    await waitFor(() => expect(result.current.runs[0]?.status).toBe("queued"));
+    runs.mockResolvedValue([row({ status: "running" })]);
+    act(() => StubES.all[0].onopen?.());
+    await waitFor(() => expect(result.current.runs[0]?.status).toBe("running"));
+    act(() => StubES.all[0].onerror?.());
+    runs.mockResolvedValue([row({ status: "done" })]);
+    act(() => reconnect?.());
+    expect(StubES.all).toHaveLength(2);
+    act(() => StubES.all[1].onopen?.());
+    await waitFor(() => expect(result.current.runs[0]?.status).toBe("done"));
+  });
+
+  it("does not apply an ambiguous status to duplicate refs", async () => {
+    const list = [row({ id: "t_old", status: "done" }), row({ id: "t_new", status: "queued" })];
+    runs.mockResolvedValueOnce(list);
+    const { result } = renderHook(() => useRuns("team"));
+    await waitFor(() => expect(result.current.runs).toHaveLength(2));
+    runs.mockImplementation(() => new Promise(() => {}));
+    act(() => StubES.all[0].emit("status", { ref: "sam/cache_bug", to: "running" }));
+    expect(result.current.runs.map((r) => r.status)).toEqual(["done", "queued"]);
+  });
+
   it("status_event_reloads_the_whole_row", async () => {
     runs.mockResolvedValueOnce([row()]);
     const { result } = renderHook(() => useRuns("team"));
@@ -142,6 +176,10 @@ describe("repo matching (c4893987019)", () => {
     expect(sameRepo("https://github.com/acme/web.git", repo, "acme/web")).toBe(true);
     expect(sameRepo("acme/web", repo, "acme/web")).toBe(true); // older runs stored the display name
     expect(sameRepo("https://github.com/acme/other", repo, "acme/web")).toBe(false);
-    expect(sameRepo("https://github.com/acme/web.git", null, "acme/web")).toBe(true); // repo list not loaded yet
+    expect(sameRepo("https://gitlab.com/acme/web", repo, "acme/web")).toBe(false);
+    expect(sameRepo("git@gitlab.com:acme/web.git", repo, "acme/web")).toBe(false);
+    expect(sameRepo("gitlab.com/acme/web", repo, "acme/web")).toBe(false);
+    expect(sameRepo("https://github.com/acme/web.git", null, "acme/web")).toBe(false);
+    expect(sameRepo("acme/web", null, "acme/web")).toBe(true);
   });
 });

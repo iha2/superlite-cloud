@@ -23,10 +23,11 @@ import { repoHref } from "@/lib/repoHref";
 
 function Access({ repo }: { repo: Repo }) {
   if (repo.error) return <Badge label={repo.error} variant="error" className={styles.square} />;
+  const label = (name: string, value: boolean | null) => `${name} ${value === null ? "unknown" : value ? "ok" : "no"}`;
   return (
     <HStack gap={1}>
-      <Badge label="read" variant={repo.read ? "success" : "neutral"} className={styles.square} />
-      <Badge label="push" variant={repo.push ? "success" : "neutral"} className={styles.square} />
+      <Badge label={label("read", repo.read)} variant={repo.read ? "success" : "neutral"} className={styles.square} />
+      <Badge label={label("push", repo.push)} variant={repo.push ? "success" : "neutral"} className={styles.square} />
     </HStack>
   );
 }
@@ -122,7 +123,7 @@ export default function ReposPage() {
           <Text color="secondary">
             {check.error
               ? check.error
-              : `read ${check.read ? "ok" : "no"}, push ${check.push ? "ok" : "no"}${
+              : `read ${check.read ? "ok" : "no"}, push ${check.push === null ? "unknown" : check.push ? "ok" : "no"}${
                   check.default_branch ? `, default branch ${check.default_branch}` : ""
                 }`}
           </Text>
