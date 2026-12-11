@@ -414,6 +414,12 @@ The goal is to try out everything the server can do from the browser, not only f
 13. On a done run, open **Files** (changed files with diffs, fetch command, bundle). **Give** it to pat: it leaves chris's Mine tab and shows in pat's.
 14. **Settings → Model keys:** as chris, set an OpenAI key (it shows masked); pat sees "set" but cannot edit. **Settings → Webhooks:** add one, send a test, remove it.
 15. **/insights:** lessons list, with approve and withdraw for admins and read-only for members; stats show per-agent runs and cost.
+21. **Analytics.**
+    - With a token from /tokens, run `curl -H "Authorization: Bearer slc_…" "$URL/api/analytics?group_by=person&from=2026-11-01&format=csv"`: it returns CSV with one row per person.
+    - With no `group_by` it returns raw per-run rows and a `next` cursor; calling again with `since=<next>` returns only newer rows.
+    - As pat (a member) you get only pat's runs; as admin chris the workspace; as operator chris with `workspace=all`, every workspace. A member asking for `workspace=all` gets 403.
+    - Insights shows the same totals the endpoint returns, plus **Download CSV** and a copyable curl line.
+    - A deleted run still counts.
 19. **Credit.** Every run shows **Started by** in the runs table and on its page, and it never changes. pat starts a run and gives it to chris: the page reads "Started by pat · owned by chris". The result says the commits are authored by pat <pat@…> and committed by superlite-cloud, and the PR text carries "Started by @pat via superlite-cloud". **Insights → People** lists runs started, done, done rate, time saved and pushed branches per person. Deleting a finished run, or removing its starter from the workspace, leaves these counts unchanged; a removed member shows as "pat (removed)".
 20. **Delete and undo.**
     - Operator: **Delete workspace** is refused while runs are live, needs the workspace name typed, then shows "Deleted · Undo (30 days)" and locks its members. You can't delete your own workspace.
@@ -483,7 +489,15 @@ So the new paths must be added to `_Front`, or they get a 401: `/web/api/*` goes
 - Decided (try-out): developers get credit for their runs.
   - `runs.started_by` is set at creation and never changes; Give and member removal change only `owner`.
   - The worker commits with the starter as git author (name and account email) and the factory as committer. Branch and PR text say "Started by @handle via superlite-cloud".
-  - Insights gets a People table. Deleting a run keeps a credit row (`run_credits`: starter, outcome, minutes, pushed), so stats survive.
+  - Insights gets a People table. Deleting a run keeps its `run_metrics` row, so stats survive.
+- Decided (try-out): analytics.
+  - No new database: a `run_metrics` table in the existing SQLite store gets one row per run, written when the run ends. Fields: run id, workspace, started_by, owner, agent, repo, outcome, created and ended times, queued/running/waiting/total minutes, human-wait minutes, nudges, questions, pushed, files changed, tokens in/out and cost_usd (null when the agent doesn't report them; Claude Code's final result does).
+  - A migration backfills rows for existing runs from `tasks`, `events` and `task_files`.
+  - `GET /api/analytics` (bearer token) and `GET /web/api/analytics` (cookie) share one function.
+    - Params: `from`, `to`, `group_by=person|agent|repo|day|week` (or none, for raw rows), `format=json|csv`, `since=<cursor>` with `next` for incremental pulls.
+    - Scope by role: a member sees their own runs, an admin the workspace, an operator may pass `workspace=all`.
+  - Insights reads the same endpoint.
+  - Assumption: SQLite is enough at this scale; no warehouse.
 - Decided (try-out): deletes.
   - Workspace delete is a soft delete: members are locked at once, there is a 30-day undo, then a purge. It is refused while runs are live.
   - Admins can also unlock or remove members, cancel invites and remove model keys. Owners or admins can delete finished runs.
