@@ -327,6 +327,28 @@ These are rough layouts. The prototype decides nav placement, density and colors
 +--------------------------------------------------------------------------------------+
 ```
 
+**Setup** `/setup`: agent tokens for the whole factory (operators edit; everyone else sees set / not set)
+
+```text
++--------------------------------------------------------------------------------------+
+|  Setup                                                                               |
+|  +-- Agents on this factory ---------------------------------------------------------+|
+|  | Agent   Version   Status        Factory token                                    ||
+|  | claude  2.4.1     ✓ ready       ****x9Qa  set by chris · tested 1h ago [Replace] ||
+|  | codex   0.9.0     ✗ no token    not set                                 [Add]    ||
+|  | gemini  —         ✗ not installed                                                ||
+|  +-----------------------------------------------------------------------------------+|
+|  Add token for codex:  [ ••••••••••••••••••        ]  ( Test and save )              |
+|    How to get one:  claude → `claude setup-token` · codex → `codex login --token`    |
+|  Every workspace's runs use the factory token unless the workspace sets its own key  |
+|  under Settings → Model keys, which wins.                                            |
+|                                                                                      |
+|  +-- Connect your terminal ---------------------------------------------------------+ |
+|  | [ claude v ]  superlite-cli cloud login --url https://cloud.example.com  [copy]  | |
+|  +----------------------------------------------------------------------------------+ |
++--------------------------------------------------------------------------------------+
+```
+
 **Operator console** `/operator` (operators only; anyone else gets a 404)
 
 ```text
@@ -392,6 +414,7 @@ The goal is to try out everything the server can do from the browser, not only f
 13. On a done run, open **Files** (changed files with diffs, fetch command, bundle). **Give** it to pat: it leaves chris's Mine tab and shows in pat's.
 14. **Settings → Model keys:** as chris, set an OpenAI key (it shows masked); pat sees "set" but cannot edit. **Settings → Webhooks:** add one, send a test, remove it.
 15. **/insights:** lessons list, with approve and withdraw for admins and read-only for members; stats show per-agent runs and cost.
+18. **/setup**, as operator chris: add a factory token for codex. It is tested before saving ("bad…" is rejected), then shows masked with who set it, and codex turns "✓ ready". As admin pat (not an operator), tokens show only set / not set, with no inputs. A run in a workspace with no codex model key uses the factory token; a workspace key, when set, wins. Token values never come back from any API or log.
 17. **/repos** lists the workspace's repos with live-run counts that update live. **Add repo** with a URL checks access before saving: a public repo without push access shows "✗ push" and is added with a warning, and an unreachable URL is refused with the git error. The new repo appears in New run's repo picker. As admin, removing a repo with live runs is refused.
 16. As operator chris, **/operator** lists every workspace. Create "acme" (you get an invite link), open it, lock a member, and grant pat operator: pat now sees /operator. Revoking the last operator is refused. A non-operator gets 404 on /operator and its API.
 
@@ -450,6 +473,7 @@ So the new paths must be added to `_Front`, or they get a 401: `/web/api/*` goes
 - Prototype decides: nav layout (top or side), the table density, and the colors of the theme in light and dark mode.
 - Decided (try-out): a markdown plan reader on the run page, using Astryx `Markdown`, which injects no raw HTML and sanitizes links. In the real build it is served by `GET /web/api/runs/<ref>/plan` as `{plans:[{path, markdown}]}` for view access or more. The files are read from the run's plan-gate commit in the repo cache (`files.py` / `files_api.py` already publish them at plan waits), with masked secrets and a size cap.
 - Decided (try-out): the web covers the whole product (new run, give, files, lessons and stats, webhooks, model keys in Settings) and adds a new server-wide **operator** role with view-and-manage access to every workspace. The first operator comes from the CLI; after that, operators grant it in the UI. The last operator is protected, and operator actions are audited. Ruling: an Opus security review is required on the operator and key paths at integration.
+- Decided (try-out): Setup holds **factory-wide agent tokens** (one per agent, e.g. a Claude `setup-token`), stored encrypted server-wide like workspace keys and editable by operators only. Precedence at run start: the workspace model key, then the factory token. Setup sits last in the nav. Assumption: "factory wide" means every workspace on this server.
 - Decided (try-out): a `/repos` page over the existing per-workspace repo caches (`repocache.py`), plus a small `repos` table for the ones added by hand. Its access check uses the worker's own git credentials. Assumption: setting up credentials for private repos (deploy keys or tokens) is out of scope; the page only reports "needs auth".
 - Decided (try-out): status badges are square and centered. The shell uses Astryx `AppShell`, so the nav collapses into a drawer on narrow widths instead of vanishing.
 
