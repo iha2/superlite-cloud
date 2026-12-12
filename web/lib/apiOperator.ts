@@ -35,9 +35,9 @@ export const opApi = {
     errOf(await call("PUT", `/workspaces/${enc(wid)}/members/${enc(memberId)}/role`, { role })),
   lock: async (wid: string, memberId: string): Promise<Err> =>
     errOf(await call("POST", `/workspaces/${enc(wid)}/members/${enc(memberId)}/lock`, {})),
-  invite: async (wid: string, handle: string): Promise<{ url?: string } & Err> => {
+  invite: async (wid: string, handle: string, email: string): Promise<{ url?: string } & Err> => {
     try {
-      const r = await call("POST", `/workspaces/${enc(wid)}/invites`, { handle });
+      const r = await call("POST", `/workspaces/${enc(wid)}/invites`, { handle, email });
       return r.ok ? ((r.json ?? {}) as { url?: string }) : errOf(r);
     } catch {
       return { error: "request failed (network error)" };

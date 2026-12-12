@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 from .auth import Principal
-from . import files, filestore, migrate, repocache, runs
+from . import files, filestore, migrate, repocache, repos, runs
 from .adapters import redact
 from .errors import BadTransition, NotFound
 
@@ -64,7 +64,7 @@ def _summary(store: Store, who: Principal, row: dict, handles: dict[str, str]) -
     step, doing = _progress(store, row["id"]) if live else ("", "")
     return {"id": row["id"], "name": row["name"], "ref": f"{owner}/{row['name']}", "owner_handle": owner,
             "started_by": handles.get(row.get("started_by") or row["owner"], ""),
-            "repo": row["repo"] or "", "agent": row["agent"] or "", "status": row["status"],
+            "repo": repos.display_url(row["repo"] or ""), "agent": row["agent"] or "", "status": row["status"],
             "step": step, "doing": doing, "created": row["created"] or "", "updated": row["updated"] or "",
             "access": runs.access(store, who, task)}
 

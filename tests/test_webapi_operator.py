@@ -203,3 +203,23 @@ def test_built_app_sets_factory_token_with_real_vault(tmp_path, monkeypatch):
     ct = store.query("SELECT ciphertext FROM factory_tokens WHERE agent='openai'")[0]["ciphertext"]
     assert "secret" not in ct and Vault(store, "k").unseal(ct) == "sk-secret-abcd1234"
     assert len(store.query("SELECT 1 FROM audit WHERE action='factory_token.set'")) == 1
+
+
+def test_operator_invite_email(env):
+    login(env, "op1")
+    c, acme = env.c, env.ws["acme"]
+    url = f"{BASE}/workspaces/{acme}/invites"
+    r = c.post(url, json={"handle": "newbie", "email": "New@Example.com"}, headers=ORIGIN)
+    assert r.status_code == 200
+    row = env.store.query("SELECT id, email FROM members WHERE handle='newbie'")[0]
+    assert row["email"] == "new@example.com"
+    members.require_email(env.store, acme, row["id"])
+    for bad in ("nope", "ada@example.com", 5):
+        r = c.post(url, json={"handle": "other", "email": bad}, headers=ORIGIN)
+        assert r.status_code == 400, bad
+    assert not env.store.query("SELECT 1 FROM members WHERE handle='other'")
+    # re-invite with an email sets it; a duplicate is refused
+    assert c.post(url, json={"handle": "bob", "email": "bob2@example.com"}, headers=ORIGIN).status_code == 200
+    assert env.store.query("SELECT email FROM members WHERE id=?", (env.ids["bob"],))[0]["email"] == "bob2@example.com"
+    assert c.post(url, json={"handle": "bob", "email": "ada@example.com"}, headers=ORIGIN).status_code == 400
+    assert "example.com" not in "".join(str(v) for a in audit(env, "member.email") for v in dict(a).values())

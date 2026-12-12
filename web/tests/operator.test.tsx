@@ -156,8 +156,10 @@ describe("operator drill", () => {
     render(wrap(<Drill />));
     const input = await screen.findByLabelText(/invite handle/i) as HTMLInputElement;
     fireEvent.change(input, { target: { value: "sam" } });
+    fireEvent.change(screen.getByLabelText(/invite email/i), { target: { value: "sam@example.com" } });
     await clickReady("Create invite");
     expect(await screen.findByText("invite denied")).toBeTruthy();
+    expect(o.invite).toHaveBeenCalledWith(expect.anything(), "sam", "sam@example.com");
     expect(input.value).toBe("sam");
     expect(screen.queryByText(/undefined/)).toBeNull();
     await clickReady("Create invite");

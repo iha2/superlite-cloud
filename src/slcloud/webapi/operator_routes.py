@@ -19,6 +19,7 @@ from slcloud import accounts, adapters, errors, members, runs as runsmod, runvie
 from slcloud.auth import Principal
 from slcloud.errors import BadRequest, BadTransition, Conflict, Forbidden, NotFound, Rejected
 
+from .account import invite_email
 from .common import ApiError, deps_of, need_session
 
 router = APIRouter()
@@ -362,15 +363,20 @@ async def member_invite(request: Request, wid: str):
     who = need_operator(request)
     store = deps_of(request)["store"]
     ws = _ws(store, wid)
-    handle = _s(await _body(request), "handle").lower()
+    body = await _body(request)
+    handle = _s(body, "handle").lower()
+    email = invite_email(body)  # before any write
     rows = store.query("SELECT id, workspace, removed FROM members WHERE handle=?", (handle,))
     if rows:
         if rows[0]["workspace"] != ws["id"] or rows[0]["removed"]:
             raise ApiError(404, "not found")
         mid = rows[0]["id"]
+        if email is not None:
+            members.set_email(store, mid, email)  # ValueError -> 400 via @mapped
+            _audit(store, who.member, ws["id"], "member.email", mid)  # never the address
     else:
         try:
-            mid = members.create_member(store, ws["id"], handle, None, "member")
+            mid = members.create_member(store, ws["id"], handle, email, "member")
         except errors.HandleTaken:
             raise ApiError(409, "handle taken") from None
     code = accounts.create_invite(store, mid, time.time())

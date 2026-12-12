@@ -117,6 +117,16 @@ def _valid_email(e: str) -> bool:
             and not any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in e))
 
 
+def invite_email(b: dict) -> str | None:
+    """The optional `email` of an invite body: None when absent or blank, 400 when present and invalid."""
+    v = b.get("email")
+    if v is None or (isinstance(v, str) and not v.strip()):
+        return None
+    if not isinstance(v, str) or not _valid_email(v.strip()):
+        raise ApiError(400, "enter a valid email address")
+    return v.strip()
+
+
 @router.put("/me/email")
 async def me_email(request: Request):
     who = need_session(request)
@@ -243,6 +253,23 @@ async def member_role(request: Request, member_id: str):
     return {}
 
 
+@router.put("/members/{member_id}/email")
+async def member_email(request: Request, member_id: str):
+    who = need_admin(request)
+    store = deps_of(request)["store"]
+    _target(store, who, member_id)
+    _not_operator(store, who, member_id)
+    email = _s(await _body(request), "email").strip()
+    if not _valid_email(email):
+        raise ApiError(400, "enter a valid email address")
+    try:
+        members.set_email(store, member_id, email)
+    except ValueError as e:
+        raise ApiError(400, str(e)) from None
+    audit(store, who.member, who.workspace, "member.email", member_id)  # never the address
+    return {}
+
+
 @router.get("/invites")
 async def invites_list(request: Request):
     who = need_admin(request)
@@ -253,16 +280,24 @@ async def invites_list(request: Request):
 async def invite_create(request: Request):
     who = need_admin(request)
     store = deps_of(request)["store"]
-    ref = _s(await _body(request), "member").strip().lower()
+    body = await _body(request)
+    ref = _s(body, "member").strip().lower()
+    email = invite_email(body)  # before any write
     rows = store.query("SELECT id, workspace, removed FROM members WHERE id=? OR handle=?", (ref, ref))
     if rows:
         if rows[0]["workspace"] != who.workspace or rows[0]["removed"]:
             raise ApiError(404, "not found")
         mid = rows[0]["id"]
         _not_operator(store, who, mid)
+        if email is not None:
+            try:
+                members.set_email(store, mid, email)
+            except ValueError as e:
+                raise ApiError(400, str(e)) from None
+            audit(store, who.member, who.workspace, "member.email", mid)  # never the address
     else:
         try:
-            mid = members.create_member(store, who.workspace, ref, None, "member")
+            mid = members.create_member(store, who.workspace, ref, email, "member")
         except HandleTaken:
             raise ApiError(409, "handle taken") from None
         except ValueError as e:

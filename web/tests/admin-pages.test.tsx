@@ -17,6 +17,7 @@ vi.mock("@/lib/api", () => ({
     invites: vi.fn(),
     cancelInvite: vi.fn(),
     createInvite: vi.fn(),
+    setMemberEmail: vi.fn(),
     agents: vi.fn(),
     keys: vi.fn(),
     saveKey: vi.fn(),
@@ -138,6 +139,7 @@ describe("members", () => {
     render(wrap(<Members />));
     const input = await screen.findByLabelText(/invite handle/i) as HTMLInputElement;
     fireEvent.change(input, { target: { value: "dana" } });
+    fireEvent.change(screen.getByLabelText(/invite email/i), { target: { value: "dana@example.com" } });
     await clickReady("Create invite");
     expect(await screen.findByText("handle taken")).toBeTruthy();
     expect(input.value).toBe("dana");
@@ -156,11 +158,37 @@ describe("members", () => {
     await clickReady(/^lock/i);
     await waitFor(() => expect(m.lockMember).toHaveBeenCalledWith("m_1"));
     fireEvent.change(await screen.findByLabelText(/invite handle/i), { target: { value: "dana" } });
+    fireEvent.change(screen.getByLabelText(/invite email/i), { target: { value: "dana@example.com" } });
     await clickReady(/create invite/i);
     expect(
       await screen.findByText(`${window.location.origin}/register?code=c0de`),
     ).toBeTruthy();
-    expect(m.createInvite).toHaveBeenCalledWith("dana");
+    expect(m.createInvite).toHaveBeenCalledWith("dana", "dana@example.com");
+  });
+
+  it("invite_requires_an_email", async () => {
+    m.members.mockResolvedValue([]);
+    render(wrap(<Members />));
+    fireEvent.change(await screen.findByLabelText(/invite handle/i), { target: { value: "dana" } });
+    await clickReady(/create invite/i);
+    expect(await screen.findByText("enter the new member's email address")).toBeTruthy();
+    expect(m.createInvite).not.toHaveBeenCalled();
+  });
+
+  it("member_email_edit", async () => {
+    m.members.mockResolvedValue([mem]);
+    m.setMemberEmail.mockResolvedValueOnce({ error: "email already in use" }).mockResolvedValueOnce({});
+    render(wrap(<Members />));
+    await clickReady(/edit email of pat/i);
+    const input = (await screen.findByLabelText(/email for pat/i)) as HTMLInputElement;
+    expect(input.value).toBe("pat@example.com");
+    fireEvent.change(input, { target: { value: "pat2@example.com" } });
+    await clickReady("Save email");
+    expect(await screen.findByText("email already in use")).toBeTruthy();
+    expect(m.setMemberEmail).toHaveBeenCalledWith("m_1", "pat2@example.com");
+    await clickReady("Save email");
+    await waitFor(() => expect(screen.queryByLabelText(/email for pat/i)).toBeNull());
+    expect(screen.queryByText("email already in use")).toBeNull();
   });
 
   it("members_unlock_remove_cancel", async () => {

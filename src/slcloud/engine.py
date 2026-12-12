@@ -62,7 +62,9 @@ class Task:
                    r.get("orchestrator") or "ai", r.get("waiting_on"), r.get("started_by"))
 
     def public(self) -> dict:
-        return {k: getattr(self, k) for k in PUBLIC}
+        out = {k: getattr(self, k) for k in PUBLIC}
+        out["repo"] = repos.display_url(out["repo"])
+        return out
 
 
 class Engine:

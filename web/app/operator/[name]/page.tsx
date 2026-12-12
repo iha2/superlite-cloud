@@ -38,6 +38,7 @@ function Drill({ wid }: { wid: string }) {
   const [tab, setTab] = useState<TabId>("members");
   const [error, setError] = useState<string | null>(null);
   const [handle, setHandle] = useState("");
+  const [email, setEmail] = useState("");
   const [link, setLink] = useState<string | null>(null);
   const [removing, setRemoving] = useState<Member | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -54,7 +55,12 @@ function Drill({ wid }: { wid: string }) {
   async function invite() {
     const h = handle.trim();
     if (!h) return;
-    const r = await opApi.invite(wid, h);
+    const e = email.trim();
+    if (!e) {
+      setError("enter the new member's email address");
+      return;
+    }
+    const r = await opApi.invite(wid, h, e);
     if (r.error || !r.url) {
       setLink(null);
       setError(r.error ?? "could not create invite");
@@ -63,6 +69,7 @@ function Drill({ wid }: { wid: string }) {
     setError(null);
     setLink(`${window.location.origin}${r.url}`);
     setHandle("");
+    setEmail("");
   }
 
   if (data === undefined) return null;
@@ -138,6 +145,7 @@ function Drill({ wid }: { wid: string }) {
           />
           <HStack gap={2} align="end">
             <TextInput width="20rem" label="Invite handle" value={handle} onChange={setHandle} onEnter={invite} />
+            <TextInput width="20rem" type="email" label="Invite email" value={email} onChange={setEmail} onEnter={invite} />
             <Button label="Create invite" variant="primary" clickAction={invite} />
           </HStack>
           {link && <CopyBlock text={link} />}

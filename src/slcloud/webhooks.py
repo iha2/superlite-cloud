@@ -7,6 +7,7 @@ import hmac
 import ipaddress
 import json
 import socket
+import time
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
@@ -19,6 +20,7 @@ from .store import Store
 
 # task status -> the event name a hook subscribes to (statuses not listed use their own name)
 _EVENT_OF = {"running": "started"}
+_TOTAL_BUDGET = 10.0  # seconds across all addresses of one delivery
 _MAX_TRIES = 4  # addresses tried per delivery, so a host with many dead records cannot stall it
 
 
@@ -54,10 +56,14 @@ class Notifier:
             try:
                 body_headers = {"Content-Type": "application/json",
                                 "X-Slcloud-Signature": sign(h["secret"] or "", body)}
+                deadline = time.monotonic() + _TOTAL_BUDGET
                 for ip in _public_addrs(h["url"], self._resolve)[:_MAX_TRIES]:  # in resolver order; next one on a connect failure
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        break
                     url, host_hdr, ext = _pinned(h["url"], ip)
                     try:
-                        r = self._post(url, content=body, headers={**body_headers, **host_hdr}, timeout=10,
+                        r = self._post(url, content=body, headers={**body_headers, **host_hdr}, timeout=left,
                                        follow_redirects=False, extensions=ext)
                     except Exception:
                         continue

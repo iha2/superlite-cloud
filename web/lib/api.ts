@@ -91,9 +91,10 @@ export const api = {
   removeMember: (id: string) => write("DELETE", `/members/${enc(id)}`),
   invites: () => read<Invite[]>("/invites", []),
   cancelInvite: (code: string) => write("DELETE", `/invites/${enc(code)}`),
-  createInvite: async (member: string): Promise<{ code?: string; url?: string } & Err> => {
+  setMemberEmail: (id: string, email: string) => write("PUT", `/members/${enc(id)}/email`, { email }),
+  createInvite: async (member: string, email: string): Promise<{ code?: string; url?: string } & Err> => {
     try {
-      const r = await call("POST", "/invites", { member });
+      const r = await call("POST", "/invites", { member, email });
       return r.ok ? ((r.json ?? {}) as { code?: string; url?: string }) : errOf(r);
     } catch {
       return { error: "request failed (network error)" };

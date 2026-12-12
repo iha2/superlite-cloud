@@ -72,16 +72,31 @@ describe("api", () => {
   it("creation_errors_include_server_and_fallback_messages", async () => {
     vi.stubGlobal("fetch", reply(400, { error: "invalid input" }));
     expect(await api.createToken("bad")).toEqual({ error: "invalid input" });
-    expect(await api.createInvite("bad")).toEqual({ error: "invalid input" });
-    expect(await opApi.invite("acme", "bad")).toEqual({ error: "invalid input" });
+    expect(await api.createInvite("bad", "bad@example.com")).toEqual({ error: "invalid input" });
+    expect(await opApi.invite("acme", "bad", "bad@example.com")).toEqual({ error: "invalid input" });
     vi.stubGlobal("fetch", reply(503, null));
     expect(await api.createToken("bad")).toEqual({ error: "request failed (503)" });
-    expect(await api.createInvite("bad")).toEqual({ error: "request failed (503)" });
-    expect(await opApi.invite("acme", "bad")).toEqual({ error: "request failed (503)" });
+    expect(await api.createInvite("bad", "bad@example.com")).toEqual({ error: "request failed (503)" });
+    expect(await opApi.invite("acme", "bad", "bad@example.com")).toEqual({ error: "request failed (503)" });
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("offline")));
     expect(await api.createToken("bad")).toEqual({ error: "request failed (network error)" });
-    expect(await api.createInvite("bad")).toEqual({ error: "request failed (network error)" });
-    expect(await opApi.invite("acme", "bad")).toEqual({ error: "request failed (network error)" });
+    expect(await api.createInvite("bad", "bad@example.com")).toEqual({ error: "request failed (network error)" });
+    expect(await opApi.invite("acme", "bad", "bad@example.com")).toEqual({ error: "request failed (network error)" });
+  });
+
+  it("invite_and_member_email_bodies", async () => {
+    const f = reply(200, {});
+    vi.stubGlobal("fetch", f);
+    await api.createInvite("dana", "dana@example.com");
+    await opApi.invite("w_1", "dana", "dana@example.com");
+    await api.setMemberEmail("m_1", "dana@example.com");
+    const calls = f.mock.calls as unknown as [string, RequestInit][];
+    expect(calls[0][0]).toBe("/web/api/invites");
+    expect(JSON.parse(calls[0][1].body as string)).toEqual({ member: "dana", email: "dana@example.com" });
+    expect(JSON.parse(calls[1][1].body as string)).toEqual({ handle: "dana", email: "dana@example.com" });
+    expect(calls[2][0]).toBe("/web/api/members/m_1/email");
+    expect(calls[2][1].method).toBe("PUT");
+    expect(JSON.parse(calls[2][1].body as string)).toEqual({ email: "dana@example.com" });
   });
 
   it("approve_is_respond", async () => {

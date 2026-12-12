@@ -7,6 +7,7 @@ import io
 from datetime import date, timedelta
 from typing import TYPE_CHECKING
 
+from .repos import display_url
 from .errors import BadRequest, Forbidden
 
 if TYPE_CHECKING:
@@ -74,6 +75,8 @@ def _group_key(by: str, r: dict) -> str:
             return (date.fromisoformat(d) - timedelta(days=date.fromisoformat(d).weekday())).isoformat()
         except ValueError:
             return ""
+    if by == "repo":
+        return display_url(str(r["repo"] or ""))
     return str(r[{"person": "started_by", "agent": "agent", "repo": "repo", "model": "model",
                   "workspace": "workspace"}[by]] or "")
 
@@ -160,6 +163,7 @@ def query(store: Store, who: Principal, frm: str | None, to: str | None, group_b
     for r in page:
         o = {f: r.get(f) for f in RAW_FIELDS if f != "run_id"}
         o["run_id"] = r["task"]
+        o["repo"] = display_url(o["repo"])
         o["pushed"] = bool(r["pushed"])
         for k in ("tokens_in", "tokens_out"):
             o[k] = o[k] or 0

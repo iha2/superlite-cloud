@@ -19,6 +19,8 @@ import type { Invite, Me, Member } from "@/lib/types";
 function MembersBody({ me }: { me: Me }) {
   const [members, setMembers] = useState<Member[]>([]);
   const [handle, setHandle] = useState("");
+  const [email, setEmail] = useState("");
+  const [editing, setEditing] = useState<{ member: Member; value: string } | null>(null);
   const [link, setLink] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [invites, setInvites] = useState<Invite[]>([]);
@@ -62,7 +64,12 @@ function MembersBody({ me }: { me: Me }) {
   async function invite() {
     const h = handle.trim();
     if (!h) return;
-    const r = await api.createInvite(h);
+    const e = email.trim();
+    if (!e) {
+      setError("enter the new member's email address");
+      return;
+    }
+    const r = await api.createInvite(h, e);
     if (r.error || !r.url) {
       setLink(null);
       setError(r.error ?? "could not create invite");
@@ -71,7 +78,18 @@ function MembersBody({ me }: { me: Me }) {
     setError(null);
     setLink(`${window.location.origin}${r.url}`);
     setHandle("");
+    setEmail("");
     await load();
+  }
+
+  async function saveEmail() {
+    if (!editing) return;
+    const r = await api.setMemberEmail(editing.member.id, editing.value.trim());
+    setError(r.error ?? null);
+    if (!r.error) {
+      setEditing(null);
+      await load();
+    }
   }
 
   return (
@@ -116,6 +134,12 @@ function MembersBody({ me }: { me: Me }) {
                   ) : (
                     <Button label="Lock" variant="destructive" size="sm" clickAction={() => lock(x.id)} />
                   )}
+                  <Button
+                    label="Email"
+                    size="sm"
+                    aria-label={`Edit email of ${x.handle}`}
+                    clickAction={() => setEditing({ member: x, value: x.email })}
+                  />
                   <Button label="Remove" variant="destructive" size="sm" clickAction={() => setRemoving(x)} />
                 </HStack>
               ),
@@ -123,8 +147,23 @@ function MembersBody({ me }: { me: Me }) {
         ]}
         emptyState={<Empty>No members yet</Empty>}
       />
+      {editing && (
+        <HStack gap={2} align="end">
+          <TextInput
+            width="20rem"
+            type="email"
+            label={`Email for ${editing.member.handle}`}
+            value={editing.value}
+            onChange={(v: string) => setEditing({ member: editing.member, value: v })}
+            onEnter={saveEmail}
+          />
+          <Button label="Save email" variant="primary" clickAction={saveEmail} />
+          <Button label="Cancel" clickAction={() => setEditing(null)} />
+        </HStack>
+      )}
       <HStack gap={2} align="end">
         <TextInput width="20rem" label="Invite handle" value={handle} onChange={setHandle} onEnter={invite} />
+        <TextInput width="20rem" type="email" label="Invite email" value={email} onChange={setEmail} onEnter={invite} />
         <Button label="Create invite" variant="primary" clickAction={invite} />
       </HStack>
       {link && <CopyBlock text={link} />}

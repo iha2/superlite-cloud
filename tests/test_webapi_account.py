@@ -232,3 +232,79 @@ def test_set_email_needs_origin(env):
     r = c.put("/web/api/me/email", json={"email": "new@example.com"}, headers={"Origin": "http://evil.test"})
     assert r.status_code == 403
     assert c.get("/web/api/me").json()["email"] == "ada@example.com"
+
+
+def test_invite_with_email_member_can_submit(env):
+    c, store, ws, admin, bob = env
+    c = as_user(env, "ada")
+    r = c.post("/web/api/invites", json={"member": "dee", "email": "Dee@Example.com"}, headers=ORIGIN)
+    assert r.status_code == 200
+    assert c.get(f"/web/api/invites/{r.json()['code']}").json() == {"handle": "dee", "email": "dee@example.com"}
+    row = store.query("SELECT id, email FROM members WHERE handle='dee'")[0]
+    assert row["email"] == "dee@example.com"
+    members.require_email(store, ws, row["id"])  # what a run submission checks
+    # without an email the member still cannot submit
+    assert c.post("/web/api/invites", json={"member": "eve"}, headers=ORIGIN).status_code == 200
+    eve = store.query("SELECT id FROM members WHERE handle='eve'")[0]["id"]
+    with pytest.raises(Exception, match="email"):
+        members.require_email(store, ws, eve)
+    # a re-invite with an email sets it on the existing member
+    assert c.post("/web/api/invites", json={"member": "eve", "email": "eve@example.com"}, headers=ORIGIN).status_code == 200
+    members.require_email(store, ws, eve)
+    assert not any("example.com" in str(v) for a in store.query("SELECT * FROM audit") for v in dict(a).values())
+
+
+@pytest.mark.parametrize("bad", ["no-at", "a b@c.com", "a@", 5, "bob@example.com"])
+def test_invite_rejects_bad_or_taken_email(env, bad):
+    c, store, ws, admin, bob = env
+    c = as_user(env, "ada")
+    assert c.post("/web/api/invites", json={"member": "fay", "email": bad}, headers=ORIGIN).status_code == 400
+    assert not store.query("SELECT 1 FROM members WHERE handle='fay'")  # nothing created
+    assert not store.query("SELECT 1 FROM invites")
+
+
+def test_admin_sets_member_email(env):
+    c, store, ws, admin, bob = env
+    c = as_user(env, "ada")
+    r = c.put(f"/web/api/members/{bob}/email", json={"email": "Bob.New@Example.com"}, headers=ORIGIN)
+    assert r.status_code == 200
+    assert store.query("SELECT email FROM members WHERE id=?", (bob,))[0]["email"] == "bob.new@example.com"
+    assert {m["id"]: m["email"] for m in c.get("/web/api/members").json()}[bob] == "bob.new@example.com"
+    rows = store.query("SELECT actor, target, detail FROM audit WHERE action='member.email'")
+    assert len(rows) == 1 and rows[0]["actor"] == admin and rows[0]["target"] == bob
+    assert "example.com" not in "".join(str(v) for v in rows[0].values())
+    for bad in ("", "nope", "ada@example.com", 5):  # invalid, then another member's address
+        assert c.put(f"/web/api/members/{bob}/email", json={"email": bad}, headers=ORIGIN).status_code == 400
+    assert c.put(f"/web/api/members/{bob}/email", json={"email": "x@example.com"}).status_code == 403  # origin
+    assert store.query("SELECT email FROM members WHERE id=?", (bob,))[0]["email"] == "bob.new@example.com"
+
+
+def test_member_cannot_set_other_email(env):
+    c, store, ws, admin, bob = env
+    c = as_user(env, "bob")
+    r = c.put(f"/web/api/members/{admin}/email", json={"email": "evil@example.com"}, headers=ORIGIN)
+    assert r.status_code == 403
+    assert store.query("SELECT email FROM members WHERE id=?", (admin,))[0]["email"] == "ada@example.com"
+    c.post("/web/api/signout", json={}, headers=ORIGIN)
+    assert c.put(f"/web/api/members/{bob}/email", json={"email": "x@example.com"}, headers=ORIGIN).status_code == 401
+
+
+def test_set_member_email_other_workspace_and_operator(env):
+    c, store, ws, admin, bob = env
+    ws2 = auth.create_workspace(store, "other")
+    zed = members.create_member(store, ws2, "zed", "zed@example.com", "member")
+    cy = members.create_member(store, ws, "cy", "cy@example.com", "admin")
+    store.exec("UPDATE members SET password=? WHERE id=?", (accounts.hash_password(PW), cy))
+    from slcloud import operator
+    operator.bootstrap(store, cy)
+    c = as_user(env, "ada")
+    assert c.put(f"/web/api/members/{zed}/email", json={"email": "z2@example.com"}, headers=ORIGIN).status_code == 404
+    assert c.put("/web/api/members/m_nope/email", json={"email": "z2@example.com"}, headers=ORIGIN).status_code == 404
+    assert store.query("SELECT email FROM members WHERE id=?", (zed,))[0]["email"] == "zed@example.com"
+    # a plain admin cannot touch an operator, directly or through an invite
+    assert c.put(f"/web/api/members/{cy}/email", json={"email": "c2@example.com"}, headers=ORIGIN).status_code == 403
+    assert c.post("/web/api/invites", json={"member": "cy", "email": "c2@example.com"}, headers=ORIGIN).status_code == 403
+    assert store.query("SELECT email FROM members WHERE id=?", (cy,))[0]["email"] == "cy@example.com"
+    # an operator may
+    c = as_user(env, "cy")
+    assert c.put(f"/web/api/members/{bob}/email", json={"email": "b2@example.com"}, headers=ORIGIN).status_code == 200

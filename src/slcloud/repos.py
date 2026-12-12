@@ -92,6 +92,17 @@ def _key(url: str) -> str:
     return u
 
 
+_USERINFO = re.compile(r"^(?P<scheme>https?://)[^/@]*@", re.I)
+
+
+def display_url(url):
+    """The URL as shown to clients: userinfo of an http(s) URL becomes ***@ (ssh user@host is kept).
+    Display only: stored values and what the worker clones with are unchanged."""
+    if not isinstance(url, str):
+        return url
+    return _USERINFO.sub(lambda m: m.group("scheme") + "***@", url)
+
+
 def _handle(store, member: str | None) -> str | None:
     if not member:
         return None
@@ -116,13 +127,13 @@ def list_repos(store, workspace: str) -> list[dict]:
         k = _key(r["url"])
         seen.add(k)
         s = stats.get(k, {})
-        out.append({"url": r["url"], "added_by": _handle(store, r["added_by"]), "runs": s.get("runs", 0),
+        out.append({"url": display_url(r["url"]), "added_by": _handle(store, r["added_by"]), "runs": s.get("runs", 0),
                     "last_run": s.get("last"), "source": "added", "default_branch": r["default_branch"],
                     "read_ok": r["read_ok"], "push_ok": r["push_ok"], "error": r["error"],
                     "live_runs": live.get(k, 0)})
     for k, s in sorted(stats.items()):
         if k not in seen:
-            out.append({"url": s["url"], "added_by": None, "runs": s["runs"], "last_run": s["last"],
+            out.append({"url": display_url(s["url"]), "added_by": None, "runs": s["runs"], "last_run": s["last"],
                         "source": "history", "live_runs": live.get(k, 0)})
     return out
 
