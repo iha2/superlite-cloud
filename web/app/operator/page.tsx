@@ -115,7 +115,7 @@ function Console({ me }: { me: Me }) {
   }
 
   const blocked = (w: OpWorkspace): string | null =>
-    w.name === me.workspace ? "your workspace" : w.live_runs > 0 ? "has live runs" : null;
+    w.id === me.workspace_id ? "your workspace" : w.live_runs > 0 ? "has live runs" : null;
 
   async function undo(wid: string) {
     const r = await opApi.restoreWorkspace(wid);

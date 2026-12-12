@@ -39,7 +39,7 @@ import { AppShell } from "@/components/AppShell";
 const a = api as unknown as Record<string, ReturnType<typeof vi.fn>>;
 const o = opApi as unknown as Record<string, ReturnType<typeof vi.fn>>;
 const wrap = (n: React.ReactNode) => <Theme theme={themes.neutral}>{n}</Theme>;
-const base = { handle: "chris", email: "chris@example.com", role: "admin" as const, workspace: "demo" };
+const base = { handle: "chris", email: "chris@example.com", role: "admin" as const, workspace: "demo", workspace_id: "w_demo" };
 const op = { ...base, operator: true };
 const writeText = vi.fn();
 const wss = [
@@ -235,6 +235,20 @@ describe("delete and undo", () => {
     expect(off(screen.getByRole("button", { name: "Delete busy" }))).toBe(true);
     expect(screen.getByText("has live runs")).toBeTruthy();
     expect(off(screen.getByRole("button", { name: "Delete acme" }))).toBe(false);
+  });
+
+  it("identifies_current_workspace_by_id_when_names_are_duplicated", async () => {
+    o.workspaces.mockResolvedValue([
+      wss[0],
+      { ...wss[0], id: "w_demo_legacy", live_runs: 0 },
+    ]);
+    render(wrap(<Operator />));
+    await screen.findAllByRole("link", { name: "demo" });
+
+    const deletes = screen.getAllByRole("button", { name: "Delete demo" });
+    const off = (el: HTMLElement) => (el as HTMLButtonElement).disabled || el.getAttribute("aria-disabled") === "true";
+    expect(deletes.map(off)).toEqual([true, false]);
+    expect(screen.getAllByText("your workspace")).toHaveLength(1);
   });
 
   it("delete_dialog_needs_name_then_undo", async () => {

@@ -18,14 +18,22 @@ export const runsApi = {
   },
   remove: async (ref: string): Promise<{ error?: string }> => errOf(await send(`${BASE}/${enc(ref)}`, "DELETE")),
   files: async (ref: string): Promise<RunFile[]> => {
-    const res = await fetch(`${BASE}/${enc(ref)}/files`, { credentials: "same-origin" });
-    return res.ok ? ((await res.json()) as RunFile[]) : [];
+    try {
+      const res = await fetch(`${BASE}/${enc(ref)}/files`, { credentials: "same-origin" });
+      return res.ok ? ((await res.json()) as RunFile[]) : [];
+    } catch {
+      return [];
+    }
   },
   diff: async (ref: string, path: string): Promise<string> => {
-    const res = await fetch(`${BASE}/${enc(ref)}/diff?path=${enc(path)}`, {
-      credentials: "same-origin",
-    });
-    return res.ok ? res.text() : "";
+    try {
+      const res = await fetch(`${BASE}/${enc(ref)}/diff?path=${enc(path)}`, {
+        credentials: "same-origin",
+      });
+      return res.ok ? await res.text() : "";
+    } catch {
+      return "";
+    }
   },
   bundleUrl: (ref: string): string => `${BASE}/${enc(ref)}/bundle`,
 };

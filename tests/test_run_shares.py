@@ -1,4 +1,6 @@
 """Run access levels and shares: the get_run gate, share/unshare, give and started_by."""
+import threading
+
 import pytest
 
 from slcloud import members as real_members
@@ -136,6 +138,104 @@ def test_give_clears_shares_keeps_starter(env):
     assert runs.shares_of(st, run.id) == []
     assert runs.access(st, who["pat"], t) == "none"
     assert runs.access(st, who["chris"], t) == "none"
+
+
+def test_share_authorization_is_atomic_with_give(env, monkeypatch):
+    st, eng, ids, who, run = env
+    authorized = threading.Event()
+    resume = threading.Event()
+    transfer_done = threading.Event()
+    errors = []
+    real_get_run = runs.get_run
+
+    def pause_after_authorization(*args, **kwargs):
+        task = real_get_run(*args, **kwargs)
+        if threading.current_thread().name == "share-race":
+            authorized.set()
+            if not resume.wait(2):
+                raise TimeoutError("share race was not released")
+        return task
+
+    monkeypatch.setattr(runs, "get_run", pause_after_authorization)
+
+    def do_share():
+        try:
+            runs.share(st, who["chris"], run.id, "pat", "view")
+        except Exception as exc:
+            errors.append(exc)
+
+    def do_give():
+        try:
+            runs.give(st, eng, who["chris"], run.id, "sam@example.com")
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            transfer_done.set()
+
+    sharing = threading.Thread(target=do_share, name="share-race")
+    sharing.start()
+    assert authorized.wait(2)
+    transfer = threading.Thread(target=do_give)
+    transfer.start()
+    blocked = not transfer_done.wait(0.1)
+    resume.set()
+    sharing.join(2)
+    transfer.join(2)
+
+    assert blocked
+    assert not sharing.is_alive() and not transfer.is_alive()
+    assert errors == []
+    assert runs.shares_of(st, run.id) == []
+
+
+def test_unshare_authorization_is_atomic_with_give(env, monkeypatch):
+    st, eng, ids, who, run = env
+    runs.share(st, who["chris"], run.id, "pat", "view")
+    authorized = threading.Event()
+    resume = threading.Event()
+    transfer_done = threading.Event()
+    errors = []
+    real_get_run = runs.get_run
+
+    def pause_after_authorization(*args, **kwargs):
+        task = real_get_run(*args, **kwargs)
+        if threading.current_thread().name == "unshare-race":
+            authorized.set()
+            if not resume.wait(2):
+                raise TimeoutError("unshare race was not released")
+        return task
+
+    monkeypatch.setattr(runs, "get_run", pause_after_authorization)
+
+    def do_unshare():
+        try:
+            runs.unshare(st, who["chris"], run.id, "pat")
+        except Exception as exc:
+            errors.append(exc)
+
+    def do_give_and_reshare():
+        try:
+            runs.give(st, eng, who["chris"], run.id, "sam@example.com")
+            runs.share(st, who["sam"], run.id, "pat", "view")
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            transfer_done.set()
+
+    unsharing = threading.Thread(target=do_unshare, name="unshare-race")
+    unsharing.start()
+    assert authorized.wait(2)
+    transfer = threading.Thread(target=do_give_and_reshare)
+    transfer.start()
+    blocked = not transfer_done.wait(0.1)
+    resume.set()
+    unsharing.join(2)
+    transfer.join(2)
+
+    assert blocked
+    assert not unsharing.is_alive() and not transfer.is_alive()
+    assert errors == []
+    assert runs.shares_of(st, run.id) == [{"handle": "pat", "level": "view"}]
 
 
 def test_submit_sets_started_by(env):

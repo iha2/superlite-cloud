@@ -99,6 +99,26 @@ describe("run files and give", () => {
     expect(screen.getByText("+84 -3")).toBeTruthy();
   });
 
+  it("files_refresh_when_run_status_changes", async () => {
+    const view = setup({});
+    await tab("Files");
+    await screen.findByText("2 changed files");
+    expect(runsApi.files).toHaveBeenCalledTimes(1);
+
+    m(api.run).mockResolvedValue({ ...base, status: "done" });
+    m(useRunFeed).mockReturnValue({
+      events: [{ id: 2, kind: "status", data: { to: "done" }, at: "" }],
+      open: true,
+    });
+    view.rerender(
+      <Theme theme={themes.neutral}>
+        <RunPage />
+      </Theme>,
+    );
+
+    await waitFor(() => expect(runsApi.files).toHaveBeenCalledTimes(2));
+  });
+
   it("diff_stale_response_ignored", async () => {
     setup({});
     let release: (v: string) => void = () => {};

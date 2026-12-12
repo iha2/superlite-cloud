@@ -18,7 +18,7 @@ import type { Repo } from "@/lib/types";
 export default function RepoDetailPage() {
   const params = useParams<{ name: string | string[] }>();
   const parts = Array.isArray(params.name) ? params.name : [params.name];
-  const name = parts.map(decodeURIComponent).join("/");
+  const name = parts.join("/");
   const me = useMe();
   const [repo, setRepo] = useState<Repo | null>(null);
   const team = useRuns("team");

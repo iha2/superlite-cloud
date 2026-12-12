@@ -61,7 +61,7 @@ def test_worker_carries_process_cost_to_the_resumed_attempt(env):
     task = submit(env, "anything")
     d = ClaudeDriver(None)
     _feed(d, [_result(0.06, 10, 1)])
-    worker._record_metrics(task, env.deps, "waiting", {"driver": d})
+    worker._pause(task, env.deps, {"driver": d}, waiting_on="plan")
     assert worker._resume_cost(env.deps, task) == 0.06
     assert metrics._prior_usage(env.store, task.id)[-1]["cost_usd"] == 0.06
 

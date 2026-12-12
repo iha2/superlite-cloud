@@ -163,6 +163,110 @@ def test_waiting_keeps_checkout(env):
     assert not os.path.exists(run_dir)
 
 
+@pytest.mark.parametrize(("prompt", "orchestrator"), [("plan the thing", "ai"), ("ask the thing", "human")])
+@pytest.mark.parametrize("action", ["resume", "cancel"])
+def test_pause_saves_usage_before_notification(env, prompt, orchestrator, action):
+    claude = env.tmp / "bin" / "claude"
+    code = claude.read_text().replace(
+        '"result": text, "is_error": False',
+        '"result": text, "is_error": False, "total_cost_usd": 0.2 if prompt == "approve" else 0.1, '
+        '"usage": {"input_tokens": 100, "output_tokens": 10}')
+    claude.write_text(code)
+    task = submit_as(env, prompt, orchestrator)
+    observed = []
+    other_engine = Engine(Store(str(env.tmp / "t.db")))
+
+    def notify(current):
+        if current.status != "waiting":
+            return
+        from slcloud import metrics
+        observed.append(metrics._prior_usage(env.store, task.id))
+        if action == "cancel":
+            other_engine.cancel("w1", task.id)
+        else:
+            env.eng.respond("w1", task.id, "approve")
+            resumed = worker.run_task(env.eng.claim(), env.deps)
+            assert resumed.status == "done", resumed.error
+
+    env.eng.notify = notify
+    result = worker.run_task(task, env.deps)
+    assert result.status == "waiting"
+    assert len(observed) == 1 and observed[0][0]["process_cost"] == 0.1
+    row = env.store.query("SELECT outcome, tokens_in, tokens_out, cost_usd FROM run_metrics WHERE task=?",
+                          (task.id,))[0]
+    if action == "cancel":
+        assert row == {"outcome": "cancelled", "tokens_in": 100, "tokens_out": 10, "cost_usd": 0.1}
+    else:
+        assert row == {"outcome": "done", "tokens_in": 200, "tokens_out": 20, "cost_usd": 0.2}
+    assert len(env.store.query("SELECT id FROM run_usage WHERE task=?", (task.id,))) == 1
+
+
+def test_cancel_before_pause_records_usage_once(env, monkeypatch):
+    claude = env.tmp / "bin" / "claude"
+    claude.write_text(claude.read_text().replace(
+        '"result": text, "is_error": False',
+        '"result": text, "is_error": False, "total_cost_usd": 0.1, '
+        '"usage": {"input_tokens": 100, "output_tokens": 10}'))
+    task = submit(env, "plan the thing")
+    gate = worker._gate
+    other_engine = Engine(Store(str(env.tmp / "t.db")))
+
+    def cancel_at_gate(*args):
+        gate(*args)
+        other_engine.cancel("w1", task.id)
+
+    monkeypatch.setattr(worker, "_gate", cancel_at_gate)
+    assert worker.run_task(task, env.deps).status == "cancelled"
+    row = env.store.query("SELECT outcome, tokens_in, tokens_out, cost_usd FROM run_metrics WHERE task=?",
+                          (task.id,))[0]
+    assert row == {"outcome": "cancelled", "tokens_in": 100, "tokens_out": 10, "cost_usd": 0.1}
+    assert not env.store.query("SELECT id FROM run_usage WHERE task=?", (task.id,))
+
+
+def test_cancel_during_pause_waits_for_usage(env, monkeypatch):
+    from slcloud import metrics
+
+    claude = env.tmp / "bin" / "claude"
+    claude.write_text(claude.read_text().replace(
+        '"result": text, "is_error": False',
+        '"result": text, "is_error": False, "total_cost_usd": 0.1, '
+        '"usage": {"input_tokens": 100, "output_tokens": 10}'))
+    task = submit(env, "plan the thing")
+    saving, release, cancelling, cancelled = (threading.Event() for _ in range(4))
+    save_usage = metrics.save_usage
+
+    def blocked_save(*args, **kwargs):
+        saving.set()
+        assert release.wait(10)
+        save_usage(*args, **kwargs)
+
+    def cancel():
+        cancelling.set()
+        other_engine.cancel("w1", task.id)
+        cancelled.set()
+
+    monkeypatch.setattr(metrics, "save_usage", blocked_save)
+    other_store = Store(str(env.tmp / "t.db"))
+    other_engine = Engine(other_store)
+    thread = threading.Thread(target=worker.run_task, args=(task, env.deps))
+    thread.start()
+    try:
+        assert saving.wait(10)
+        cancel_thread = threading.Thread(target=cancel)
+        cancel_thread.start()
+        assert cancelling.wait(10)
+        assert not cancelled.wait(0.1)
+    finally:
+        release.set()
+        thread.join(20)
+    cancel_thread.join(20)
+    assert not thread.is_alive() and not cancel_thread.is_alive() and cancelled.is_set()
+    row = env.store.query("SELECT outcome, tokens_in, tokens_out, cost_usd FROM run_metrics WHERE task=?",
+                          (task.id,))[0]
+    assert row == {"outcome": "cancelled", "tokens_in": 100, "tokens_out": 10, "cost_usd": 0.1}
+    assert len(env.store.query("SELECT id FROM run_usage WHERE task=?", (task.id,))) == 1
+
+
 def test_two_runs_one_repo(env):
     a = submit(env, "Fix the login redirect")
     b = submit(env, "Dark mode for settings page")

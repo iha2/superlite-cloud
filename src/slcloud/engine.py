@@ -189,7 +189,7 @@ class Engine:
         self._fire(task)
         return task
 
-    def _move(self, task_id: str, status: str, fields: dict) -> tuple[Task, str]:
+    def _move(self, task_id: str, status: str, fields: dict, *, before=None) -> tuple[Task, str]:
         """Change the status under the lock; return the task and the status it left."""
         bad = set(fields) - FIELDS
         if bad:
@@ -197,18 +197,28 @@ class Engine:
         if status not in ALLOWED:
             raise ValueError(f"unknown status: {status}")
         with self.store._lock:
-            cur = self._load(task_id)
-            if status not in ALLOWED[cur.status]:
-                raise BadTransition(f"{cur.status} -> {status}")
-            if status != "waiting" and "waiting_on" not in fields:
-                fields["waiting_on"] = None  # leaving waiting clears what it waited on
-            if "result" in fields and fields["result"] is not None:
-                fields["result"] = json.dumps(fields["result"])
-            cols = ["status=?", "updated=?"] + [f"{k}=?" for k in fields]
-            self.store.exec(f"UPDATE tasks SET {', '.join(cols)} WHERE id=? AND status=?",
-                            (status, _now(), *fields.values(), task_id, cur.status))
-            self._event(task_id, status)
-            task = self._load(task_id)
+            db = self.store._db
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self._load(task_id)
+                if status not in ALLOWED[cur.status]:
+                    raise BadTransition(f"{cur.status} -> {status}")
+                if before is not None:
+                    before(db)
+                if status != "waiting" and "waiting_on" not in fields:
+                    fields["waiting_on"] = None  # leaving waiting clears what it waited on
+                if "result" in fields and fields["result"] is not None:
+                    fields["result"] = json.dumps(fields["result"])
+                cols = ["status=?", "updated=?"] + [f"{k}=?" for k in fields]
+                db.execute(f"UPDATE tasks SET {', '.join(cols)} WHERE id=? AND status=?",
+                           (status, _now(), *fields.values(), task_id, cur.status))
+                db.execute("INSERT INTO events(task,kind,data,at) VALUES(?,?,?,?)",
+                           (task_id, "status", json.dumps({"to": status}), _now()))
+                task = self._load(task_id)
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
         return task, cur.status
 
     def respond(self, ws: str, task_id: str, answer: str) -> Task:

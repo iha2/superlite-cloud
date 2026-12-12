@@ -282,10 +282,10 @@ export function RunView({ ws }: { ws?: string }) {
           ))}
         </TabList>
         <div id={`${tabsId}-${cur}`} role="tabpanel">
+          {error ? <Banner status="error" title={error} /> : null}
           {cur === "overview" ? (
             <Stack gap={4}>
               {run.doing ? <Text>{run.doing}</Text> : null}
-              {error ? <Banner status="error" title={error} /> : null}
               {run.error ? <Banner status="error" title={run.error} /> : null}
               {run.status === "done" && run.result?.fetch ? (
                 <Stack gap={1}>
@@ -343,7 +343,7 @@ export function RunView({ ws }: { ws?: string }) {
               ) : null}
             </Stack>
           ) : null}
-          {cur === "files" ? <FilesPanel runRef={ref} /> : null}
+          {cur === "files" ? <FilesPanel runRef={ref} status={run.status} /> : null}
           {cur === "feed" ? (
             <Stack gap={4}>
               <RunFeed events={events} open={open} />

@@ -363,6 +363,20 @@ describe("repos", () => {
     );
   });
 
+  it("opens a scheme-containing repo name without decoding it twice", async () => {
+    const url = "ssh://git@host/acme/100%25";
+    params = { name: [url] };
+    window.history.replaceState(null, "", "/repos/" + encodeURIComponent(url) + "?url=" + encodeURIComponent(url));
+    w.repos.mockResolvedValue([repo({ name: url, url, default_branch: "develop" })]);
+    data = [run({ name: "ssh_run", repo: url })];
+    wrap(<RepoDetail />);
+    expect(await screen.findByText("Default branch develop")).toBeTruthy();
+    expect(screen.getByText("ssh_run")).toBeTruthy();
+    expect(screen.getByRole("link", { name: "New run here" }).getAttribute("href")).toBe(
+      "/runs/new?repo=" + encodeURIComponent(url),
+    );
+  });
+
   it("repo_detail_runs", async () => {
     data = [run({ name: "mine_a", ref: "chris/mine_a" }), run({ id: "r2", name: "other_b", ref: "pat/other_b", repo: "acme/billing" })];
     wrap(<RepoDetail />);

@@ -8,7 +8,7 @@ import { CodeBlock } from "@astryxdesign/core/CodeBlock";
 import { runsApi } from "@/lib/apiRuns";
 import type { RunFile } from "@/lib/types";
 
-export function FilesPanel({ runRef }: { runRef: string }) {
+export function FilesPanel({ runRef, status }: { runRef: string; status: string }) {
   const [files, setFiles] = useState<RunFile[] | null>(null);
   const [sel, setSel] = useState<string | null>(null);
   const [diff, setDiff] = useState<string | null>(null);
@@ -24,7 +24,7 @@ export function FilesPanel({ runRef }: { runRef: string }) {
       live = false;
       token.current += 1;
     };
-  }, [runRef]);
+  }, [runRef, status]);
 
   const pick = async (path: string) => {
     const mine = ++token.current;

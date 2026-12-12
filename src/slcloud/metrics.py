@@ -74,12 +74,16 @@ def _price(store: Store, model: str | None) -> dict | None:
     return rows[0] if rows else None
 
 
-def save_usage(store: Store, task_id: str, usage: dict | None) -> None:
+def save_usage(store: Store, task_id: str, usage: dict | None, *, db=None) -> None:
     """Keep one execution attempt's usage when the run pauses (plan gate, question): the next attempt
     starts a fresh driver, so without this the planning tokens and cost would be lost."""
     if not isinstance(usage, dict):
         return
-    store.exec("INSERT INTO run_usage(task, usage, at) VALUES(?,?,?)", (task_id, json.dumps(usage), _now()))
+    sql, args = "INSERT INTO run_usage(task, usage, at) VALUES(?,?,?)", (task_id, json.dumps(usage), _now())
+    if db is None:
+        store.exec(sql, args)
+    else:
+        db.execute(sql, args)
 
 
 def _prior_usage(store: Store, task_id: str) -> list[dict]:

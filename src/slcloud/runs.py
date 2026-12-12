@@ -90,25 +90,42 @@ def get_run(store: Store, who: Principal, ref: str, need: str = "owner") -> Task
 
 def share(store: Store, who: Principal, ref: str, handle: str, level: str) -> dict:
     """Owner or admin grants a workspace member view or edit on a run (replaces any earlier level)."""
-    task = get_run(store, who, ref)
-    if level not in LEVELS:
-        raise ValueError("level must be view or edit")
-    m = members.member_by_handle(store, task.ws, handle) if isinstance(handle, str) else None
-    if not m or m["locked"]:
-        raise NoSuchMember("no such member")
-    if m["id"] == task.owner:
-        raise ValueError("the owner already has full access")
-    now = datetime.now(timezone.utc).isoformat()
-    store.exec("INSERT INTO run_shares(task,member,level,at) VALUES(?,?,?,?) "
-               "ON CONFLICT(task,member) DO UPDATE SET level=excluded.level", (task.id, m["id"], level, now))
+    with store._lock:
+        db = store._db
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            task = get_run(store, who, ref)
+            if level not in LEVELS:
+                raise ValueError("level must be view or edit")
+            m = members.member_by_handle(store, task.ws, handle) if isinstance(handle, str) else None
+            if not m or m["locked"]:
+                raise NoSuchMember("no such member")
+            if m["id"] == task.owner:
+                raise ValueError("the owner already has full access")
+            now = datetime.now(timezone.utc).isoformat()
+            db.execute("INSERT INTO run_shares(task,member,level,at) VALUES(?,?,?,?) "
+                       "ON CONFLICT(task,member) DO UPDATE SET level=excluded.level",
+                       (task.id, m["id"], level, now))
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
     return {"handle": m["handle"], "level": level}
 
 
 def unshare(store: Store, who: Principal, ref: str, handle: str) -> None:
-    task = get_run(store, who, ref)
-    m = members.member_by_handle(store, task.ws, handle) if isinstance(handle, str) else None
-    if m:
-        store.exec("DELETE FROM run_shares WHERE task=? AND member=?", (task.id, m["id"]))
+    with store._lock:
+        db = store._db
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            task = get_run(store, who, ref)
+            m = members.member_by_handle(store, task.ws, handle) if isinstance(handle, str) else None
+            if m:
+                db.execute("DELETE FROM run_shares WHERE task=? AND member=?", (task.id, m["id"]))
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
 
 
 def shares_of(store: Store, task_id: str) -> list[dict]:

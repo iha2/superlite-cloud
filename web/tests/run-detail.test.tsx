@@ -143,6 +143,20 @@ describe("run detail", () => {
     await waitFor(() => expect(api.approve).toHaveBeenCalledWith("chris/login_fix"));
   });
 
+  it("action_errors_are_visible_on_plan_and_feed_tabs", async () => {
+    setup({ waiting_on: "plan", status: "waiting" });
+    m(api.approve).mockResolvedValue({ error: "approval failed" });
+    await tab("Plan");
+    fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
+    expect(await screen.findByText("approval failed")).toBeTruthy();
+
+    await tab("Feed");
+    expect(screen.getByText("approval failed")).toBeTruthy();
+    m(api.nudge).mockResolvedValue({ error: "nudge failed" });
+    fireEvent.click(await screen.findByRole("button", { name: "Send nudge" }));
+    expect(await screen.findByText("nudge failed")).toBeTruthy();
+  });
+
   it("answer_on_question", async () => {
     setup({ waiting_on: "question", status: "waiting", question: "Which db?" });
     await screen.findByText("Which db?");

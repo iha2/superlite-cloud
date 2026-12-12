@@ -172,19 +172,37 @@ def _fail(task, deps: Deps, message: str, secrets: list[str] | None = None):
 
 
 def _record_metrics(task, deps: Deps, status: str | None, box: dict) -> None:
-    """One run_metrics row per run, when it ends (done, failed or cancelled). When the run only
-    pauses (plan gate, question) its usage is kept, so the final row counts every attempt."""
+    """Record terminal metrics, including usage saved by earlier pauses."""
     try:
         from slcloud import metrics
-        if status == "waiting":
-            usage, total = usage_of(box.get("driver")), getattr(box.get("driver"), "process_cost", None)
-            if usage is not None and total is not None:
-                usage["process_cost"] = total  # what a --resume of this session may restore as its start
-            metrics.save_usage(deps.engine.store, task.id, usage)
-        elif status in _TERMINAL:
-            metrics.record_run(deps.engine.store, task.id, usage_of(box.get("driver")), box.get("changed"))
+        if status in _TERMINAL:
+            usage = None if box.get("usage_saved") else usage_of(box.get("driver"))
+            metrics.record_run(deps.engine.store, task.id, usage, box.get("changed"))
     except Exception:  # noqa: BLE001 - bookkeeping must not fail the run
         pass
+
+
+def _pause(task, deps: Deps, box: dict, **fields):
+    """Save this attempt before a response or cancellation can observe the pause."""
+    eng = deps.engine
+    saved = False
+
+    def save(db):
+        nonlocal saved
+        try:
+            from slcloud import metrics
+            usage, total = usage_of(box.get("driver")), getattr(box.get("driver"), "process_cost", None)
+            if usage is not None and total is not None:
+                usage["process_cost"] = total
+            metrics.save_usage(eng.store, task.id, usage, db=db)
+            saved = usage is not None
+        except Exception:  # noqa: BLE001 - bookkeeping must not fail the run
+            pass
+
+    paused, _ = eng._move(task.id, "waiting", fields, before=save)
+    box["usage_saved"] = saved
+    eng._fire(paused)
+    return paused
 
 
 def _resume_cost(deps: Deps, task) -> float | None:
@@ -495,15 +513,14 @@ def _run_task(task, deps: Deps, run_dir: str, box: dict | None = None):
         if res.plan or PLAN_MARK in (res.text or ""):
             eng.add_live_event(task.id, "result", {"text": final})
             _gate(task, deps, cache, sb, "superlite/sessions/" + names.slug(state["name"]), who)
-            return eng.transition(task.id, "waiting", session=driver.session or res.session,
-                                  plan=mask(res.plan or res.text, secrets), waiting_on="plan")
+            return _pause(task, deps, box, session=driver.session or res.session,
+                          plan=mask(res.plan or res.text, secrets), waiting_on="plan")
         if driver.orchestrator == "human" and is_question(res.text or ""):
             lines = (res.text or "").strip().splitlines()
             ask = mask("\n".join(lines[:-1]).strip(), secrets)  # text minus the marker line
             eng.add_live_event(task.id, "question", {"run": task.name, "text": ask})
             eng.add_live_event(task.id, "result", {"text": final})
-            return eng.transition(task.id, "waiting", session=driver.session or res.session,
-                                  waiting_on="question")
+            return _pause(task, deps, box, session=driver.session or res.session, waiting_on="question")
 
         def rename(old: str, new: str) -> str:
             new = eng.rename(task.id, new).name  # reserved against other live runs; may differ
