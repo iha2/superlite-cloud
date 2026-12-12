@@ -160,6 +160,27 @@ describe("new run", () => {
     await waitFor(() => expect((screen.getByLabelText(/base branch/i) as HTMLInputElement).value).toBe("develop"));
   });
 
+  it("keeps one owner/name on two hosts and https/git@ entries apart, by url", async () => {
+    w.repos.mockResolvedValue([
+      repo({ url: "https://github.com/acme/app", name: "acme/app", default_branch: "main" }),
+      repo({ url: "git@github.com:acme/app", name: "acme/app", default_branch: "trunk" }),
+      repo({ url: "https://gitlab.example.com/acme/app", name: "acme/app", default_branch: "dev" }),
+    ]);
+    r.create.mockResolvedValue({ ref: "t_9" });
+    window.history.replaceState(null, "", "/runs/new?repo=" + encodeURIComponent("git@github.com:acme/app"));
+    wrap(<NewRun />);
+    await waitFor(() => expect((screen.getByLabelText(/base branch/i) as HTMLInputElement).value).toBe("trunk"));
+    fireEvent.click(screen.getByRole("combobox", { name: /repo/i }));
+    expect(await screen.findByRole("option", { name: "https://github.com/acme/app" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("option", { name: "https://gitlab.example.com/acme/app" }));
+    await waitFor(() => expect((screen.getByLabelText(/base branch/i) as HTMLInputElement).value).toBe("dev"));
+    fireEvent.change(screen.getByLabelText(/prompt/i), { target: { value: "Go" } });
+    fireEvent.click(screen.getByRole("button", { name: "Start run" }));
+    await waitFor(() => expect(r.create).toHaveBeenCalledWith(expect.objectContaining({
+      repo: "https://gitlab.example.com/acme/app", base: "dev",
+    })));
+  });
+
   it("prompt_preview", async () => {
     wrap(<NewRun />);
     fireEvent.change(await screen.findByLabelText(/prompt/i), {
@@ -210,7 +231,9 @@ describe("repos", () => {
     for (const h of ["Repo", "Default", "Live runs", "Last run", "Access"]) {
       expect(screen.getByRole("columnheader", { name: h })).toBeTruthy();
     }
-    expect(screen.getByRole("link", { name: "iha2/superlite" }).getAttribute("href")).toBe("/repos/iha2/superlite");
+    expect(screen.getByRole("link", { name: "iha2/superlite" }).getAttribute("href")).toBe(
+      "/repos/iha2/superlite?url=https%3A%2F%2Fgithub.com%2Fiha2%2Fsuperlite",
+    );
   });
 
   it("add_repo_check_first", async () => {
@@ -232,6 +255,22 @@ describe("repos", () => {
     await waitFor(() => expect(w.addRepo).toHaveBeenCalledWith("https://github.com/acme/billing"));
   });
 
+  it("lists every url of one owner/name and acts on the row's url", async () => {
+    w.repos.mockResolvedValue([
+      repo({ url: "https://github.com/acme/app", name: "acme/app" }),
+      repo({ url: "git@github.com:acme/app", name: "acme/app" }),
+    ]);
+    w.recheckRepo.mockResolvedValue({});
+    wrap(<Repos />);
+    const links = await screen.findAllByRole("link", { name: "acme/app" });
+    expect(links.map((l) => l.getAttribute("href"))).toEqual([
+      "/repos/acme/app?url=https%3A%2F%2Fgithub.com%2Facme%2Fapp",
+      "/repos/acme/app?url=git%40github.com%3Aacme%2Fapp",
+    ]);
+    fireEvent.click(screen.getAllByRole("button", { name: "Recheck" })[1]);
+    await waitFor(() => expect(w.recheckRepo).toHaveBeenCalledWith("git@github.com:acme/app"));
+  });
+
   it("remove_admin_only", async () => {
     me.mockResolvedValue(pat);
     wrap(<Repos />);
@@ -242,8 +281,28 @@ describe("repos", () => {
     w.removeRepo.mockResolvedValue({ error: "repo has live runs" });
     wrap(<Repos />);
     fireEvent.click((await screen.findAllByRole("button", { name: "Remove" }))[0]);
-    await waitFor(() => expect(w.removeRepo).toHaveBeenCalledWith("iha2/superlite"));
+    await waitFor(() => expect(w.removeRepo).toHaveBeenCalledWith("https://github.com/iha2/superlite"));
     expect(await screen.findByText("repo has live runs")).toBeTruthy();
+  });
+
+  it("repo detail picks the host named by ?url and filters runs to it", async () => {
+    w.repos.mockResolvedValue([
+      repo({ url: "https://github.com/acme/app", name: "acme/app", default_branch: "main" }),
+      repo({ url: "https://gitlab.example.com/acme/app", name: "acme/app", default_branch: "dev" }),
+    ]);
+    params = { name: ["acme", "app"] };
+    window.history.replaceState(null, "", "/repos/acme/app?url=" + encodeURIComponent("https://gitlab.example.com/acme/app"));
+    data = [
+      run({ name: "on_github", ref: "chris/on_github", repo: "https://github.com/acme/app" }),
+      run({ id: "r2", name: "on_gitlab", ref: "chris/on_gitlab", repo: "https://gitlab.example.com/acme/app" }),
+    ];
+    wrap(<RepoDetail />);
+    await screen.findByText("on_gitlab");
+    expect(screen.queryByText("on_github")).toBeNull();
+    expect(screen.getByText("Default branch dev")).toBeTruthy();
+    expect(screen.getByRole("link", { name: "New run here" }).getAttribute("href")).toBe(
+      "/runs/new?repo=https%3A%2F%2Fgitlab.example.com%2Facme%2Fapp",
+    );
   });
 
   it("repo_detail_runs", async () => {
@@ -252,7 +311,7 @@ describe("repos", () => {
     await screen.findByText("mine_a");
     expect(screen.queryByText("other_b")).toBeNull();
     expect(screen.getByRole("link", { name: "New run here" }).getAttribute("href")).toBe(
-      "/runs/new?repo=iha2%2Fsuperlite",
+      "/runs/new?repo=https%3A%2F%2Fgithub.com%2Fiha2%2Fsuperlite",
     );
   });
 });

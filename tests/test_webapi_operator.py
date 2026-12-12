@@ -75,7 +75,7 @@ def env(tmp_path, monkeypatch):
         store.exec("UPDATE members SET password=? WHERE id=?", (accounts.hash_password(PW), m))
     operator.bootstrap(store, ids["op"])
     with TestClient(app, base_url="http://testserver") as c:
-        yield types.SimpleNamespace(c=c, store=store, ids=ids)
+        yield types.SimpleNamespace(c=c, store=store, ids=ids, ws={"ops": ops, "acme": acme})
 
 
 def login(env, handle):
@@ -88,14 +88,14 @@ def audit(env, action):
 
 
 CALLS = [("GET", "/workspaces", None), ("POST", "/workspaces", {"name": "x", "admin_email": "x@e.com"}),
-         ("GET", "/workspaces/acme", None), ("DELETE", "/workspaces/acme", {"confirm": "acme"}),
-         ("POST", "/workspaces/acme/restore", {}), ("GET", "/operators", None), ("PUT", "/operators/bob", {}),
+         ("GET", "/workspaces/{acme}", None), ("DELETE", "/workspaces/{acme}", {"confirm": "acme"}),
+         ("POST", "/workspaces/{acme}/restore", {}), ("GET", "/operators", None), ("PUT", "/operators/bob", {}),
          ("DELETE", "/operators/bob", None), ("GET", "/prices", None),
          ("PUT", "/prices/gpt-5", {"input_per_mtok": 1, "output_per_mtok": 2})]
 
 
 def test_operator_only(env):
-    calls = [(m, BASE + p, b) for m, p, b in CALLS] + [
+    calls = [(m, BASE + p.replace("{acme}", env.ws["acme"]), b) for m, p, b in CALLS] + [
         ("PUT", "/web/api/agent-tokens/openai", {"token": "sk-abcd1234"}),
         ("DELETE", "/web/api/agent-tokens/openai", None)]  # GET is open to every signed-in user
     for who, status in ((None, 401), ("ada", 403), ("bob", 403)):
@@ -111,10 +111,10 @@ def test_operator_only(env):
 def test_audit_rows(env):
     login(env, "op1")
     c = env.c
-    assert c.request("DELETE", f"{BASE}/workspaces/acme", json={"confirm": "wrong"}, headers=ORIGIN).status_code == 400
-    assert c.request("DELETE", f"{BASE}/workspaces/acme", json={"confirm": "acme"}, headers=ORIGIN).status_code == 200
+    assert c.request("DELETE", f"{BASE}/workspaces/{env.ws['acme']}", json={"confirm": "wrong"}, headers=ORIGIN).status_code == 400
+    assert c.request("DELETE", f"{BASE}/workspaces/{env.ws['acme']}", json={"confirm": "acme"}, headers=ORIGIN).status_code == 200
     assert len(audit(env, "workspace.delete")) == 1
-    assert c.post(f"{BASE}/workspaces/acme/restore", json={}, headers=ORIGIN).status_code == 200
+    assert c.post(f"{BASE}/workspaces/{env.ws['acme']}/restore", json={}, headers=ORIGIN).status_code == 200
     assert len(audit(env, "workspace.restore")) == 1
     assert c.put(f"{BASE}/operators/op2", json={}, headers=ORIGIN).status_code == 200
     assert len(audit(env, "operator.grant")) == 1
@@ -133,9 +133,9 @@ def test_errors_map(env):
     login(env, "op1")
     c = env.c
     assert c.delete(f"{BASE}/operators/op1", headers=ORIGIN).status_code == 409  # the last operator
-    r = c.request("DELETE", f"{BASE}/workspaces/ops", json={"confirm": "ops"}, headers=ORIGIN)
+    r = c.request("DELETE", f"{BASE}/workspaces/{env.ws['ops']}", json={"confirm": "ops"}, headers=ORIGIN)
     assert r.status_code == 409 and "last operator" in r.text  # the workspace holding every operator
-    assert c.get(f"{BASE}/workspaces/nope").status_code == 404
+    assert c.get(f"{BASE}/workspaces/w_nope").status_code == 404
     assert c.put(f"{BASE}/prices/gpt-5", json={"input_per_mtok": -1, "output_per_mtok": 1}, headers=ORIGIN).status_code == 400
     assert c.delete("/web/api/agent-tokens/gemini", headers=ORIGIN).status_code == 404
     assert c.put(f"{BASE}/operators/ghost", json={}, headers=ORIGIN).status_code == 404
@@ -157,17 +157,17 @@ def test_member_admin_and_cross_workspace(env):
     login(env, "op1")
     c, ids = env.c, env.ids
     bob = ids["bob"]
-    assert c.put(f"{BASE}/workspaces/acme/members/{bob}/role", json={"role": "admin"}, headers=ORIGIN).status_code == 200
+    assert c.put(f"{BASE}/workspaces/{env.ws['acme']}/members/{bob}/role", json={"role": "admin"}, headers=ORIGIN).status_code == 200
     assert len(audit(env, "member.role.admin")) == 1
-    assert c.put(f"{BASE}/workspaces/acme/members/{bob}/role", json={"role": "boss"}, headers=ORIGIN).status_code == 400
-    assert c.post(f"{BASE}/workspaces/acme/members/{bob}/lock", json={}, headers=ORIGIN).status_code == 200
-    assert c.post(f"{BASE}/workspaces/acme/members/{bob}/unlock", json={}, headers=ORIGIN).status_code == 200
+    assert c.put(f"{BASE}/workspaces/{env.ws['acme']}/members/{bob}/role", json={"role": "boss"}, headers=ORIGIN).status_code == 400
+    assert c.post(f"{BASE}/workspaces/{env.ws['acme']}/members/{bob}/lock", json={}, headers=ORIGIN).status_code == 200
+    assert c.post(f"{BASE}/workspaces/{env.ws['acme']}/members/{bob}/unlock", json={}, headers=ORIGIN).status_code == 200
     # a member of another workspace is not reachable through this one
-    assert c.delete(f"{BASE}/workspaces/acme/members/{ids['op2']}", headers=ORIGIN).status_code == 404
-    assert c.delete(f"{BASE}/workspaces/acme/members/{bob}", headers=ORIGIN).status_code == 200
-    d = c.get(f"{BASE}/workspaces/acme").json()
+    assert c.delete(f"{BASE}/workspaces/{env.ws['acme']}/members/{ids['op2']}", headers=ORIGIN).status_code == 404
+    assert c.delete(f"{BASE}/workspaces/{env.ws['acme']}/members/{bob}", headers=ORIGIN).status_code == 200
+    d = c.get(f"{BASE}/workspaces/{env.ws['acme']}").json()
     assert {m["handle"] for m in d["members"]} >= {"ada"} and "runs" in d and "audit" in d
-    r = c.post(f"{BASE}/workspaces/acme/invites", json={"handle": "newbie"}, headers=ORIGIN)
+    r = c.post(f"{BASE}/workspaces/{env.ws['acme']}/invites", json={"handle": "newbie"}, headers=ORIGIN)
     assert r.status_code == 200 and r.json()["url"].startswith("/register?code=")
     r = c.post(f"{BASE}/workspaces", json={"name": "fresh", "admin_email": "boss@e.com"}, headers=ORIGIN)
     assert r.status_code == 200 and "invite_url" in r.json()

@@ -92,7 +92,7 @@ function Console({ me }: { me: Me }) {
   const [link, setLink] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [delErr, setDelErr] = useState<string | null>(null);
-  const [target, setTarget] = useState<string | null>(null);
+  const [target, setTarget] = useState<{ id: string; name: string } | null>(null);
   const load = useCallback(() => opApi.workspaces().then(setList), []);
   useEffect(() => {
     load();
@@ -117,8 +117,8 @@ function Console({ me }: { me: Me }) {
   const blocked = (w: OpWorkspace): string | null =>
     w.name === me.workspace ? "your workspace" : w.live_runs > 0 ? "has live runs" : null;
 
-  async function undo(n: string) {
-    const r = await opApi.restoreWorkspace(n);
+  async function undo(wid: string) {
+    const r = await opApi.restoreWorkspace(wid);
     setDelErr(r.error ?? null);
     await load();
   }
@@ -129,12 +129,12 @@ function Console({ me }: { me: Me }) {
       {delErr && <Banner status="error" title={delErr} />}
       <Table
         data={list}
-        idKey="name"
+        idKey="id"
         columns={[
           {
             key: "name",
             header: "Workspace",
-            renderCell: (w: OpWorkspace) => <Link href={`/operator/${encodeURIComponent(w.name)}`}>{w.name}</Link>,
+            renderCell: (w: OpWorkspace) => <Link href={`/operator/${encodeURIComponent(w.id)}`}>{w.name}</Link>,
           },
           { key: "members", header: "Members" },
           { key: "admins", header: "Admins", renderCell: (w: OpWorkspace) => <Text>{w.admins.join(", ")}</Text> },
@@ -149,7 +149,7 @@ function Console({ me }: { me: Me }) {
               w.deleted_at ? (
                 <HStack gap={2} align="center">
                   <Badge variant="error" label={`Deleted · purges ${(w.purge_at ?? "").slice(0, 10)}`} />
-                  <Button label="Undo" size="sm" aria-label={`Undo delete ${w.name}`} clickAction={() => undo(w.name)} />
+                  <Button label="Undo" size="sm" aria-label={`Undo delete ${w.name}`} clickAction={() => undo(w.id)} />
                 </HStack>
               ) : (
                 <div className={styles.actions}>
@@ -161,7 +161,7 @@ function Console({ me }: { me: Me }) {
                     isDisabled={blocked(w) !== null}
                     clickAction={() => {
                       setDelErr(null);
-                      setTarget(w.name);
+                      setTarget({ id: w.id, name: w.name });
                     }}
                   />
                   {blocked(w) && <Text color="secondary">{blocked(w)}</Text>}
@@ -183,7 +183,8 @@ function Console({ me }: { me: Me }) {
       </VStack>
       <Operators />
       <DeleteWorkspaceDialog
-        name={target ?? ""}
+        wid={target?.id ?? ""}
+        name={target?.name ?? ""}
         open={target !== null}
         onClose={() => setTarget(null)}
         onDone={load}

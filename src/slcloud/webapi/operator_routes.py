@@ -73,8 +73,9 @@ def _audit(store, actor: str, ws: str | None, action: str, target: str) -> None:
                (datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), actor, ws, action, target, ""))
 
 
-def _ws(store, name: str) -> dict:
-    rows = store.query("SELECT * FROM workspaces WHERE name=?", (name,))
+def _ws(store, wid: str) -> dict:
+    """The workspace with this id. Operator routes address workspaces by id only: names repeat and may hold `/`."""
+    rows = store.query("SELECT * FROM workspaces WHERE id=?", (wid,))
     if not rows:
         raise ApiError(404, "not found")
     return rows[0]
@@ -97,8 +98,8 @@ async def workspaces(request: Request):
     cutoff = now - timedelta(days=30)
     out = []
     for w in _mod("operator").list_workspaces(store):
-        row = store.query("SELECT id, created FROM workspaces WHERE name=?", (w["name"],))
-        wid = row[0]["id"] if row else None
+        row = store.query("SELECT created FROM workspaces WHERE id=?", (w["id"],))
+        wid = w["id"]
         admins = [m["handle"] for m in store.query(
             "SELECT handle FROM members WHERE workspace=? AND role='admin' AND COALESCE(removed,0)=0 ORDER BY handle",
             (wid,))]
@@ -133,8 +134,7 @@ async def workspace_create(request: Request):
         raise ApiError(400, "a name and an admin email are required")
     from slcloud import auth
     with store._lock:  # workspace, admin and invite land together or not at all
-        if store.query("SELECT 1 FROM workspaces WHERE name=?", (name,)):
-            raise ApiError(409, "workspace exists")
+        _mod("operator").check_new_workspace_name(store, name)  # no `/`, no duplicate
         handle = _admin_handle(store, email)  # before any write
         wid = mid = None
         try:
@@ -152,12 +152,12 @@ async def workspace_create(request: Request):
     return {"invite_url": f"/register?code={code}"}
 
 
-@router.get("/operator/workspaces/{name}")
+@router.get("/operator/workspaces/{wid}")
 @mapped
-async def workspace_detail(request: Request, name: str):
+async def workspace_detail(request: Request, wid: str):
     who = need_operator(request)
     store = deps_of(request)["store"]
-    ws = _ws(store, name)
+    ws = _ws(store, wid)
     ppl = members.admin_list(store, ws["id"])
     ops = [r for r in store.query("SELECT * FROM tasks WHERE workspace=? ORDER BY created DESC LIMIT 50", (ws["id"],))]
     handles = {m["id"]: m["handle"] for m in ppl}
@@ -165,7 +165,8 @@ async def workspace_detail(request: Request, name: str):
     runs = [runviews._summary(store, as_op, r, handles) for r in ops]
     audit = store.query("SELECT at, actor, action, target FROM audit WHERE workspace=? ORDER BY id DESC LIMIT 50",
                         (ws["id"],))
-    return {"members": [{k: m[k] for k in ("id", "handle", "email", "role")}
+    return {"id": ws["id"], "name": ws["name"],
+            "members": [{k: m[k] for k in ("id", "handle", "email", "role")}
                         | {"locked": bool(m["locked"]), "removed": bool(m["removed"])} for m in ppl],
             "runs": runs, "audit": audit,
             "deleted_at": ws.get("deleted_at"), "purge_at": ws.get("purge_at")}
@@ -178,16 +179,16 @@ def _as_operator(who: Principal, ws: dict) -> Principal:
     return Principal(workspace=ws["id"], role="admin", member=who.member, handle=who.handle)
 
 
-# -- runs of any workspace: /web/api/operator/workspaces/{name}/runs/{handle}/{run}[/action]
-def _op_run(request: Request, name: str) -> tuple[dict, Principal, Principal]:
+# -- runs of any workspace: /web/api/operator/workspaces/{wid}/runs/{handle}/{run}[/action]
+def _op_run(request: Request, wid: str) -> tuple[dict, Principal, Principal]:
     who = need_operator(request)
-    ws = _ws(deps_of(request)["store"], name)
+    ws = _ws(deps_of(request)["store"], wid)
     return ws, who, _as_operator(who, ws)
 
 
-@router.get("/operator/workspaces/{name}/run-events")
-async def op_run_events(request: Request, name: str, ref: str = "", after: int = 0):
-    ws, who, as_op = _op_run(request, name)
+@router.get("/operator/workspaces/{wid}/run-events")
+async def op_run_events(request: Request, wid: str, ref: str = "", after: int = 0):
+    ws, who, as_op = _op_run(request, wid)
     d = deps_of(request)
     store, engine = d["store"], d["engine"]
     hdr = request.headers.get("last-event-id", "")
@@ -211,19 +212,19 @@ async def op_run_events(request: Request, name: str, ref: str = "", after: int =
     return StreamingResponse(gen, media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
 
 
-@router.get("/operator/workspaces/{name}/runs/{ref:path}/plan")
+@router.get("/operator/workspaces/{wid}/runs/{ref:path}/plan")
 @mapped
-async def op_run_plan(request: Request, name: str, ref: str):
-    _, _, as_op = _op_run(request, name)
+async def op_run_plan(request: Request, wid: str, ref: str):
+    _, _, as_op = _op_run(request, wid)
     d = deps_of(request)
     plans = await run_in_threadpool(runviews.plan_docs, d["store"], d["settings"].data_dir, as_op, ref)
     return {"plans": plans}
 
 
-@router.post("/operator/workspaces/{name}/runs/{ref:path}/cancel", status_code=202)
+@router.post("/operator/workspaces/{wid}/runs/{ref:path}/cancel", status_code=202)
 @mapped
-async def op_run_cancel(request: Request, name: str, ref: str):
-    ws, who, as_op = _op_run(request, name)
+async def op_run_cancel(request: Request, wid: str, ref: str):
+    ws, who, as_op = _op_run(request, wid)
     d = deps_of(request)
     task = runsmod.get_run(d["store"], as_op, ref, need="edit")
     if task.status in stream.TERMINAL:
@@ -233,10 +234,10 @@ async def op_run_cancel(request: Request, name: str, ref: str):
     return {}
 
 
-@router.post("/operator/workspaces/{name}/runs/{ref:path}/respond", status_code=202)
+@router.post("/operator/workspaces/{wid}/runs/{ref:path}/respond", status_code=202)
 @mapped
-async def op_run_respond(request: Request, name: str, ref: str):
-    ws, who, as_op = _op_run(request, name)
+async def op_run_respond(request: Request, wid: str, ref: str):
+    ws, who, as_op = _op_run(request, wid)
     d = deps_of(request)
     task = runsmod.get_run(d["store"], as_op, ref, need="edit")
     answer = _s(await _body(request), "answer")
@@ -247,10 +248,10 @@ async def op_run_respond(request: Request, name: str, ref: str):
     return {}
 
 
-@router.post("/operator/workspaces/{name}/runs/{ref:path}/nudge", status_code=202)
+@router.post("/operator/workspaces/{wid}/runs/{ref:path}/nudge", status_code=202)
 @mapped
-async def op_run_nudge(request: Request, name: str, ref: str):
-    ws, who, as_op = _op_run(request, name)
+async def op_run_nudge(request: Request, wid: str, ref: str):
+    ws, who, as_op = _op_run(request, wid)
     d = deps_of(request)
     status, out = stream.nudge(d["engine"], d["store"], as_op, ref, _s(await _body(request), "text"))
     if status == 202:
@@ -258,72 +259,76 @@ async def op_run_nudge(request: Request, name: str, ref: str):
     return JSONResponse(out, status_code=status, headers={"Cache-Control": "no-store"})
 
 
-@router.get("/operator/workspaces/{name}/runs/{ref:path}")
+@router.get("/operator/workspaces/{wid}/runs/{ref:path}")
 @mapped
-async def op_run_get(request: Request, name: str, ref: str):
-    _, _, as_op = _op_run(request, name)
+async def op_run_get(request: Request, wid: str, ref: str):
+    _, _, as_op = _op_run(request, wid)
     return runviews.view_run(deps_of(request)["store"], as_op, ref)
 
 
-@router.delete("/operator/workspaces/{name}/runs/{ref:path}")
+@router.delete("/operator/workspaces/{wid}/runs/{ref:path}")
 @mapped
-async def op_run_delete(request: Request, name: str, ref: str):
-    _, _, as_op = _op_run(request, name)
+async def op_run_delete(request: Request, wid: str, ref: str):
+    _, _, as_op = _op_run(request, wid)
     d = deps_of(request)
     await run_in_threadpool(runviews.delete_run, d["store"], as_op, ref, d["settings"].data_dir)
     return {}
 
 
-@router.delete("/operator/workspaces/{name}")
+@router.delete("/operator/workspaces/{wid}")
 @mapped
-async def workspace_delete(request: Request, name: str):
+async def workspace_delete(request: Request, wid: str):
     who = need_operator(request)
     store = deps_of(request)["store"]
-    if _s(await _body(request), "confirm") != name:
+    ws = _ws(store, wid)
+    if _s(await _body(request), "confirm") != ws["name"]:
         raise ApiError(400, "type the workspace name to confirm")
-    return _mod("operator").delete_workspace(store, name, who.member)
+    return _mod("operator").delete_workspace(store, wid, who.member)
 
 
-@router.post("/operator/workspaces/{name}/restore")
+@router.post("/operator/workspaces/{wid}/restore")
 @mapped
-async def workspace_restore(request: Request, name: str):
+async def workspace_restore(request: Request, wid: str):
     who = need_operator(request)
-    return _mod("operator").undo_delete(deps_of(request)["store"], name, who.member)
+    return _mod("operator").undo_delete(deps_of(request)["store"], wid, who.member)
 
 
 # -- members of any workspace
-@router.post("/operator/workspaces/{name}/members/{mid}/unlock")
+@router.post("/operator/workspaces/{wid}/members/{mid}/unlock")
 @mapped
-async def member_unlock(request: Request, name: str, mid: str):
+async def member_unlock(request: Request, wid: str, mid: str):
     who = need_operator(request)
     store = deps_of(request)["store"]
-    ws = _ws(store, name)
+    ws = _ws(store, wid)
     _member(store, ws, mid)
     members.unlock(store, mid)
     _audit(store, who.member, ws["id"], "member.unlock", mid)
     return {}
 
 
-@router.post("/operator/workspaces/{name}/members/{mid}/lock")
+@router.post("/operator/workspaces/{wid}/members/{mid}/lock")
 @mapped
-async def member_lock(request: Request, name: str, mid: str):
+async def member_lock(request: Request, wid: str, mid: str):
     who = need_operator(request)
     store = deps_of(request)["store"]
-    ws = _ws(store, name)
+    ws = _ws(store, wid)
     _member(store, ws, mid)
     if mid == who.member:
         raise ApiError(409, "you can't lock yourself")
-    members.lock(store, mid)
+    try:
+        members.lock(store, mid, keep_admin=True)
+    except PermissionError as e:
+        raise ApiError(409, str(e)) from None
     _audit(store, who.member, ws["id"], "member.lock", mid)
     return {}
 
 
-@router.delete("/operator/workspaces/{name}/members/{mid}")
+@router.delete("/operator/workspaces/{wid}/members/{mid}")
 @mapped
-async def member_remove(request: Request, name: str, mid: str):
+async def member_remove(request: Request, wid: str, mid: str):
     who = need_operator(request)
     store = deps_of(request)["store"]
-    ws = _ws(store, name)
+    ws = _ws(store, wid)
     _member(store, ws, mid)
     try:
         members.remove(store, mid, who.member)
@@ -333,31 +338,30 @@ async def member_remove(request: Request, name: str, mid: str):
     return {}
 
 
-@router.put("/operator/workspaces/{name}/members/{mid}/role")
+@router.put("/operator/workspaces/{wid}/members/{mid}/role")
 @mapped
-async def member_role(request: Request, name: str, mid: str):
+async def member_role(request: Request, wid: str, mid: str):
     who = need_operator(request)
     store = deps_of(request)["store"]
-    ws = _ws(store, name)
-    m = _member(store, ws, mid)
+    ws = _ws(store, wid)
+    _member(store, ws, mid)
     role = _s(await _body(request), "role")
     if role not in ("admin", "member"):
         raise ApiError(400, "role must be admin or member")
-    if m["role"] == "admin" and role != "admin" and not store.query(
-            "SELECT 1 FROM members WHERE workspace=? AND role='admin' AND id<>? AND locked=0 AND COALESCE(removed,0)=0",
-            (ws["id"], mid)):
-        raise ApiError(409, "you can't demote the last admin")
-    members.set_role(store, mid, role)
+    try:  # the last-admin check and the write happen under one lock and transaction
+        members.set_role(store, mid, role, keep_admin=True)
+    except PermissionError as e:
+        raise ApiError(409, str(e)) from None
     _audit(store, who.member, ws["id"], f"member.role.{role}", mid)
     return {}
 
 
-@router.post("/operator/workspaces/{name}/invites")
+@router.post("/operator/workspaces/{wid}/invites")
 @mapped
-async def member_invite(request: Request, name: str):
+async def member_invite(request: Request, wid: str):
     who = need_operator(request)
     store = deps_of(request)["store"]
-    ws = _ws(store, name)
+    ws = _ws(store, wid)
     handle = _s(await _body(request), "handle").lower()
     rows = store.query("SELECT id, workspace, removed FROM members WHERE handle=?", (handle,))
     if rows:

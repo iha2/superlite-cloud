@@ -88,24 +88,36 @@ def revoke(store, member_id: str, by: str) -> None:
 
 def list_workspaces(store) -> list[dict]:
     return store.query(
-        "SELECT w.name, "
+        "SELECT w.id, w.name, "
         "(SELECT COUNT(*) FROM members m WHERE m.workspace=w.id AND COALESCE(m.removed,0)=0) AS members, "
         "(SELECT COUNT(*) FROM tasks t WHERE t.workspace=w.id) AS runs, w.deleted_at, w.purge_at "
         "FROM workspaces w ORDER BY w.name")
 
 
-def _ws(store, name: str) -> dict:
-    rows = store.query("SELECT * FROM workspaces WHERE name=?", (name,))
+def check_new_workspace_name(store, name: str) -> None:
+    """A name for a workspace created through the web: no `/`, and not already taken (any case, deleted ones
+    included). Workspaces are addressed by id; the name is only for display, so it stays unambiguous.
+    Call under store._lock together with the insert."""
+    if "/" in name:
+        raise ValueError("a workspace name can't contain /")
+    if store.query("SELECT 1 FROM workspaces WHERE lower(name)=lower(?)", (name,)):
+        raise Conflict("workspace exists")
+
+
+def _ws(store, wid: str) -> dict:
+    rows = store.query("SELECT * FROM workspaces WHERE id=?", (wid,))
     if not rows:
         raise NotFound("workspace not found")
     return rows[0]
 
 
-def delete_workspace(store, name: str, by: str) -> dict:
-    """Soft delete: sign-in and tokens stop working at once; data is purged after 30 days."""
+def delete_workspace(store, wid: str, by: str) -> dict:
+    """Soft delete the workspace with id `wid`: sign-in and tokens stop working at once; data is purged
+    after 30 days."""
     with store._lock:
         _need_op(store, by)
-        ws = _ws(store, name)
+        ws = _ws(store, wid)
+        name = ws["name"]
         if ws["deleted_at"]:
             raise Conflict("workspace already deleted")
         if not store.query(
@@ -118,24 +130,25 @@ def delete_workspace(store, name: str, by: str) -> dict:
                        "LIMIT 1", (ws["id"],)):
             raise Conflict("this workspace has live runs: cancel them first")
         now = _now()
-        out = {"name": name, "deleted_at": _iso(now), "purge_at": _iso(now + timedelta(days=GRACE_DAYS))}
+        out = {"id": ws["id"], "name": name, "deleted_at": _iso(now), "purge_at": _iso(now + timedelta(days=GRACE_DAYS))}
         store.exec("UPDATE workspaces SET deleted_at=?, purge_at=? WHERE id=?",
                    (out["deleted_at"], out["purge_at"], ws["id"]))
         _audit(store, by, ws["id"], "workspace.delete", name)
         return out
 
 
-def undo_delete(store, name: str, by: str) -> dict:
+def undo_delete(store, wid: str, by: str) -> dict:
     with store._lock:
         _need_op(store, by)
-        ws = _ws(store, name)
+        ws = _ws(store, wid)
+        name = ws["name"]
         if not ws["deleted_at"]:
             raise Conflict("workspace is not deleted")
         if ws["purge_at"] <= _iso(_now()):
             raise Conflict("the undo window has passed")
         store.exec("UPDATE workspaces SET deleted_at=NULL, purge_at=NULL WHERE id=?", (ws["id"],))
         _audit(store, by, ws["id"], "workspace.restore", name)
-        return {"name": name, "deleted_at": None, "purge_at": None}
+        return {"id": ws["id"], "name": name, "deleted_at": None, "purge_at": None}
 
 
 def purge_due(store, now: str, data_dir: str | None = None) -> list[str]:

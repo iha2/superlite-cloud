@@ -92,7 +92,7 @@ def test_deleted_workspace_locks_sessions(st):
     request = SimpleNamespace(cookies={"sid": sid})
     who = webauth.session_principal(st, None)
     assert who(request).member == mid
-    operator.delete_workspace(st, "demo", op2)
+    operator.delete_workspace(st, ws, op2)
     assert who(request) is None
     assert accounts.sign_in(st, "boss", PW, now) is None
     assert accounts.invite_info(st, code, now) is None

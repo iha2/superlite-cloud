@@ -93,7 +93,9 @@ def apply(store: Store, data_dir: str, version: str, *, schema: str = "") -> lis
             old_missing = [c for c in OLD_COLUMNS if not has_column(store, c[0], c[1])]
             backfill = _meta(store, "backfill.started_by") != "done"
             backfill_repo = _meta(store, "backfill.repo_canonical") != "done"
-            pending = missing_base or missing_tables or missing_cols or old_missing or backfill or backfill_repo
+            backfill_list = _meta(store, "backfill.repos") != "done"
+            pending = (missing_base or missing_tables or missing_cols or old_missing or backfill or backfill_repo
+                       or backfill_list)
             if getattr(store, "existed", False) and (pending or _meta(store, "version") != version) and data_dir \
                     and getattr(store, "path", "") != ":memory:":
                 _backup(store, data_dir, version)
@@ -121,6 +123,11 @@ def apply(store: Store, data_dir: str, version: str, *, schema: str = "") -> lis
                 db.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('backfill.repo_canonical','done')")
                 if moves:
                     done.append("backfill.repo_canonical")
+            if backfill_list:
+                listed = _list_task_repos(store) if has_column(store, "tasks", "repo") else 0
+                db.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('backfill.repos','done')")
+                if listed:
+                    done.append("backfill.repos")
             db.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('version',?)", (version,))
             db.commit()
         except BaseException:
@@ -149,6 +156,37 @@ def _canonical_repos(store: Store) -> list[tuple[str, str, str]]:
             store._db.execute("UPDATE tasks SET repo=? WHERE workspace=? AND repo=?", (c, r["workspace"], r["repo"]))
             moves.append((r["workspace"], r["repo"], c))
     return moves
+
+
+def _list_task_repos(store: Store) -> int:
+    """Put each workspace's run repos on its repo list, once, after the upgrade that added the list:
+    without it the submit and run-time checks reject every existing repo. Only workspaces with an
+    empty list are filled (a list someone curated is left alone), only with URLs canonical() accepts
+    (the rest fail with the usual "no longer in the workspace repo list"). Branch, read access and
+    error stay unknown (NULL), as for a repo added without a check, so a recheck fills them in."""
+    curated = {r["workspace"] for r in store.query("SELECT DISTINCT workspace FROM repos")}
+    rows = [r for r in store.query("SELECT DISTINCT workspace, repo FROM tasks WHERE workspace IS NOT NULL "
+                                   "AND repo IS NOT NULL AND repo!='' ORDER BY workspace, repo")
+            if r["workspace"] not in curated]
+    if not rows:
+        return 0
+    from .errors import Rejected
+    from .repos import canonical
+    seen: set[tuple[str, str]] = set()
+    n = 0
+    for r in rows:
+        try:
+            u = canonical(r["repo"])
+        except Rejected:
+            continue
+        if (r["workspace"], u.lower()) in seen:  # repos._key of a canonical URL
+            continue
+        seen.add((r["workspace"], u.lower()))
+        name = u.rsplit("/", 1)[-1].rsplit(":", 1)[-1]
+        store._db.execute("INSERT OR IGNORE INTO repos(workspace,url,name,default_branch,read_ok,push_ok,error) "
+                          "VALUES(?,?,?,NULL,NULL,NULL,NULL)", (r["workspace"], u, name))
+        n += 1
+    return n
 
 
 def _move_caches(data_dir: str, moves: list[tuple[str, str, str]]) -> None:

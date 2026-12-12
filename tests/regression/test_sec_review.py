@@ -81,7 +81,7 @@ def test_revoke_keeps_a_live_operator(env):
 # low: an operator could lock itself out through the operator route (the admin route refuses self-lock)
 def test_operator_cannot_lock_itself(env):
     assert login(env, "op").status_code == 200
-    r = env.c.post(f"/web/api/operator/workspaces/acme/members/{env.ids['op']}/lock", headers=ORIGIN)
+    r = env.c.post(f"/web/api/operator/workspaces/{env.ws}/members/{env.ids['op']}/lock", headers=ORIGIN)
     assert r.status_code == 409
     assert not env.store.query("SELECT locked FROM members WHERE id=?", (env.ids["op"],))[0]["locked"]
 

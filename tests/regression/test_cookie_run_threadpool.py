@@ -54,7 +54,7 @@ def test_slow_run_operation_does_not_block_another_request(tmp_path, monkeypatch
     with TestClient(app, base_url="http://testserver") as client:
         assert client.post("/web/api/signin", json={"handle": "ada", "password": "correct horse battery"},
                            headers=origin).status_code == 200
-        prefix = "/web/api/operator/workspaces/acme" if operation.startswith("operator_") else "/web/api"
+        prefix = f"/web/api/operator/workspaces/{workspace}" if operation.startswith("operator_") else "/web/api"
         path = f"{prefix}/runs/ada/fix"
         if operation == "create":
             method, path, body, expected = (

@@ -32,7 +32,8 @@ function NotFound() {
 type Data = OpDetail;
 type TabId = "members" | "runs" | "audit";
 
-function Drill({ ws }: { ws: string }) {
+/** `wid` is the workspace id from the URL; the heading shows the name the server returns. */
+function Drill({ wid }: { wid: string }) {
   const [data, setData] = useState<Data | null | undefined>(undefined);
   const [tab, setTab] = useState<TabId>("members");
   const [error, setError] = useState<string | null>(null);
@@ -40,7 +41,7 @@ function Drill({ ws }: { ws: string }) {
   const [link, setLink] = useState<string | null>(null);
   const [removing, setRemoving] = useState<Member | null>(null);
   const [deleting, setDeleting] = useState(false);
-  const load = useCallback(() => opApi.workspace(ws).then(setData), [ws]);
+  const load = useCallback(() => opApi.workspace(wid).then(setData), [wid]);
   useEffect(() => {
     load();
   }, [load]);
@@ -53,7 +54,7 @@ function Drill({ ws }: { ws: string }) {
   async function invite() {
     const h = handle.trim();
     if (!h) return;
-    const r = await opApi.invite(ws, h);
+    const r = await opApi.invite(wid, h);
     if (r.error || !r.url) {
       setLink(null);
       setError(r.error ?? "could not create invite");
@@ -71,10 +72,10 @@ function Drill({ ws }: { ws: string }) {
     <VStack gap={4}>
       <HStack gap={3} align="center">
         <Link href="/operator">Workspaces</Link>
-        <Heading level={1}>{ws}</Heading>
+        <Heading level={1}>{data.name ?? wid}</Heading>
         {data.deleted_at && <Badge variant="error" label={`Deleted · purges ${(data.purge_at ?? "").slice(0, 10)}`} />}
         {data.deleted_at && (
-          <Button label="Undo" size="sm" aria-label={`Undo delete ${ws}`} clickAction={() => run(() => opApi.restoreWorkspace(ws))} />
+          <Button label="Undo" size="sm" aria-label={`Undo delete ${data.name ?? wid}`} clickAction={() => run(() => opApi.restoreWorkspace(wid))} />
         )}
       </HStack>
       {error && <Banner status="error" title={error} />}
@@ -101,7 +102,7 @@ function Drill({ ws }: { ws: string }) {
                       label={m.role === "admin" ? "Make member" : "Make admin"}
                       size="sm"
                       aria-label={`${m.role === "admin" ? "Make member" : "Make admin"} ${m.handle}`}
-                      clickAction={() => run(() => opApi.setRole(ws, m.id, m.role === "admin" ? "member" : "admin"))}
+                      clickAction={() => run(() => opApi.setRole(wid, m.id, m.role === "admin" ? "member" : "admin"))}
                     />
                     {m.locked ? (
                       <>
@@ -110,7 +111,7 @@ function Drill({ ws }: { ws: string }) {
                           label="Unlock"
                           size="sm"
                           aria-label={`Unlock ${m.handle}`}
-                          clickAction={() => run(() => opApi.unlock(ws, m.id))}
+                          clickAction={() => run(() => opApi.unlock(wid, m.id))}
                         />
                       </>
                     ) : (
@@ -119,7 +120,7 @@ function Drill({ ws }: { ws: string }) {
                         variant="destructive"
                         size="sm"
                         aria-label={`Lock ${m.handle}`}
-                        clickAction={() => run(() => opApi.lock(ws, m.id))}
+                        clickAction={() => run(() => opApi.lock(wid, m.id))}
                       />
                     )}
                     <Button
@@ -143,7 +144,7 @@ function Drill({ ws }: { ws: string }) {
         </VStack>
       )}
       {tab === "runs" && (
-        <RunsTable runs={data.runs} hrefFor={(r) => `/operator/${encodeURIComponent(ws)}/runs/${encodeURIComponent(r.id)}`} />
+        <RunsTable runs={data.runs} hrefFor={(r) => `/operator/${encodeURIComponent(wid)}/runs/${encodeURIComponent(r.id)}`} />
       )}
       {tab === "audit" && (
         <Table
@@ -164,7 +165,7 @@ function Drill({ ws }: { ws: string }) {
         </HStack>
       )}
       <RemoveMemberDialog
-        ws={ws}
+        wid={wid}
         member={removing}
         onClose={() => setRemoving(null)}
         onDone={async (e) => {
@@ -174,7 +175,8 @@ function Drill({ ws }: { ws: string }) {
         }}
       />
       <DeleteWorkspaceDialog
-        name={ws}
+        wid={wid}
+        name={data.name ?? wid}
         open={deleting}
         onClose={() => setDeleting(false)}
         onDone={load}
@@ -186,6 +188,7 @@ function Drill({ ws }: { ws: string }) {
 
 export default function OperatorWorkspacePage() {
   const p = useParams<{ name: string }>();
-  const ws = decodeURIComponent(String(p?.name ?? ""));
-  return <WithMe>{(me) => (me.operator ? <Drill ws={ws} /> : <NotFound />)}</WithMe>;
+  // The [name] segment holds the workspace id.
+  const wid = decodeURIComponent(String(p?.name ?? ""));
+  return <WithMe>{(me) => (me.operator ? <Drill wid={wid} /> : <NotFound />)}</WithMe>;
 }

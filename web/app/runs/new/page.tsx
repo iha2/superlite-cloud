@@ -40,9 +40,10 @@ export default function NewRunPage() {
     const wanted = new URLSearchParams(window.location.search).get("repo");
     wsApi.repos().then((list) => {
       setRepos(list);
-      const pick = list.find((r) => r.name === wanted) ?? (wanted ? undefined : list[0]);
+      const pick = list.find((r) => r.url === wanted) ?? list.find((r) => r.name === wanted)
+        ?? (wanted ? undefined : list[0]);
       if (pick) {
-        setRepo(pick.name);
+        setRepo(pick.url);
         setBase(pick.default_branch ?? "");
       }
     });
@@ -50,7 +51,7 @@ export default function NewRunPage() {
 
   function pickRepo(v: string | null) {
     setRepo(v ?? undefined);
-    const r = repos.find((x) => x.name === v);
+    const r = repos.find((x) => x.url === v);
     setBase(r?.default_branch ?? "");
   }
 
@@ -59,7 +60,7 @@ export default function NewRunPage() {
     setBusy(true);
     setError(null);
     // The server hands this to the worker as the Git remote, so send the repo's URL, not its display name.
-    const url = repos.find((r) => r.name === repo)?.url;
+    const url = repos.find((r) => r.url === repo)?.url;
     if (!url) {
       setBusy(false);
       setError("pick a repo from the list");
@@ -97,7 +98,10 @@ export default function NewRunPage() {
           label="Repo"
           value={repo}
           onChange={pickRepo}
-          options={repos.map((r) => ({ value: r.name, label: r.name }))}
+          options={repos.map((r) => ({
+            value: r.url,
+            label: repos.filter((x) => x.name === r.name).length > 1 ? r.url : r.name,
+          }))}
         />
         <HStack gap={3} align="end">
           <TextInput label="Base branch" value={base} onChange={setBase} />

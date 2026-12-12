@@ -109,21 +109,54 @@ def require_email(store: Store, workspace: str, member_id: str) -> None:
         raise Rejected("add your email in Settings first")
 
 
-def set_role(store: Store, member_id: str, role: str) -> None:
+_OTHER_ADMIN = ("SELECT 1 FROM members WHERE workspace=? AND role='admin' AND id<>? "
+                "AND locked=0 AND COALESCE(removed,0)=0")
+
+
+def _write_guarded(store: Store, member_id: str, writes: list[tuple[str, tuple]], leaves_admin: bool,
+                   message: str) -> None:
+    """Run `writes` in one BEGIN IMMEDIATE transaction under store._lock. When `leaves_admin` is false and the
+    member is the workspace's last active admin, raise PermissionError(message) before any write: the check and
+    the write can't interleave with another demotion or lock."""
+    with store._lock:
+        db = store._db
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            rows = db.execute("SELECT workspace, role, locked, COALESCE(removed,0) AS removed FROM members "
+                              "WHERE id=?", (member_id,)).fetchall()
+            if not rows:
+                raise ValueError(f"no such member: {member_id}")
+            m = rows[0]
+            if (not leaves_admin and m["role"] == "admin" and not m["locked"] and not m["removed"]
+                    and not db.execute(_OTHER_ADMIN, (m["workspace"], member_id)).fetchall()):
+                raise PermissionError(message)
+            for sql, params in writes:
+                db.execute(sql, params)
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+
+
+def set_role(store: Store, member_id: str, role: str, *, keep_admin: bool = False) -> None:
+    """Set a member's role. With `keep_admin`, refuse (PermissionError) to demote the workspace's last active
+    admin; the check and the write happen under one lock and transaction."""
     _role(role)
     _get(store, member_id)
-    with store._lock:
-        store.exec("UPDATE members SET role=? WHERE id=?", (role, member_id))
-        store.exec("UPDATE tokens SET role=? WHERE member=?", (role, member_id))
+    _write_guarded(store, member_id, [("UPDATE members SET role=? WHERE id=?", (role, member_id)),
+                                      ("UPDATE tokens SET role=? WHERE member=?", (role, member_id))],
+                   leaves_admin=not keep_admin or role == "admin", message="you can't demote the last admin")
 
 
-def lock(store: Store, member_id: str) -> None:
+def lock(store: Store, member_id: str, *, keep_admin: bool = False) -> None:
+    """Lock a member out. With `keep_admin`, refuse (PermissionError) to lock the workspace's last active admin."""
     _get(store, member_id)
-    with store._lock:
-        store.exec("DELETE FROM tokens WHERE member=?", (member_id,))
-        store.exec("DELETE FROM web_sessions WHERE member=?", (member_id,))
-        store.exec("DELETE FROM invites WHERE member=?", (member_id,))  # else /register would unlock them
-        store.exec("UPDATE members SET password=NULL, locked=1 WHERE id=?", (member_id,))
+    _write_guarded(store, member_id, [
+        ("DELETE FROM tokens WHERE member=?", (member_id,)),
+        ("DELETE FROM web_sessions WHERE member=?", (member_id,)),
+        ("DELETE FROM invites WHERE member=?", (member_id,)),  # else /register would unlock them
+        ("UPDATE members SET password=NULL, locked=1 WHERE id=?", (member_id,))],
+        leaves_admin=not keep_admin, message="you can't lock the last admin")
 
 
 def _has_col(store: Store, table: str, col: str) -> bool:

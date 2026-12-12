@@ -191,7 +191,10 @@ async def member_lock(request: Request, member_id: str):
     if member_id == who.member:
         raise ApiError(409, "you can't lock yourself")
     _not_operator(store, who, member_id)
-    members.lock(store, member_id)
+    try:
+        members.lock(store, member_id, keep_admin=True)
+    except PermissionError as e:
+        return err(409, str(e))
     audit(store, who.member, who.workspace, "member.lock", member_id)
     return {}
 
@@ -201,6 +204,7 @@ async def member_unlock(request: Request, member_id: str):
     who = need_admin(request)
     store = deps_of(request)["store"]
     _target(store, who, member_id)
+    _not_operator(store, who, member_id)
     members.unlock(store, member_id)
     audit(store, who.member, who.workspace, "member.unlock", member_id)
     return {}
@@ -224,15 +228,14 @@ async def member_remove(request: Request, member_id: str):
 async def member_role(request: Request, member_id: str):
     who = need_admin(request)
     store = deps_of(request)["store"]
-    target = _target(store, who, member_id)
+    _target(store, who, member_id)
     role = _s(await _body(request), "role")
     if role not in members.ROLES:
         raise ApiError(400, "role must be admin or member")
-    if target["role"] == "admin" and role != "admin" and not store.query(
-            "SELECT 1 FROM members WHERE workspace=? AND role='admin' AND id<>? AND locked=0 AND removed=0",
-            (who.workspace, member_id)):
-        raise ApiError(409, "you can't demote the last admin")
-    members.set_role(store, member_id, role)
+    try:  # the last-admin check and the write happen under one lock and transaction
+        members.set_role(store, member_id, role, keep_admin=True)
+    except PermissionError as e:
+        raise ApiError(409, str(e)) from None
     audit(store, who.member, who.workspace, f"member.role.{role}", member_id)
     return {}
 

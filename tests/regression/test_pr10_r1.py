@@ -254,7 +254,7 @@ def test_a_c577_grant_spends_old_invites_and_needs_enrollment(a_env):
 def test_a_c663_revoke_ignores_operators_in_deleted_workspaces(a_env):
     st, ids = a_env.store, a_env.ids
     _a_operator.grant(st, ids["ada"], ids["op"])  # operators in ops and in acme
-    _a_operator.delete_workspace(st, "acme", ids["op"])
+    _a_operator.delete_workspace(st, a_env.ws["acme"], ids["op"])
     with _a_pytest.raises(_a_Conflict):
         _a_operator.revoke(st, ids["op"], ids["op"])
     assert _a_operator.is_operator(st, ids["op"])
@@ -266,16 +266,16 @@ def test_a_c705_delete_refused_with_live_runs(a_env):
     _a_operator.grant(st, ids["ada"], ids["op"])
     t = a_env.engine.submit(a_env.ws["ops"], _REPO, "p", "claude", "main", owner=ids["op2"], name="busy")
     with _a_pytest.raises(_a_Conflict, match="live runs"):
-        _a_operator.delete_workspace(st, "ops", ids["op"])
+        _a_operator.delete_workspace(st, a_env.ws["ops"], ids["op"])
     a_env.engine.cancel(a_env.ws["ops"], t.id)
-    assert _a_operator.delete_workspace(st, "ops", ids["op"])["deleted_at"]
+    assert _a_operator.delete_workspace(st, a_env.ws["ops"], ids["op"])["deleted_at"]
 
 
 # c4893985752: the shared stream liveness check sees workspace deletion
 def test_a_c752_open_stream_closes_on_workspace_delete(a_env):
     st, ids = a_env.store, a_env.ids
     assert _a_stream._member_ok(st, ids["bob"])
-    _a_operator.delete_workspace(st, "acme", ids["op"])
+    _a_operator.delete_workspace(st, a_env.ws["acme"], ids["op"])
     assert not _a_stream._member_ok(st, ids["bob"])
     who = _a_types.SimpleNamespace(workspace=a_env.ws["acme"], member=ids["bob"], role="member", handle="bob")
     lines = _a_stream._workspace_lines(st, who, 0, lambda: _a_stream._member_ok(st, ids["bob"]), lambda s: None)
@@ -287,7 +287,7 @@ def test_a_c812_operator_remove_keeps_owner_in_workspace(a_env):
     st, ids = a_env.store, a_env.ids
     t = a_env.engine.submit(a_env.ws["acme"], _REPO, "p", "claude", "main", owner=ids["bob"], name="job")
     _a_login(a_env, "op1")
-    assert a_env.c.delete(f"{_A_BASE}/workspaces/acme/members/{ids['bob']}", headers=_A_ORIGIN).status_code == 200
+    assert a_env.c.delete(f"{_A_BASE}/workspaces/{a_env.ws['acme']}/members/{ids['bob']}", headers=_A_ORIGIN).status_code == 200
     row = st.query("SELECT owner, started_by FROM tasks WHERE id=?", (t.id,))[0]
     assert row["owner"] == ids["ada"] and row["started_by"] == ids["bob"]
     assert st.query("SELECT actor FROM audit WHERE action='member.remove'")[0]["actor"] == ids["op"]
@@ -341,22 +341,22 @@ def test_a_c303_operator_run_detail_and_actions(a_env):
     _a_login(a_env, "op1")
     c = a_env.c
     assert c.get("/web/api/runs/bob/fix").status_code == 404  # the operator's own workspace has no such run
-    d = c.get(f"{_A_BASE}/workspaces/acme").json()
+    d = c.get(f"{_A_BASE}/workspaces/{a_env.ws['acme']}").json()
     assert [(r["ref"], r["access"]) for r in d["runs"]] == [("bob/fix", "owner")]
-    r = c.get(f"{_A_BASE}/workspaces/acme/runs/bob/fix")
+    r = c.get(f"{_A_BASE}/workspaces/{a_env.ws['acme']}/runs/bob/fix")
     assert r.status_code == 200 and r.json()["prompt"] == "fix the bug" and r.json()["access"] == "owner"
-    assert c.post(f"{_A_BASE}/workspaces/acme/runs/bob/fix/nudge", json={"text": "hi"},
+    assert c.post(f"{_A_BASE}/workspaces/{a_env.ws['acme']}/runs/bob/fix/nudge", json={"text": "hi"},
                   headers=_A_ORIGIN).status_code == 202
-    assert c.post(f"{_A_BASE}/workspaces/acme/runs/bob/fix/cancel", json={}, headers=_A_ORIGIN).status_code == 202
+    assert c.post(f"{_A_BASE}/workspaces/{a_env.ws['acme']}/runs/bob/fix/cancel", json={}, headers=_A_ORIGIN).status_code == 202
     assert st.query("SELECT status FROM tasks WHERE name='fix'")[0]["status"] == "cancelled"
     assert st.query("SELECT actor, workspace FROM audit WHERE action='run.cancel'") == [
         {"actor": ids["op"], "workspace": a_env.ws["acme"]}]
-    assert c.get(f"{_A_BASE}/workspaces/ops/runs/bob/fix").status_code == 404  # qualified by workspace
-    assert c.request("DELETE", f"{_A_BASE}/workspaces/acme/runs/bob/fix", headers=_A_ORIGIN).status_code == 200
+    assert c.get(f"{_A_BASE}/workspaces/{a_env.ws['ops']}/runs/bob/fix").status_code == 404  # qualified by workspace
+    assert c.request("DELETE", f"{_A_BASE}/workspaces/{a_env.ws['acme']}/runs/bob/fix", headers=_A_ORIGIN).status_code == 200
     _a_login(a_env, "ada")
     a_env.engine.submit(a_env.ws["acme"], _REPO, "p", "claude", "main", owner=ids["bob"], name="two")
-    assert c.get(f"{_A_BASE}/workspaces/acme/runs/bob/two").status_code == 403
-    assert c.post(f"{_A_BASE}/workspaces/acme/runs/bob/two/cancel", json={}, headers=_A_ORIGIN).status_code == 403
+    assert c.get(f"{_A_BASE}/workspaces/{a_env.ws['acme']}/runs/bob/two").status_code == 403
+    assert c.post(f"{_A_BASE}/workspaces/{a_env.ws['acme']}/runs/bob/two/cancel", json={}, headers=_A_ORIGIN).status_code == 403
 
 
 # c4893986352: members and admins get a sanitized agent inventory; writes stay operator-only

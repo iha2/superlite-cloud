@@ -242,7 +242,7 @@ def _cache_stub(tmp_path):
 def _seed_run_bundles(data_dir, task_id):
     bundle_dir = os.path.join(data_dir, "bundles")
     os.makedirs(bundle_dir, exist_ok=True)
-    paths = [f"{task_id}.bundle", f"{task_id}.gate.bundle", f"{task_id}.abcdef12.bundle",
+    paths = [f"{task_id}.bundle", f"{task_id}.gate.bundle", f"{task_id}.{'1' * 40}.bundle",
              "other.bundle"]
     for path in paths:
         with open(os.path.join(bundle_dir, path), "wb") as fh:
@@ -490,7 +490,7 @@ def test_new_download_removes_only_older_download_bundles(store_env, tmp_path):
     out = bundle_dir / f"{task.id}.{sha}.bundle"
     web_runs._make_bundle(cache, task.id, str(out), files.final_ref(task.id), store, sha)
     assert out.exists()
-    assert not (bundle_dir / f"{task.id}.abcdef12.bundle").exists()
+    assert not (bundle_dir / f"{task.id}.{'1' * 40}.bundle").exists()
     assert (bundle_dir / f"{task.id}.gate.bundle").exists()
     assert (bundle_dir / f"{task.id}.bundle").exists()
     assert (bundle_dir / "other.bundle").exists()

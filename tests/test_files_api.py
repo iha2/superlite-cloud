@@ -1,7 +1,9 @@
+import os
+
 import pytest
 from fastapi.testclient import TestClient
 
-from slcloud import files, filestore, members, repos
+from slcloud import bundles, files, filestore, members, repos
 from slcloud.api import create_app
 from slcloud.auth import Principal
 from slcloud.config import Settings
@@ -32,6 +34,11 @@ def world(tmp_path, monkeypatch):
             f.write(b"BUNDLE")
         return out
     monkeypatch.setattr(files, "make_bundle", make_bundle)
+
+    def shared_bundle(cache, tid, out, ref, store=None, sha=None, source_ref=None):
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        return make_bundle(cache, tid, out, ref)  # no git cache here: stand in for the shared build
+    monkeypatch.setattr(bundles, "make_bundle", shared_bundle)
 
     def accept_remote(cache, tid, gate, sha, precheck=None, record=None):
         calls["remote"] = sha

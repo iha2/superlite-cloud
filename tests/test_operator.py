@@ -61,33 +61,33 @@ def _second_operator(st, by):
 def test_delete_last_operator_workspace_409(env):
     st, ws, op, m2 = env
     with pytest.raises(errors.Conflict, match="last operator"):
-        operator.delete_workspace(st, "demo", op)
+        operator.delete_workspace(st, ws, op)
     assert st.query("SELECT deleted_at FROM workspaces WHERE name='demo'")[0]["deleted_at"] is None
     _second_operator(st, op)
-    operator.delete_workspace(st, "demo", op)
+    operator.delete_workspace(st, ws, op)
 
 
 def test_delete_undo_purge_state(env):
     st, ws, op, m2 = env
     with pytest.raises(Forbidden):
-        operator.delete_workspace(st, "demo", m2)
+        operator.delete_workspace(st, ws, m2)
     with pytest.raises(NotFound):
-        operator.delete_workspace(st, "nope", op)
+        operator.delete_workspace(st, "w_nope", op)
     _second_operator(st, op)
-    out = operator.delete_workspace(st, "demo", op)
+    out = operator.delete_workspace(st, ws, op)
     assert out["name"] == "demo" and out["purge_at"] > out["deleted_at"]
     with pytest.raises(errors.Conflict):
-        operator.delete_workspace(st, "demo", op)
+        operator.delete_workspace(st, ws, op)
     assert [w for w in operator.list_workspaces(st) if w["name"] == "demo"][0]["deleted_at"] == out["deleted_at"]
-    assert operator.undo_delete(st, "demo", op)["deleted_at"] is None
+    assert operator.undo_delete(st, ws, op)["deleted_at"] is None
     assert [w for w in operator.list_workspaces(st) if w["name"] == "demo"] == [
-        {"name": "demo", "members": 2, "runs": 0, "deleted_at": None, "purge_at": None}]
+        {"id": ws, "name": "demo", "members": 2, "runs": 0, "deleted_at": None, "purge_at": None}]
     with pytest.raises(errors.Conflict):
-        operator.undo_delete(st, "demo", op)
-    operator.delete_workspace(st, "demo", op)
+        operator.undo_delete(st, ws, op)
+    operator.delete_workspace(st, ws, op)
     st.exec("UPDATE workspaces SET purge_at='2020-01-01T00:00:00Z'")
     with pytest.raises(errors.Conflict):
-        operator.undo_delete(st, "demo", op)
+        operator.undo_delete(st, ws, op)
 
 
 def test_purge_keeps_metrics(env):
@@ -100,7 +100,7 @@ def test_purge_keeps_metrics(env):
     st.exec("INSERT INTO tasks(id,workspace,status,owner,name) VALUES('t2',?,'done','mx','y')", (other,))
     assert operator.purge_due(st, "9999-01-01T00:00:00Z") == []  # not deleted
     operator.grant(st, _enrolled(st, members.create_member(st, other, "sam", "s@x.io", "admin")), op)
-    d = operator.delete_workspace(st, "demo", op)
+    d = operator.delete_workspace(st, ws, op)
     assert operator.purge_due(st, "2000-01-01T00:00:00Z") == []
     assert operator.purge_due(st, d["purge_at"]) == ["demo"]
     assert st.query("SELECT * FROM tasks WHERE workspace=?", (ws,)) == []
@@ -118,5 +118,5 @@ def test_deleted_ws_locked(env):
     tok = auth.create_token(st, ws, "admin", op, "t")
     assert auth.check_token(st, tok) is not None
     _second_operator(st, op)
-    operator.delete_workspace(st, "demo", op)
+    operator.delete_workspace(st, ws, op)
     assert auth.check_token(st, tok) is None

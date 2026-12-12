@@ -162,7 +162,7 @@ function DeleteRun({ runRef, remove, onDeleted }: { runRef: string; remove: RunC
   );
 }
 
-/** The run detail view. With `ws` it is an operator's view of a run in that workspace: no files, sharing or give. */
+/** The run detail view. With `ws` (a workspace id) it is an operator's view of a run in that workspace: no files, sharing or give. */
 export function RunView({ ws }: { ws?: string }) {
   const router = useRouter();
   const params = useParams<{ ref: string[] }>();
@@ -370,7 +370,7 @@ export function RunView({ ws }: { ws?: string }) {
     <AppShell me={me}>
       {ws ? (
         <Stack gap={3}>
-          <Link href={`/operator/${encodeURIComponent(ws)}`}>{`← ${ws}`}</Link>
+          <Link href={`/operator/${encodeURIComponent(ws)}`}>← Workspace</Link>
           {body()}
         </Stack>
       ) : (

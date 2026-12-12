@@ -27,7 +27,7 @@ vi.mock("@/lib/apiOperator", () => ({
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
   usePathname: () => "/operator",
-  useParams: () => ({ name: "acme" }),
+  useParams: () => ({ name: "w_acme" }),
 }));
 
 import { api } from "@/lib/api";
@@ -43,10 +43,12 @@ const base = { handle: "chris", email: "chris@example.com", role: "admin" as con
 const op = { ...base, operator: true };
 const writeText = vi.fn();
 const wss = [
-  { name: "demo", members: 3, admins: ["chris"], live_runs: 2, runs_30d: 42, created: "2026-11-26T00:00:00Z" },
-  { name: "acme", members: 5, admins: ["dana"], live_runs: 0, runs_30d: 17, created: "2026-12-01T00:00:00Z" },
+  { id: "w_demo", name: "demo", members: 3, admins: ["chris"], live_runs: 2, runs_30d: 42, created: "2026-11-26T00:00:00Z" },
+  { id: "w_acme", name: "acme", members: 5, admins: ["dana"], live_runs: 0, runs_30d: 17, created: "2026-12-01T00:00:00Z" },
 ];
 const detail = {
+  id: "w_acme",
+  name: "acme",
   members: [
     { id: "m_dana", handle: "dana", email: "dana@acme.com", role: "admin", locked: false },
     { id: "m_lee", handle: "lee", email: "lee@acme.com", role: "member", locked: false },
@@ -98,7 +100,7 @@ describe("operator console", () => {
   it("operator_list", async () => {
     render(wrap(<Operator />));
     const link = await screen.findByRole("link", { name: "acme" });
-    expect(link.getAttribute("href")).toBe("/operator/acme");
+    expect(link.getAttribute("href")).toBe("/operator/w_acme");
     expect(screen.getByText("dana")).toBeTruthy();
     expect(screen.getByText("42")).toBeTruthy();
     expect(screen.getByText("17")).toBeTruthy();
@@ -170,7 +172,7 @@ describe("operator drill", () => {
     ] });
     render(wrap(<Drill />));
     await clickReady("Runs", "tab");
-    expect((await screen.findByRole("link", { name: "duplicate" })).getAttribute("href")).toBe("/operator/acme/runs/t_1");
+    expect((await screen.findByRole("link", { name: "duplicate" })).getAttribute("href")).toBe("/operator/w_acme/runs/t_1");
   });
 
   it("operator_drill", async () => {
@@ -178,13 +180,13 @@ describe("operator drill", () => {
     o.lock.mockResolvedValue({});
     render(wrap(<Drill />));
     expect(await screen.findByText("dana@acme.com")).toBeTruthy();
-    expect(o.workspace).toHaveBeenCalledWith("acme");
+    expect(o.workspace).toHaveBeenCalledWith("w_acme");
     await clickReady("Make admin lee");
-    await waitFor(() => expect(o.setRole).toHaveBeenCalledWith("acme", "m_lee", "admin"));
+    await waitFor(() => expect(o.setRole).toHaveBeenCalledWith("w_acme", "m_lee", "admin"));
     await clickReady("Make member dana");
-    await waitFor(() => expect(o.setRole).toHaveBeenCalledWith("acme", "m_dana", "member"));
+    await waitFor(() => expect(o.setRole).toHaveBeenCalledWith("w_acme", "m_dana", "member"));
     await clickReady("Lock lee");
-    await waitFor(() => expect(o.lock).toHaveBeenCalledWith("acme", "m_lee"));
+    await waitFor(() => expect(o.lock).toHaveBeenCalledWith("w_acme", "m_lee"));
     expect(screen.getByRole("tab", { name: "Runs" })).toBeTruthy();
   });
 
@@ -221,7 +223,7 @@ describe("delete and undo", () => {
   it("delete_disabled_with_reason", async () => {
     o.workspaces.mockResolvedValue([
       ...wss,
-      { name: "busy", members: 1, admins: ["x"], live_runs: 3, runs_30d: 1, created: "2026-12-01T00:00:00Z" },
+      { id: "w_busy", name: "busy", members: 1, admins: ["x"], live_runs: 3, runs_30d: 1, created: "2026-12-01T00:00:00Z" },
     ]);
     render(wrap(<Operator />));
     await screen.findByRole("link", { name: "acme" });
@@ -254,10 +256,29 @@ describe("delete and undo", () => {
     ]);
     await waitFor(() => expect(off(screen.getByRole("button", { name: "Delete" }))).toBe(false));
     await clickReady("Delete");
-    await waitFor(() => expect(o.deleteWorkspace).toHaveBeenCalledWith("acme", "acme"));
+    await waitFor(() => expect(o.deleteWorkspace).toHaveBeenCalledWith("w_acme", "acme"));
     expect(await screen.findByText("Deleted · purges 2027-01-10")).toBeTruthy();
     await clickReady("Undo delete acme");
-    await waitFor(() => expect(o.restoreWorkspace).toHaveBeenCalledWith("acme"));
+    await waitFor(() => expect(o.restoreWorkspace).toHaveBeenCalledWith("w_acme"));
+  });
+
+  it("same_name_workspaces_are_addressed_by_id", async () => {
+    polyfill();
+    o.deleteWorkspace.mockResolvedValue({});
+    o.workspaces.mockResolvedValue([
+      wss[0],
+      { ...wss[1], id: "w_acme1" },
+      { ...wss[1], id: "w_acme2", name: "acme" },
+    ]);
+    render(wrap(<Operator />));
+    const links = await screen.findAllByRole("link", { name: "acme" });
+    expect(links.map((l) => l.getAttribute("href"))).toEqual(["/operator/w_acme1", "/operator/w_acme2"]);
+    const del = screen.getAllByRole("button", { name: "Delete acme" });
+    expect(del).toHaveLength(2);
+    fireEvent.click(del[1]);
+    fireEvent.change(await screen.findByLabelText(/type acme to confirm/i), { target: { value: "acme" } });
+    await clickReady("Delete");
+    await waitFor(() => expect(o.deleteWorkspace).toHaveBeenCalledWith("w_acme2", "acme"));
   });
 
   it("delete_error_in_banner", async () => {
@@ -281,10 +302,10 @@ describe("delete and undo", () => {
     });
     render(wrap(<Drill />));
     await clickReady("Unlock lee");
-    await waitFor(() => expect(o.unlock).toHaveBeenCalledWith("acme", "m_lee"));
+    await waitFor(() => expect(o.unlock).toHaveBeenCalledWith("w_acme", "m_lee"));
     await clickReady("Remove lee");
     await clickReady("Confirm remove");
-    await waitFor(() => expect(o.removeMember).toHaveBeenCalledWith("acme", "m_lee"));
+    await waitFor(() => expect(o.removeMember).toHaveBeenCalledWith("w_acme", "m_lee"));
     expect(screen.getByRole("button", { name: "Delete workspace" })).toBeTruthy();
   });
 });

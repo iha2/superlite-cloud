@@ -83,7 +83,9 @@ def register(router, deps: dict) -> None:
     @mapped
     async def repos_list(request: Request):
         who = need_session(request)
-        return [_repo_json(r) for r in _mod("repos").list_repos(store, who.workspace)]
+        # history-only rows are not registered: submit rejects them, so the UI never lists them
+        return [_repo_json(r) for r in _mod("repos").list_repos(store, who.workspace)
+                if r.get("source", "added") == "added"]
 
     @router.post("/repos")
     @mapped
@@ -120,7 +122,8 @@ def register(router, deps: dict) -> None:
     async def repos_remove(request: Request, name: str):
         who = need_admin(request)
         m = _mod("repos")
-        match = [r for r in m.list_repos(store, who.workspace) if repo_name(r["url"]) == name or r["url"] == name]
+        match = [r for r in m.list_repos(store, who.workspace)
+                 if r.get("source", "added") == "added" and (repo_name(r["url"]) == name or r["url"] == name)]
         if not match:
             raise ApiError(404, "not found")
         m.remove_repo(store, who.workspace, match[0]["url"])

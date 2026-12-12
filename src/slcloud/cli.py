@@ -13,7 +13,7 @@ from slcloud import learning
 from slcloud.connect import AGENTS, connect_command
 from slcloud.errors import HandleTaken, Rejected
 
-USAGE = ("usage: slcloud init [name] --member H|operator bootstrap <handle>|token create <ws> <role> --member H [--email E]|member list|rename|email|role"
+USAGE = ("usage: slcloud init [name] --member H [--email E]|operator bootstrap <handle>|token create <ws> <role> --member H [--email E]|member list|rename|email|role"
          "|invite H [--email E]|backup FILE|restore FILE|key set <provider>|connect <agent>|sync|serve|worker")
 
 
@@ -185,7 +185,7 @@ def _operator_bootstrap(store, handle: str) -> bool:
             raise
 
 
-def _admin(argv: list[str], env, out, err, server_running) -> int:
+def _admin(argv: list[str], env, out, err, server_running, stdin=None) -> int:
     from slcloud import accounts, app, auth, backup, members
     from slcloud.config import load_settings
     from slcloud.store import Store
@@ -222,10 +222,26 @@ def _admin(argv: list[str], env, out, err, server_running) -> int:
             return 2
         return 0
     if cmd == "init":
-        o = _opts(rest, ("member",))
+        o = _opts(rest, ("member", "email"))
         if o is None or len(o[0]) > 1:
             return _usage(err)
         settings = load_settings(dict(env))
+        email = o[1].get("email")
+        if email is None and stdin is not None and getattr(stdin, "isatty", lambda: False)():
+            err.write("admin email (runs are credited to it; without one they fail): ")
+            err.flush()
+            email = (stdin.readline() or "").strip() or None
+        if email is not None:
+            # checked before anything is created, so a bad email leaves no workspace behind
+            try:
+                email = members._email(email)
+            except ValueError:
+                err.write("invalid email\n")
+                return 2
+            if os.path.isfile(settings.db_path) and Store(settings.db_path).query(
+                    "SELECT 1 FROM members WHERE email=?", (email,)):
+                err.write("email already in use\n")
+                return 2
         try:
             token, invite = app.init_workspace(settings, o[0][0] if o[0] else "team", member=o[1].get("member"))
         except HandleTaken:
@@ -234,6 +250,14 @@ def _admin(argv: list[str], env, out, err, server_running) -> int:
         except ValueError as e:
             err.write(f"invalid member: {e}\n")
             return 2
+        if email is not None:
+            st = Store(settings.db_path)
+            rows = st.query("SELECT member FROM tokens WHERE hash=?", (auth._hash(token),))
+            if rows:
+                members.set_email(st, rows[0]["member"], email)
+        else:
+            err.write("no --email: the admin cannot start runs until an email is set "
+                      "(slcloud member email H E)\n")
         out.write(f"token: {token}\ninvite: {invite}\n")
         return 0
     if cmd == "token":
@@ -361,7 +385,7 @@ def main(argv=None, *, http=None, env=None, stdin=None, out=None, err=None, serv
         if cmd == "key" and len(argv) == 3 and argv[1] == "set":
             return _key_set(argv[2], env, http, stdin, out, err)
         if cmd in ("init", "operator", "member", "invite", "backup", "restore") or (cmd == "token" and argv[1:2] == ["create"]):
-            return _admin(argv, env, out, err, server_running or _port_open)
+            return _admin(argv, env, out, err, server_running or _port_open, stdin)
         if cmd in ("serve", "worker") and len(argv) == 1:
             return _server(argv, env, out)
     except Exception as e:  # never echo secrets: report the type only

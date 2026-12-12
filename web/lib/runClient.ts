@@ -28,7 +28,7 @@ export const userRunClient: RunClient = {
 
 const enc = encodeURIComponent;
 
-/** An operator's view of any workspace's runs: /web/api/operator/workspaces/<ws>/runs/<ref>. */
+/** An operator's view of any workspace's runs: /web/api/operator/workspaces/<workspace id>/runs/<ref>. */
 export function opRunClient(ws: string): RunClient {
   const url = (ref: string, tail = "") => `/web/api/operator/workspaces/${enc(ws)}/runs/${enc(ref)}${tail}`;
   async function call(method: string, path: string, body?: unknown) {

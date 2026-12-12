@@ -60,13 +60,13 @@ export default function ReposPage() {
     setCheck(null);
     await load();
   }
-  async function recheck(name: string) {
-    const r = await wsApi.recheckRepo(name);
+  async function recheck(url: string) {
+    const r = await wsApi.recheckRepo(url);
     if (r.error) setError(r.error);
     await load();
   }
-  async function remove(name: string) {
-    const r = await wsApi.removeRepo(name);
+  async function remove(url: string) {
+    const r = await wsApi.removeRepo(url);
     if (r.error) setError(r.error);
     else setError(null);
     await load();
@@ -83,12 +83,12 @@ export default function ReposPage() {
         {error && <Banner status="error" title={error} />}
         <Table
           data={repos}
-          idKey="name"
+          idKey="url"
           columns={[
             {
               key: "name",
               header: "Repo",
-              renderCell: (r: Repo) => <Link href={repoHref(r.name)}>{r.name}</Link>,
+              renderCell: (r: Repo) => <Link href={repoHref(r.name, r.url)}>{r.name}</Link>,
             },
             { key: "default_branch", header: "Default" },
             { key: "live_runs", header: "Live runs" },
@@ -103,9 +103,9 @@ export default function ReposPage() {
               header: "",
               renderCell: (r: Repo) => (
                 <HStack gap={2}>
-                  <Button label="Recheck" size="sm" clickAction={() => recheck(r.name)} />
+                  <Button label="Recheck" size="sm" clickAction={() => recheck(r.url)} />
                   {isAdmin && (
-                    <Button label="Remove" size="sm" variant="destructive" clickAction={() => remove(r.name)} />
+                    <Button label="Remove" size="sm" variant="destructive" clickAction={() => remove(r.url)} />
                   )}
                 </HStack>
               ),

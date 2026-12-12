@@ -24,7 +24,11 @@ export default function RepoDetailPage() {
   const team = useRuns("team");
 
   useEffect(() => {
-    wsApi.repos().then((l) => setRepo(l.find((r) => r.name === name) ?? null));
+    const url = new URLSearchParams(window.location.search).get("url");
+    wsApi.repos().then((l) => {
+      const named = l.filter((r) => r.name === name);
+      setRepo((url ? named.find((r) => r.url === url) : undefined) ?? named[0] ?? null);
+    });
   }, [name]);
 
   if (!me) return null;
@@ -37,7 +41,7 @@ export default function RepoDetailPage() {
           <Button
             label="New run here"
             variant="primary"
-            href={`/runs/new?repo=${encodeURIComponent(name)}`}
+            href={`/runs/new?repo=${encodeURIComponent(repo?.url ?? name)}`}
           />
         </HStack>
         {repo && <Text color="secondary">Default branch {repo.default_branch ?? "unknown"}</Text>}

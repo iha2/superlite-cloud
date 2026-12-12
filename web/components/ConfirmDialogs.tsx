@@ -12,12 +12,14 @@ import { opApi } from "@/lib/apiOperator";
 // Delete a workspace: the Delete button stays disabled until its name is typed.
 // Errors (live runs, own workspace) show in the page's Banner via onError.
 export function DeleteWorkspaceDialog({
+  wid,
   name,
   open,
   onClose,
   onDone,
   onError,
 }: {
+  wid: string;
   name: string;
   open: boolean;
   onClose: () => void;
@@ -33,7 +35,7 @@ export function DeleteWorkspaceDialog({
   const go = async () => {
     if (typed !== name || busy) return;
     setBusy(true);
-    const r = await opApi.deleteWorkspace(name, typed);
+    const r = await opApi.deleteWorkspace(wid, typed);
     setBusy(false);
     close();
     if (r.error) onError(r.error);
@@ -56,12 +58,12 @@ export function DeleteWorkspaceDialog({
 
 // Remove a member after a confirm.
 export function RemoveMemberDialog({
-  ws,
+  wid,
   member,
   onClose,
   onDone,
 }: {
-  ws: string;
+  wid: string;
   member: { id: string; handle: string } | null;
   onClose: () => void;
   onDone: (error?: string) => void;
@@ -70,7 +72,7 @@ export function RemoveMemberDialog({
   const go = async () => {
     if (!member || busy) return;
     setBusy(true);
-    const r = await opApi.removeMember(ws, member.id);
+    const r = await opApi.removeMember(wid, member.id);
     setBusy(false);
     onDone(r.error);
   };

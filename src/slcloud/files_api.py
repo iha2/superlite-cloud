@@ -6,10 +6,11 @@ import os
 import tempfile
 
 from fastapi import APIRouter, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
-from . import files, filestore, repocache, runs
+from . import bundles, files, filestore, repocache, runs
 from .errors import BadTransition, NotFound
 
 
@@ -76,13 +77,21 @@ def make_files_router(store, engine, whoami, settings) -> APIRouter:
         def go():
             task = resolve(ref)
             row = ready_row(task)
-            os.makedirs(bundle_dir, exist_ok=True)
-            # the same commit files_body lists: the edits when there are some, else the gate
+            # the same commit files_body lists: the edits when there are some, else the gate;
+            # built by the helper the web route uses, so both share one lock, name and sweep
             edited = row["edits"]
-            out = files.make_bundle(cache_of(task), task.id,
-                                    os.path.join(bundle_dir, f"{task.id}.{(edited or row)['sha'][:8]}.bundle"),
-                                    files.edits_ref(task.id) if edited else None)
-            return FileResponse(out, media_type="application/octet-stream")
+            sha = (edited or row)["sha"]
+            cache = cache_of(task)
+            out = bundles.make_bundle(
+                cache, task.id, bundles.bundle_path(settings.data_dir, task.id, sha),
+                files.edits_ref(task.id) if edited else files.gate_ref(task.id), store, sha)
+            try:
+                handle = open(out, "rb")
+            except FileNotFoundError:
+                raise NotFound("not found") from None
+            return StreamingResponse(iter(lambda: handle.read(64 * 1024), b""),
+                                     media_type="application/octet-stream",
+                                     background=BackgroundTask(handle.close))
         return guard(go)
 
     @router.get("/api/tasks/{ref:path}/files")
