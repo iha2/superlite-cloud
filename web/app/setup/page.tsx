@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { Heading } from "@astryxdesign/core/Heading";
@@ -35,26 +35,50 @@ function SetupBody({ operator }: { operator: boolean }) {
   const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState<Set<string>>(new Set());
   const [command, setCommand] = useState<string | null>(null);
+  const inventoryLoad = useRef<AbortController | null>(null);
+  const mounted = useRef(false);
 
   const load = useCallback(async () => {
+    inventoryLoad.current?.abort();
+    const controller = new AbortController();
+    inventoryLoad.current = controller;
     let rows = await factoryApi.tokens();
+    if (controller.signal.aborted) return;
     setTokens(rows);
     for (const delay of inventoryRetryDelays) {
       if (!inventoryUnavailable(rows)) break;
-      await new Promise((resolve) => setTimeout(resolve, delay));
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          controller.signal.removeEventListener("abort", cancel);
+          resolve();
+        }, delay);
+        const cancel = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        controller.signal.addEventListener("abort", cancel, { once: true });
+      });
+      if (controller.signal.aborted) return;
       rows = await factoryApi.tokens();
+      if (controller.signal.aborted) return;
       setTokens(rows);
     }
   }, []);
   useEffect(() => {
+    mounted.current = true;
     load();
     api.agents().then(async (list) => {
       if (list.length) setCommand((await api.connect(list[0].name)).command);
     });
+    return () => {
+      mounted.current = false;
+      inventoryLoad.current?.abort();
+    };
   }, [load]);
 
   async function save(agent: string) {
     const r = await factoryApi.saveToken(agent, drafts[agent] ?? "");
+    if (!mounted.current) return;
     setDrafts((d) => ({ ...d, [agent]: "" }));
     setError(r.error ?? null);
     if (!r.error) {

@@ -99,6 +99,50 @@ describe("setup page", () => {
     }
   });
 
+  it("cancels inventory retries on unmount", async () => {
+    vi.useFakeTimers();
+    a.me.mockResolvedValue(admin);
+    f.tokens.mockResolvedValue(rows.map((row) => ({ ...row, hint: "worker inventory unavailable" })));
+    try {
+      const { unmount } = render(wrap(<Setup />));
+      await act(async () => {});
+      expect(f.tokens).toHaveBeenCalledTimes(1);
+      unmount();
+      await act(async () => { await vi.advanceTimersByTimeAsync(70000); });
+      expect(f.tokens).toHaveBeenCalledTimes(1);
+    } finally {
+      cleanup();
+      vi.useRealTimers();
+    }
+  });
+
+  it("ignores an older retry response after saving starts a new load", async () => {
+    vi.useFakeTimers();
+    a.me.mockResolvedValue({ ...admin, operator: true });
+    let resolveOld!: (value: typeof rows) => void;
+    const oldResponse = new Promise<typeof rows>((resolve) => { resolveOld = resolve; });
+    f.tokens
+      .mockResolvedValueOnce(rows.map((row) => ({ ...row, hint: "worker inventory unavailable" })))
+      .mockReturnValueOnce(oldResponse)
+      .mockResolvedValueOnce(rows);
+    try {
+      await act(async () => { render(wrap(<Setup />)); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+      expect(f.tokens).toHaveBeenCalledTimes(2);
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Add token for codex" })); });
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Test and save codex" })); });
+      expect(f.tokens).toHaveBeenCalledTimes(3);
+      expect(screen.getByText("✓ ready")).toBeTruthy();
+      await act(async () => { resolveOld(rows.map((row) => ({ ...row, ready: false, hint: "worker inventory unavailable" }))); });
+      expect(screen.getByText("✓ ready")).toBeTruthy();
+      await act(async () => { await vi.advanceTimersByTimeAsync(70000); });
+      expect(f.tokens).toHaveBeenCalledTimes(3);
+    } finally {
+      cleanup();
+      vi.useRealTimers();
+    }
+  });
+
   it("saving_clears_input", async () => {
     a.me.mockResolvedValue({ ...admin, handle: "chris", operator: true });
     render(wrap(<Setup />));
