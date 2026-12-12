@@ -8,9 +8,11 @@ import re
 import tempfile
 import uuid
 from contextlib import contextmanager
+from urllib.parse import quote
 
 from fastapi import APIRouter, Request
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
 from slcloud import files, filestore, members, repocache, runs, runviews, stream
@@ -263,7 +265,14 @@ async def run_bundle(request: Request, ref: str):
         _make_bundle, cache, task.id,
         os.path.join(d["settings"].data_dir, "bundles", f"{task.id}.{art['sha']}.bundle"),
         art["ref"], d["store"], art["sha"], art.get("source_ref"))
-    return FileResponse(out, media_type="application/octet-stream", filename=f"{task.name}.bundle")
+    try:
+        handle = await run_in_threadpool(open, out, "rb")
+    except FileNotFoundError:
+        raise NotFound("files not ready") from None
+    return StreamingResponse(iter(lambda: handle.read(64 * 1024), b""),
+                             media_type="application/octet-stream",
+                             headers={"Content-Disposition": f"attachment; filename*=utf-8''{quote(task.name + '.bundle', safe='')}"},
+                             background=BackgroundTask(handle.close))
 
 
 def _reusable_bundle(cache, path: str, task_id: str, sha: str) -> bool:
@@ -288,8 +297,8 @@ def _reusable_bundle(cache, path: str, task_id: str, sha: str) -> bool:
 
 
 @contextmanager
-def _bundle_lock(cache):
-    with open(cache.path + ".bundle.lock", "a+") as fh:
+def _bundle_lock(cache, task_id):
+    with open(cache.path + "." + task_id + ".bundle.lock", "a+") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
         try:
             yield
@@ -303,7 +312,7 @@ def _make_bundle(cache, task_id: str, out: str, ref: str, store=None, sha: str |
     bundle_dir = os.path.dirname(out)
     os.makedirs(bundle_dir, exist_ok=True)
     temp_ref = f"refs/bundle-build/{task_id}/{uuid.uuid4().hex}"
-    with cache.pin(), _bundle_lock(cache):
+    with cache.pin(), _bundle_lock(cache, task_id):
         with cache.lock():
             def capture():
                 if (store is not None and hasattr(store, "query")
@@ -341,6 +350,13 @@ def _make_bundle(cache, task_id: str, out: str, ref: str, store=None, sha: str |
                             os.replace(tmp, out)
                     else:
                         os.replace(tmp, out)
+                    pattern = re.compile(rf"{re.escape(task_id)}\.[0-9a-f]{{8,64}}\.bundle\Z")
+                    for name in os.listdir(bundle_dir):
+                        if pattern.fullmatch(name) and os.path.join(bundle_dir, name) != out:
+                            try:
+                                os.unlink(os.path.join(bundle_dir, name))
+                            except FileNotFoundError:
+                                pass
         finally:
             with cache.lock():
                 cache.drop_ref(temp_ref)

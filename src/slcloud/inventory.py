@@ -11,6 +11,7 @@ from .setup import AGENTS
 
 MAX_AGE = 180
 REQUEST_POLL = 1
+REFRESH_INTERVAL = 60
 _FILE = "worker-inventory.json"
 _REQUEST_FILE = "worker-inventory.request"
 
@@ -69,6 +70,7 @@ def maintain(settings, runner, stop) -> None:
             pass
 
     probe()
+    next_refresh = time.monotonic() + REFRESH_INTERVAL
     request_path = os.path.join(settings.data_dir, _REQUEST_FILE)
     while not stop.is_set():
         try:
@@ -76,9 +78,13 @@ def maintain(settings, runner, stop) -> None:
                 request_id = f.read()
         except OSError:
             request_id = None
+        if time.monotonic() >= next_refresh:
+            probe()
+            next_refresh = time.monotonic() + REFRESH_INTERVAL
         if request_id is not None:
             if read(settings.data_dir) is None:
                 probe()
+                next_refresh = time.monotonic() + REFRESH_INTERVAL
             try:
                 with open(request_path, encoding="utf-8") as f:
                     current_request = f.read()

@@ -4,7 +4,6 @@ and hands the branch back through the shared repo cache."""
 from __future__ import annotations
 
 import dataclasses
-import json
 import logging
 import os
 import shutil

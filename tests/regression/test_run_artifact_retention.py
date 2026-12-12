@@ -153,7 +153,8 @@ def test_bundle_generation_runs_off_event_loop_thread(monkeypatch, tmp_path):
 
     assert thread_ids and thread_ids[0] != loop_thread
     assert cache.lock_count == 3
-    assert response.path == str(tmp_path / "bundles" / f"t_bundle.{'b' * 40}.bundle")
+    assert response.media_type == "application/octet-stream"
+    asyncio.run(response.background())
 
 
 def test_delete_handlers_offload_runview_io(monkeypatch, tmp_path):
@@ -336,7 +337,7 @@ def test_final_gate_recorded(store_env, monkeypatch, tmp_path):
     assert filestore.get(store, task.id)["sha"] == sha
 
 
-def test_gate_recorded_when_snapshot_ref_fails(store_env, monkeypatch, tmp_path, caplog):
+def test_gate_recorded_when_artifact_ref_fails(store_env, monkeypatch, tmp_path, caplog):
     from slcloud import filestore, worker
     store, task, _, data_dir = store_env
     cache, sha, _ = _seed_cached_commit(tmp_path, data_dir, task, store)
@@ -361,7 +362,7 @@ def runs_task(store, who, task_id):
     return runs.get_run(store, who, task_id, need="view")
 
 
-def test_cache_eviction_waits_for_shared_snapshot_pin(tmp_path):
+def test_cache_eviction_waits_for_shared_operation_pin(tmp_path):
     cache = repocache.cache_for(str(tmp_path), "w", REPO)
     os.makedirs(os.path.join(cache.path, "objects"))
     old = time.time() - 20 * 86400
@@ -449,6 +450,66 @@ def test_bundle_uses_commit_captured_before_source_ref_mutates(
     heads = files._git(cache, ["bundle", "list-heads", out]).stdout.split()
     assert heads[0] == sha
     assert files._git(cache, ["rev-parse", edited_ref]).stdout.strip() == newer
+
+
+def test_new_download_removes_only_older_download_bundles(store_env, tmp_path):
+    store, task, _, data_dir = store_env
+    cache, sha, _ = _seed_cached_commit(tmp_path, data_dir, task, store)
+    _seed_run_bundles(data_dir, task.id)
+    bundle_dir = tmp_path / "bundles"
+    out = bundle_dir / f"{task.id}.{sha}.bundle"
+    web_runs._make_bundle(cache, task.id, str(out), files.final_ref(task.id), store, sha)
+    assert out.exists()
+    assert not (bundle_dir / f"{task.id}.abcdef12.bundle").exists()
+    assert (bundle_dir / f"{task.id}.gate.bundle").exists()
+    assert (bundle_dir / f"{task.id}.bundle").exists()
+    assert (bundle_dir / "other.bundle").exists()
+
+
+def test_download_builds_for_different_runs_do_not_block_each_other(store_env, monkeypatch, tmp_path):
+    store, task, _, data_dir = store_env
+    cache, sha, _ = _seed_cached_commit(tmp_path, data_dir, task, store)
+    entered, release = threading.Event(), threading.Event()
+    original = files.make_bundle
+    failures = []
+
+    def blocked(cache_arg, task_id, out, ref):
+        if task_id == task.id:
+            entered.set()
+            assert release.wait(5)
+        return original(cache_arg, task_id, out, ref)
+
+    monkeypatch.setattr(files, "make_bundle", blocked)
+    bundle_dir = tmp_path / "bundles"
+    thread = threading.Thread(target=lambda: _make_bundle_capturing_error(
+        web_runs, cache, task.id, str(bundle_dir / f"{task.id}.{sha}.bundle"),
+        files.final_ref(task.id), store, sha, failures))
+    thread.start()
+    try:
+        assert entered.wait(5)
+        other = str(bundle_dir / f"another.{sha}.bundle")
+        web_runs._make_bundle(cache, "another", other, files.final_ref(task.id), None, sha)
+        assert os.path.isfile(other)
+    finally:
+        release.set()
+        thread.join(5)
+    assert not thread.is_alive() and not failures
+
+
+def test_deleted_bundle_before_open_returns_not_found(monkeypatch, tmp_path):
+    task = SimpleNamespace(id="t_bundle", name="bundle", ws="w", repo=REPO)
+    request = Request({"type": "http", "method": "GET", "path": "/", "headers": [],
+                       "query_string": b"", "scheme": "http", "server": ("test", 80)})
+    request.state.webdeps = {"store": object(), "settings": SimpleNamespace(data_dir=str(tmp_path))}
+    monkeypatch.setattr(web_runs, "need_session", lambda request: object())
+    monkeypatch.setattr(web_runs.runs, "get_run", lambda *args, **kwargs: task)
+    monkeypatch.setattr(web_runs.repocache, "cache_for", lambda *args: object())
+    monkeypatch.setattr(web_runs, "_artifact", lambda *args: {"sha": "a" * 40, "ref": "ref"})
+    monkeypatch.setattr(web_runs, "_make_bundle", lambda cache, task_id, out, *args: out)
+    from slcloud.webapi.common import ApiError
+    with pytest.raises(ApiError) as error:
+        asyncio.run(web_runs.run_bundle(request, task.id))
+    assert error.value.status == 404
 
 
 def _make_bundle_capturing_error(web_runs, cache, task_id, out, ref, store, sha, failure):

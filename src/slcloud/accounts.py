@@ -54,7 +54,7 @@ def create_invite(store: Store, member_id: str, now: float, *, actor: str | None
     code = secrets.token_urlsafe(24)
     inserted = store.exec(
         "INSERT INTO invites(code_hash, workspace, member, expires, used) "
-        "SELECT ?, m.workspace, m.id, ?, 0 FROM members m WHERE m.id=? AND "
+        "SELECT ?, m.workspace, m.id, ?, 0 FROM members m WHERE m.id=? AND COALESCE(m.removed,0)=0 AND "
         "(? IS NULL OR NOT EXISTS (SELECT 1 FROM operators WHERE member=m.id) "
         "OR EXISTS (SELECT 1 FROM operators WHERE member=?))",
         (_sha(code), now + INVITE_TTL, member_id, actor, actor),
@@ -69,7 +69,7 @@ def create_invite(store: Store, member_id: str, now: float, *, actor: str | None
 def _live_invite(store: Store, code: str, now: float) -> dict | None:
     rows = store.query(
         "SELECT i.member FROM invites i JOIN members m ON m.id=i.member "
-        "WHERE i.code_hash=? AND i.used=0 AND i.expires>=? AND "
+        "WHERE i.code_hash=? AND i.used=0 AND i.expires>=? AND COALESCE(m.removed,0)=0 AND "
         "NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.id=m.workspace AND w.deleted_at IS NOT NULL)", (_sha(code), now)
     )
     return rows[0] if rows else None
@@ -85,12 +85,13 @@ def invite_info(store: Store, code: str, now: float) -> dict | None:
 
 def redeem(store: Store, code: str, password: str, now: float) -> str:
     hashed = hash_password(password)  # ValueError before the invite is spent
-    with store._lock:  # one transaction: members.lock() cannot slip between the invite and the member
-        inv = _live_invite(store, code, now)
-        if not inv:
-            raise ValueError("invalid or expired invite")
+    with store._lock:
         db = store._db
         try:
+            db.execute("BEGIN IMMEDIATE")
+            inv = _live_invite(store, code, now)
+            if not inv:
+                raise ValueError("invalid or expired invite")
             n = db.execute(
                 "UPDATE invites SET used=1 WHERE code_hash=? AND used=0 AND expires>=?",
                 (_sha(code), now)).rowcount
@@ -99,8 +100,6 @@ def redeem(store: Store, code: str, password: str, now: float) -> str:
                 raise ValueError("invalid or expired invite")
             db.execute("UPDATE members SET password=?, locked=0 WHERE id=?", (hashed, inv["member"]))
             db.commit()
-        except ValueError:
-            raise
         except Exception:
             db.rollback()
             raise
@@ -110,12 +109,16 @@ def redeem(store: Store, code: str, password: str, now: float) -> str:
 def sign_in(store: Store, handle: str, password: str, now: float) -> str | None:
     handle = handle.strip().lower()
     rows = store.query(
-        "SELECT m.id, m.password, m.locked FROM members m WHERE m.handle=? AND "
+        "SELECT m.id, m.password, m.locked FROM members m WHERE m.handle=? AND COALESCE(m.removed,0)=0 AND "
         "NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.id=m.workspace AND w.deleted_at IS NOT NULL)", (handle,))  # a deleted workspace looks like no such handle
     m = rows[0] if rows else None
     usable = bool(m and not m["locked"] and m["password"])
     ok = verify(password, m["password"] if usable else DUMMY_HASH)
     with store._lock:  # the slow scrypt above ran unlocked; the lockout read-modify-write is atomic
+        if usable:
+            current = store.query("SELECT password, locked, removed FROM members WHERE id=?", (m["id"],))
+            usable = bool(current and not current[0]["locked"] and not current[0]["removed"]
+                          and current[0]["password"] == m["password"])
         return _finish_sign_in(store, handle, m, ok and usable, now)
 
 

@@ -77,7 +77,7 @@ class RepoCache:
 
     @contextmanager
     def pin(self):
-        """Keep cleanup from evicting this cache during a lock-free snapshot operation."""
+        """Keep cleanup from evicting this cache while an operation runs without the cache lock."""
         with self.lock():
             fh = open(self.path + ".pin", "a+")
             fcntl.flock(fh, fcntl.LOCK_SH)

@@ -56,9 +56,9 @@ def session_who(request: Request) -> Principal | None:
     if not member:
         return None
     rows = store.query(
-        "SELECT m.workspace, m.role, m.handle, m.locked FROM members m WHERE m.id=? AND "
+        "SELECT m.workspace, m.role, m.handle, m.locked, m.removed FROM members m WHERE m.id=? AND "
         "NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.id=m.workspace AND w.deleted_at IS NOT NULL)", (member,))
-    if not rows or rows[0]["locked"]:
+    if not rows or rows[0]["locked"] or rows[0]["removed"]:
         return None
     r = rows[0]
     return Principal(workspace=r["workspace"], role=r["role"], member=member, handle=r["handle"])

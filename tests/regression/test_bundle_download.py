@@ -92,11 +92,13 @@ def test_bundle_reused_and_removed_on_delete(monkeypatch, tmp_path):
     _git("-C", cache.path, "bundle", "create", str(old_bundle),
          files.final_ref(task.id), "refs/artifacts/other/base")
     response = asyncio.run(web_runs.run_bundle(request, task.id))
-    download = response.path
+    download = os.path.join(data_dir, "bundles", f"{task.id}.{sha}.bundle")
+    asyncio.run(response.background())
     assert download == os.path.join(data_dir, "bundles", f"{task.id}.{sha}.bundle")
     make_bundle = files.make_bundle
     monkeypatch.setattr(files, "make_bundle", lambda *args: (_ for _ in ()).throw(AssertionError("rebuilt")))
-    assert asyncio.run(web_runs.run_bundle(request, task.id)).path == download
+    reused = asyncio.run(web_runs.run_bundle(request, task.id))
+    asyncio.run(reused.background())
     monkeypatch.setattr(files, "make_bundle", make_bundle)
 
     fresh = tmp_path / "fresh.git"

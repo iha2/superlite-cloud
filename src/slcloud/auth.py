@@ -66,12 +66,12 @@ def check_token(store: Store, token: str) -> Principal | None:
         return None
     h = _hash(token)
     rows = store.query(
-        "SELECT t.id, t.hash, t.workspace, t.role, t.member, m.handle, m.locked FROM tokens t "
+        "SELECT t.id, t.hash, t.workspace, t.role, t.member, m.handle, m.locked, m.removed FROM tokens t "
         "JOIN members m ON m.id = t.member WHERE t.hash=? AND "
         "NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.id=t.workspace AND w.deleted_at IS NOT NULL)", (h,))
     for row in rows:
         if hmac.compare_digest(row["hash"], h):
-            if row["locked"]:
+            if row["locked"] or row["removed"]:
                 return None  # a locked member's tokens stop working at once
             store.exec("UPDATE tokens SET last_used=? WHERE id=?", (_now(), row["id"]))
             return Principal(workspace=row["workspace"], role=row["role"], member=row["member"],

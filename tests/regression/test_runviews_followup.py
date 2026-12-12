@@ -28,7 +28,7 @@ def test_empty_stored_plans_do_not_recompute_or_create_cache(run, monkeypatch):
     assert not os.path.exists(os.path.dirname(repocache.cache_for(data, task.ws, task.repo).path))
 
 
-def test_missing_cache_and_snapshot_do_not_create_cache(run):
+def test_missing_cache_and_artifact_do_not_create_cache(run):
     store, task, who, data = run
     store.exec("UPDATE tasks SET status='done', result=? WHERE id=?",
                (json.dumps({"sha": "a" * 40}), task.id))

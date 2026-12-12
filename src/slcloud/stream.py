@@ -32,7 +32,8 @@ def sse_lines(engine, task_id: str, after: int, alive: Callable[[], bool],
               sleep: Callable[[float], None] | None, keepalive_s: float = 15.0,
               clock: Callable[[], float] = time.monotonic,
               run: str | None = None,
-              finished: Callable[[], bool] | None = None) -> Iterator[str | None]:
+              finished: Callable[[], bool] | None = None,
+              transform: Callable[[dict], dict] | None = None) -> Iterator[str | None]:
     """Yield SSE frames for events after `after` until alive() is False, or until the run is
     terminal (done, failed, cancelled) and its remaining events are flushed."""
     last = after
@@ -48,6 +49,8 @@ def sse_lines(engine, task_id: str, after: int, alive: Callable[[], bool],
                 if e["kind"] == "status" and (e.get("data") or {}).get("to") in TERMINAL:
                     ending = True
                 data = dict(e.get("data") or {})
+                if transform is not None:
+                    data = transform(data)
                 if run is not None:
                     data = {"run": run, **data}
                 last = e["id"]
@@ -93,9 +96,10 @@ async def _async_lines(lines, alive) -> AsyncIterator[str]:
 def async_sse_lines(engine, task_id: str, after: int, alive: Callable[[], bool],
                     keepalive_s: float = 15.0, clock: Callable[[], float] = time.monotonic,
                     run: str | None = None,
-                    finished: Callable[[], bool] | None = None) -> AsyncIterator[str]:
+                    finished: Callable[[], bool] | None = None,
+                    transform: Callable[[dict], dict] | None = None) -> AsyncIterator[str]:
     lines = sse_lines(engine, task_id, after, alive, None, keepalive_s=keepalive_s,
-                      clock=clock, run=run, finished=finished)
+                      clock=clock, run=run, finished=finished, transform=transform)
     return _async_lines(lines, alive)
 
 
@@ -126,6 +130,8 @@ def _current_who(store, who):
 
 def run_stream(engine, store, who, ref: str, after: int):
     """SSE response for one run the caller may view (404 JSON if not). Closes when access is lost."""
+    from . import runs
+
     try:
         task = _get_run(store, who, ref, need="view")
     except NotFound:
@@ -149,7 +155,11 @@ def run_stream(engine, store, who, ref: str, after: int):
         except NotFound:
             return True
 
-    gen = async_sse_lines(engine, tid, after, alive, run=task.name, finished=finished)
+    def transform(data):
+        current = _current_who(store, who)
+        return runs.for_access(store, current, task, data) if current else runs._redact_shared(data)
+
+    gen = async_sse_lines(engine, tid, after, alive, run=task.name, finished=finished, transform=transform)
     return StreamingResponse(gen, media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
 
 
