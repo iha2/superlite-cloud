@@ -2,7 +2,7 @@
 import pytest
 
 from slcloud import members as real_members
-from slcloud import runs
+from slcloud import repos, runs
 from slcloud.auth import Principal
 from slcloud.engine import Engine, PUBLIC
 from slcloud.errors import NotFound
@@ -30,6 +30,7 @@ def env(tmp_path):
     ids = {h: real_members.create_member(st, "w_ab12", h, f"{h}@example.com", "admin" if h == "root" else "member")
            for h in ("chris", "pat", "root", "sam")}
     ids["other"] = real_members.create_member(st, "w_zz", "other", "other@example.com", "member")
+    repos.add_repo(st, "w_ab12", REPO, ids["chris"])
     who = {h: Principal("w_ab12", "admin" if h == "root" else "member", ids[h], h)
            for h in ("chris", "pat", "root", "sam")}
     who["other"] = Principal("w_zz", "member", ids["other"], "other")

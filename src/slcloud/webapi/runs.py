@@ -83,9 +83,10 @@ async def run_create(request: Request):
     row = store.query("SELECT email FROM members WHERE id=?", (who.member,))
     if not (row and row[0]["email"]):
         raise ApiError(400, "add your email in Settings first")
-    t = d["engine"].submit(who.workspace, repo, prompt, _s(b, "agent") or "claude", _s(b, "base") or "HEAD",
-                           owner=who.member, name=_s(b, "name") or None,
-                           orchestrator="ai" if b.get("orchestrator") == "ai" else "human")
+    t = await run_in_threadpool(
+        d["engine"].submit, who.workspace, repo, prompt, _s(b, "agent") or "claude", _s(b, "base") or "HEAD",
+        owner=who.member, name=_s(b, "name") or None,
+        orchestrator="ai" if b.get("orchestrator") == "ai" else "human")
     return {"ref": t.id}
 
 
@@ -137,12 +138,7 @@ def _artifact(store, task, cache=None) -> dict:
 
 
 def _base(cache, task, sha: str) -> str:
-    p = files._git(cache, ["merge-base", sha, task.base], check=False)
-    if p.returncode == 0 and p.stdout.strip():
-        return p.stdout.strip()
-    base_ref = files.artifact_base_ref(task.id)
-    p = files._git(cache, ["merge-base", sha, base_ref], check=False)
-    return p.stdout.strip() if p.returncode == 0 and p.stdout.strip() else task.base
+    return files.artifact_merge_base(cache, task.id, task.base, sha) or task.base
 
 
 def _restore_artifact(cache, task, art: dict, store=None) -> None:
@@ -408,7 +404,7 @@ async def run_respond(request: Request, ref: str):
     answer = _s(await _body(request), "answer")
     if not answer:
         raise ApiError(400, "answer required")
-    d["engine"].respond(who.workspace, task.id, answer)
+    await run_in_threadpool(d["engine"].respond, who.workspace, task.id, answer)
     return {}
 
 
@@ -420,7 +416,7 @@ async def run_cancel(request: Request, ref: str):
     task = runs.get_run(d["store"], who, ref, need="edit")
     if task.status in _ENDED:
         raise ApiError(409, "run has ended")
-    d["engine"].cancel(who.workspace, task.id)
+    await run_in_threadpool(d["engine"].cancel, who.workspace, task.id)
     return {}
 
 

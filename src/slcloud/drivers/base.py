@@ -69,18 +69,21 @@ class Driver:
             u["input_tokens"] += i
             u["output_tokens"] += o
         if c is not None:
-            u["cost_usd"] = round((u["cost_usd"] or 0.0) + c, 10)
+            u["cost_usd"] = c if replace else round((u["cost_usd"] or 0.0) + c, 10)
         self.usage = u
 
-    def _stream_usage(self, e: dict) -> None:
+    def _stream_usage(self, e: dict, *, cumulative: bool = False) -> None:
         """Claude and cursor stream-json: the init event names the model, the result event carries usage."""
         if e.get("type") == "system" and isinstance(e.get("model"), str):
             self._model = e["model"]
         elif e.get("type") == "result":
             u = e.get("usage") if isinstance(e.get("usage"), dict) else {}
             if u or e.get("total_cost_usd") is not None:
-                self._add_usage(getattr(self, "_model", None), u.get("input_tokens"), u.get("output_tokens"),
-                                e.get("total_cost_usd"))
+                old = self.usage or {}
+                inp = u.get("input_tokens", old.get("input_tokens") if cumulative else None)
+                out = u.get("output_tokens", old.get("output_tokens") if cumulative else None)
+                self._add_usage(getattr(self, "_model", None), inp, out, e.get("total_cost_usd"),
+                                replace=cumulative)
 
     def argv(self, prompt: str) -> list[str]:
         raise NotImplementedError

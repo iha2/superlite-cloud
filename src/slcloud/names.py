@@ -6,6 +6,7 @@ import re
 STOP = {"the", "a", "an", "for", "of", "to", "in", "on", "and", "with", "my", "our"}
 VERBS = {"fix", "add", "remove", "update", "make", "build", "change", "refactor", "improve",
          "rename", "delete", "support"}
+RESERVED = {"plan", "files", "diff", "bundle", "shares"}
 _NAME = re.compile(r"[a-z0-9]+(_[a-z0-9]+){0,2}")
 
 
@@ -20,12 +21,15 @@ def make_name(task: str) -> str:
         if rest:
             return f"{rest[0]}_{first}"
         return first
-    return "_".join(content[:2]) or "run"
+    name = "_".join(content[:2]) or "run"
+    return f"{name}_2" if name in RESERVED else name
 
 
 def check_name(name: str) -> str:
     if not isinstance(name, str) or not _NAME.fullmatch(name):
         raise ValueError("name must be 1-3 words of a-z0-9 joined by _")
+    if name in RESERVED:
+        raise ValueError("name is reserved")
     return name
 
 
@@ -35,7 +39,7 @@ def slug(name: str) -> str:
 
 def free_name(base: str, taken: set[str]) -> str:
     """`base` if free, else a numbered variant that check_name still accepts (at most 3 words)."""
-    if base not in taken:
+    if base not in taken and base not in RESERVED:
         return base
     words = base.split("_")
     if len(words) >= 2 and words[-1].isdigit():  # already suffixed: bump the number

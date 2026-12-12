@@ -82,5 +82,18 @@ def test_hostile_values_clamped():
     assert u == {"model": None, "input_tokens": 2, "output_tokens": 0, "cost_usd": 0.5}
 
 
-def test_turns_sum():
-    assert feed(ClaudeDriver(None), CLAUDE + CLAUDE[1:])["input_tokens"] == 3000
+def test_claude_turns_use_latest_cumulative_usage():
+    second = {"type": "result", "total_cost_usd": 0.06,
+              "usage": {"input_tokens": 2000, "output_tokens": 450}}
+    assert feed(ClaudeDriver(None), CLAUDE + [second]) == {
+        "model": "claude-sonnet-5-5", "input_tokens": 2000, "output_tokens": 450, "cost_usd": 0.06}
+
+
+def test_cursor_turns_sum_across_processes():
+    assert feed(CursorDriver(None), CLAUDE + CLAUDE[1:]) == {
+        "model": "claude-sonnet-5-5", "input_tokens": 3000, "output_tokens": 600, "cost_usd": 0.0824}
+
+
+def test_claude_missing_usage_preserves_previous_counts():
+    assert feed(ClaudeDriver(None), CLAUDE + [{"type": "result", "total_cost_usd": 0.06}]) == {
+        "model": "claude-sonnet-5-5", "input_tokens": 1500, "output_tokens": 300, "cost_usd": 0.06}

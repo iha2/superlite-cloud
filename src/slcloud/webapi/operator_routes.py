@@ -216,7 +216,8 @@ async def op_run_events(request: Request, name: str, ref: str = "", after: int =
 async def op_run_plan(request: Request, name: str, ref: str):
     _, _, as_op = _op_run(request, name)
     d = deps_of(request)
-    return {"plans": runviews.plan_docs(d["store"], d["settings"].data_dir, as_op, ref)}
+    plans = await run_in_threadpool(runviews.plan_docs, d["store"], d["settings"].data_dir, as_op, ref)
+    return {"plans": plans}
 
 
 @router.post("/operator/workspaces/{name}/runs/{ref:path}/cancel", status_code=202)
@@ -227,7 +228,7 @@ async def op_run_cancel(request: Request, name: str, ref: str):
     task = runsmod.get_run(d["store"], as_op, ref, need="edit")
     if task.status in stream.TERMINAL:
         raise ApiError(409, "run has ended")
-    d["engine"].cancel(ws["id"], task.id)
+    await run_in_threadpool(d["engine"].cancel, ws["id"], task.id)
     _audit(d["store"], who.member, ws["id"], "run.cancel", task.id)
     return {}
 
@@ -241,7 +242,7 @@ async def op_run_respond(request: Request, name: str, ref: str):
     answer = _s(await _body(request), "answer")
     if not answer:
         raise ApiError(400, "answer required")
-    d["engine"].respond(ws["id"], task.id, answer)
+    await run_in_threadpool(d["engine"].respond, ws["id"], task.id, answer)
     _audit(d["store"], who.member, ws["id"], "run.respond", task.id)
     return {}
 

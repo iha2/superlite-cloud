@@ -49,6 +49,7 @@ The settings are `SUPERLITE_CLOUD_URL` and `SUPERLITE_CLOUD_TOKEN`. The token is
 MCP callers can submit a Claude run with `orchestrator="human"`. When `get_task` reports
 `waiting_on="question"`, use `get_question(task_id)` to read the masked question and `respond` to answer it.
 Files are available for publication and editing at plan waits, not question waits.
+An admin must add a repository to the workspace before anyone can start a run against it.
 
 ### Or use a command
 

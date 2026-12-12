@@ -1,6 +1,6 @@
 import pytest
 
-from slcloud import metrics, migrate
+from slcloud import metrics, migrate, repos
 from slcloud.engine import Engine
 from slcloud.errors import NotFound
 from slcloud.store import Store
@@ -12,6 +12,7 @@ WS = "w_1"
 def env(tmp_path):
     st = Store(str(tmp_path / "s.db"))
     migrate.apply(st, str(tmp_path), "t")
+    repos.add_repo(st, WS, "https://github.com/a/b", "m_1")
     t = Engine(st).submit(WS, "https://github.com/a/b", "p", "claude", "main", owner="m_1", name="run1")
     st.exec("UPDATE tasks SET status='done', updated=? WHERE id=?", ("2099-01-01T00:00:00+00:00", t.id))
     st.exec("UPDATE tasks SET created='2099-01-01T00:00:00+00:00', updated='2099-01-01T00:03:00+00:00' WHERE id=?", (t.id,))

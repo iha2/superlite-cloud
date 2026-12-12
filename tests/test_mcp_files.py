@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from slcloud import files, filestore, mcp_server, members
+from slcloud import files, filestore, mcp_server, members, repos
 from slcloud.auth import Principal
 from slcloud.engine import Engine
 from slcloud.errors import NotFound
@@ -20,6 +20,7 @@ def env(tmp_path, monkeypatch):
     eng = Engine(st)
     pat = members.create_member(st, "w_ab12", "pat", "pat@example.com", "member")
     chris = members.create_member(st, "w_ab12", "chris", "chris@example.com", "member")
+    repos.add_repo(st, "w_ab12", "https://github.com/acme/app", pat)
     who = {"cur": Principal("w_ab12", "member", pat, "pat")}
     t = eng.submit("w_ab12", "https://github.com/acme/app", "Fix the login redirect", "claude",
                    "main", owner=pat, name="login_fix")

@@ -8,9 +8,9 @@ import secrets
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from . import names
+from . import names, repos
 from .adapters import get_adapter
-from .errors import BadTransition, NotFound
+from .errors import BadTransition, NotFound, Rejected
 from .store import Store
 
 ALLOWED = {
@@ -94,10 +94,17 @@ class Engine:
         get_adapter(agent)  # raises ValueError for an unknown agent
         if orchestrator == "human" and agent != "claude":
             raise ValueError("human orchestration requires claude")
+        repo = repos.canonical(repo)
         name = names.check_name(name) if name is not None else names.make_name(prompt)
         tid = "t_" + secrets.token_hex(6)
         now = _now()
         with self.store._lock:
+            listed = next((r["url"] for r in self.store.query(
+                "SELECT url FROM repos WHERE workspace=?", (ws,))
+                if repos._key(r["url"]) == repos._key(repo)), None)
+            if listed is None:
+                raise Rejected("repo is not in the workspace repo list")
+            repo = repos.canonical(listed)
             live = self.store.query(
                 "SELECT name FROM tasks WHERE workspace=? AND repo=? AND status NOT IN ('done','failed','cancelled')",
                 (ws, repo))

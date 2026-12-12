@@ -1,12 +1,17 @@
 import pytest
 
+from slcloud import repos
 from slcloud.engine import Engine
 from slcloud.errors import BadTransition, NotFound
 from slcloud.store import Store
 
 
 def make_store():
-    return Store(":memory:")
+    store = Store(":memory:")
+    for ws, url in (("w1", "https://g/r"), ("w1", "https://other/repo"),
+                    ("w_ab12", "https://github.com/acme/app")):
+        repos.add_repo(store, ws, url, "m_1")
+    return store
 
 
 @pytest.fixture
@@ -30,7 +35,7 @@ def test_submit_public(eng):
     assert set(d) == {"id", "name", "owner", "repo", "prompt", "agent", "base", "status", "plan",
                       "result", "error", "created", "updated", "orchestrator", "waiting_on"}
     assert {k: d[k] for k in ("repo", "prompt", "agent", "base", "status", "plan", "result", "error")} == {
-        "repo": "https://g/r.git", "prompt": "add x", "agent": "claude", "base": "HEAD",
+        "repo": "https://g/r", "prompt": "add x", "agent": "claude", "base": "HEAD",
         "status": "queued", "plan": None, "result": None, "error": None}
     assert eng.events(t.id)[0]["kind"] == "status"
     assert eng.events(t.id)[0]["data"] == {"to": "queued"}
@@ -211,8 +216,8 @@ def test_free_name_scope(eng):
 
 def test_name_override(eng):
     with pytest.raises(ValueError):
-        eng.submit("w1", "r", "p", "claude", "HEAD", owner="m_1", name="Login Fix")
-    assert eng.submit("w1", "r", "p", "claude", "HEAD", owner="m_1", name="login_fix").name == "login_fix"
+        eng.submit("w1", "https://g/r", "p", "claude", "HEAD", owner="m_1", name="Login Fix")
+    assert eng.submit("w1", "https://g/r", "p", "claude", "HEAD", owner="m_1", name="login_fix").name == "login_fix"
 
 
 def test_rename(eng):
@@ -280,8 +285,8 @@ def test_orchestrator_rejected(eng):
 @pytest.mark.parametrize("agent", ["codex", "gemini", "cursor"])
 def test_human_requires_claude(eng, agent):
     with pytest.raises(ValueError, match="human orchestration requires claude"):
-        eng.submit("w1", "r", "p", agent, "HEAD", owner="m_1", orchestrator="human")
-    assert eng.submit("w1", "r", "p", agent, "HEAD", owner="m_1").agent == agent
+        eng.submit("w1", "https://g/r", "p", agent, "HEAD", owner="m_1", orchestrator="human")
+    assert eng.submit("w1", "https://g/r", "p", agent, "HEAD", owner="m_1").agent == agent
 
 
 def test_public_has_fields(eng):

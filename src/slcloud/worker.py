@@ -63,12 +63,6 @@ def _is_plan(path: str) -> bool:
     return path.startswith("docs/plans/") and path.endswith(".md")
 
 
-def _base_sha(cache, base: str, gate: str) -> str:
-    p = subprocess.run(["git", "-C", cache.path, "merge-base", base, gate],
-                       capture_output=True, text=True, timeout=60)
-    return p.stdout.strip() if p.returncode == 0 else ""
-
-
 def _pub_ref(task_id: str) -> str:
     return f"refs/published/{task_id}"
 
@@ -91,17 +85,11 @@ def _gate(task, deps: Deps, cache, sb, branch: str, who: dict | None = None) -> 
     sb.sh(["sh", "-c", _COMMIT], {**(who or _GIT_ENV), "SL_MSG": "superlite: plan gate"})
     with cache.lock():
         sha = cache.fetch_from(sb.run_dir, branch, into=files.gate_ref(task.id))
-        base = _base_sha(cache, task.base, sha)
+        base = files.artifact_merge_base(cache, task.id, task.base, sha)
         names_ = files.changed(cache, base, sha) if base else []
         try:
             # Keep each gate reachable even after the run resumes.
             files._git(cache, ["update-ref", files.artifact_ref(task.id, sha), sha])
-            base_ref = files.artifact_base_ref(task.id)
-            if not files._has(cache, base_ref):
-                resolved = files._git(cache, ["rev-parse", "--verify", "-q",
-                                              f"{task.base}^{{commit}}"], check=False)
-                if resolved.returncode == 0:
-                    files._git(cache, ["update-ref", base_ref, resolved.stdout.strip()])
         except Exception:  # noqa: BLE001 - publishing the gate must not depend on extra refs
             _log.warning("Unable to retain gate artifact ref for task %s", task.id, exc_info=True)
     plans = [p for p in names_ if _is_plan(p)]
@@ -186,7 +174,7 @@ def _keep_final(task, deps: Deps, cache, hb, box: dict) -> None:
         with cache.lock():
             subprocess.run(["git", "-C", cache.path, "update-ref", files.final_ref(task.id), hb.sha],
                            capture_output=True, timeout=60, check=True)
-            base = _base_sha(cache, task.base, hb.sha)
+            base = files.artifact_merge_base(cache, task.id, task.base, hb.sha)
             names_ = files.changed(cache, base, hb.sha) if base else None
         if names_ is not None:
             box["changed"] = len(names_)
@@ -399,6 +387,12 @@ def _run_task(task, deps: Deps, run_dir: str, box: dict | None = None):
                             "text": "the checkout was gone, so the edits you pushed were not applied"})
                 cache.fetch()
                 cache.light_clone(task.base, run_dir)
+                base_ref = files.artifact_base_ref(task.id)
+                if not files._has(cache, base_ref):
+                    base_sha = subprocess.run(
+                        ["git", "-C", run_dir, "rev-parse", "--verify", "HEAD^{commit}"],
+                        capture_output=True, text=True, timeout=60, check=True).stdout.strip()
+                    files._git(cache, ["update-ref", base_ref, base_sha])
             sb.sh([*deps.cli, "session", "create", "--slug", names.slug(task.name),
                    "--base", task.base, "--branch-name", "superlite"])
 

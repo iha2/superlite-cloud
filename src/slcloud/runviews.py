@@ -127,11 +127,7 @@ def view_run(store: Store, who: Principal, ref: str) -> dict:
 
 def _plans_of(cache, task: Task, sha: str) -> list[str]:
     """Plan documents the commit adds on top of the run's base."""
-    p = files._git(cache, ["merge-base", task.base, sha], check=False)
-    if p.returncode != 0 and files._has(cache, files.artifact_base_ref(task.id)):
-        base_ref = files.artifact_base_ref(task.id)
-        p = files._git(cache, ["merge-base", base_ref, sha], check=False)
-    base = p.stdout.strip() if p.returncode == 0 else ""
+    base = files.artifact_merge_base(cache, task.id, task.base, sha)
     if not base:
         return []
     return [n for n in files.changed(cache, base, sha) if n.startswith("docs/plans/") and n.endswith(".md")]

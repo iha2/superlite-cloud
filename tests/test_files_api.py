@@ -1,7 +1,7 @@
 import pytest
 from fastapi.testclient import TestClient
 
-from slcloud import files, filestore, members
+from slcloud import files, filestore, members, repos
 from slcloud.api import create_app
 from slcloud.auth import Principal
 from slcloud.config import Settings
@@ -20,6 +20,7 @@ def world(tmp_path, monkeypatch):
     eng = Engine(st)
     pat = members.create_member(st, "w_ab12", "pat", "pat@example.com", "member")
     chris = members.create_member(st, "w_ab12", "chris", "chris@example.com", "member")
+    repos.add_repo(st, "w_ab12", "https://github.com/acme/app", pat)
     who = {"p": Principal("w_ab12", "member", pat, "pat"), "c": Principal("w_ab12", "member", chris, "chris")}
     cur = {"who": who["p"]}
     calls = {}

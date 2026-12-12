@@ -38,6 +38,17 @@ def artifact_base_ref(task_id: str) -> str:
     return f"refs/artifacts/{task_id}/base"
 
 
+def artifact_merge_base(cache, task_id: str, base: str, sha: str) -> str:
+    """Compare against the clone-time base, or the configured base for legacy runs."""
+    pinned = artifact_base_ref(task_id)
+    has_pin = _has(cache, pinned)
+    ref = pinned if has_pin else base
+    p = _git(cache, ["merge-base", ref, sha], check=False)
+    if p.returncode == 0 and p.stdout.strip():
+        return p.stdout.strip()
+    return pinned if has_pin else ""
+
+
 def _git(cache, args, env=None, inp=None, check=True):
     e = dict(os.environ, GIT_TERMINAL_PROMPT="0", **_IDENT)
     if env:

@@ -7,7 +7,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from slcloud import members as real_members
-from slcloud import runs, stream
+from slcloud import repos, runs, stream
 from slcloud.auth import Principal
 from slcloud.engine import Engine
 from slcloud.store import Store
@@ -22,6 +22,8 @@ def env(tmp_path, monkeypatch):
     ids = {h: real_members.create_member(st, "w_ab12", h, f"{h}@example.com", "member")
            for h in ("chris", "pat", "sam")}
     ids["other"] = real_members.create_member(st, "w_zz", "other", "other@example.com", "member")
+    repos.add_repo(st, "w_ab12", REPO, ids["chris"])
+    repos.add_repo(st, "w_zz", REPO, ids["other"])
     who = {h: Principal("w_ab12", "member", ids[h], h) for h in ("chris", "pat", "sam")}
     who["other"] = Principal("w_zz", "member", ids["other"], "other")
     run = eng.submit("w_ab12", REPO, "Fix the login redirect", "claude", "main", owner=ids["chris"])

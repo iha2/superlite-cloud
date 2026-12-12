@@ -14,8 +14,11 @@ _TIMEOUT = 600
 _SAFE = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor="]
 
 
-def _git(args: list[str], cwd: str | None = None, check: bool = True) -> subprocess.CompletedProcess:
+def _git(args: list[str], cwd: str | None = None, check: bool = True, *,
+         protocols: str | None = None) -> subprocess.CompletedProcess:
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    if protocols is not None:
+        env["GIT_ALLOW_PROTOCOL"] = protocols
     try:
         p = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, text=True,
                            timeout=_TIMEOUT)
@@ -96,7 +99,8 @@ class RepoCache:
 
     def fetch(self) -> set[str]:
         self._ensure()
-        _git(["-C", self.path, *_SAFE, "fetch", "--prune", "origin", "+refs/heads/*:refs/heads/*"])
+        _git(["-C", self.path, *_SAFE, "fetch", "--prune", "origin", "+refs/heads/*:refs/heads/*"],
+             protocols="https:ssh")
         self._set_head()
         self._touch()
         out = _git(["-C", self.path, "for-each-ref", "--format=%(refname:short)", "refs/heads"]).stdout
@@ -104,7 +108,8 @@ class RepoCache:
 
     def _set_head(self) -> None:
         """Point the cache's HEAD at origin's default branch, so base 'HEAD' resolves."""
-        p = _git(["-C", self.path, *_SAFE, "ls-remote", "--symref", "origin", "HEAD"], check=False)
+        p = _git(["-C", self.path, *_SAFE, "ls-remote", "--symref", "origin", "HEAD"],
+                 check=False, protocols="https:ssh")
         for ln in p.stdout.splitlines():
             if ln.startswith("ref: refs/heads/"):
                 ref = ln.split("\t")[0][len("ref: "):]

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from slcloud import filestore, members, migrate, runs
+from slcloud import filestore, members, migrate, repos, runs
 from slcloud.api import create_app
 from slcloud.config import Settings
 from slcloud.engine import Engine
@@ -22,6 +22,7 @@ def env(tmp_path):
     migrate.apply(st, str(tmp_path), "t")
     eng = Engine(st)
     ids = {h: members.create_member(st, WS, h, f"{h}@example.com", "member") for h in ("chris", "pat", "sam")}
+    repos.add_repo(st, WS, REPO, ids["chris"])
     cur = {"who": "pat"}
 
     def whoami():
