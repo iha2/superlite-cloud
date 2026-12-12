@@ -20,26 +20,45 @@ from .errors import NotFound, Rejected
 
 CHECK_TIMEOUT = 20  # seconds for one `git ls-remote`
 
-_HTTPS = re.compile(r"^https://[A-Za-z0-9.-]+(:\d+)?/[^\s\x00-\x1f]+$")
-_SCP = re.compile(r"^git@[A-Za-z0-9.-]+:[^\s\x00-\x1f:][^\s\x00-\x1f]*$")
+_PATH = r"[^\s\x00-\x1f]"
+_USER = r"[A-Za-z0-9_][A-Za-z0-9._-]*"
+_SSH_HOST = r"[A-Za-z0-9][A-Za-z0-9.-]*"  # never starts with "-": ssh would read it as an option
+# https://[user@]host[:port]/path (a user is dropped, a password is refused), ssh://[user@]host[:port]/path,
+# and the scp form user@host:path.
+_HTTPS = re.compile(rf"^https://(?:[A-Za-z0-9._~%+-]+@)?(?P<host>[A-Za-z0-9.-]+)(?::(?P<port>\d+))?/{_PATH}+$")
+_SSH = re.compile(rf"^ssh://(?:(?P<user>{_USER})@)?(?P<host>{_SSH_HOST})(?::(?P<port>\d+))?/{_PATH}+$")
+_SCP = re.compile(rf"^(?P<user>{_USER})@(?P<host>{_SSH_HOST}):[^\s\x00-\x1f:]{_PATH}*$")
+_FORMS = "https://..., ssh://host/path or user@host:path"
 
 
 class _InvalidProxyConfiguration(Exception):
     pass
 
 
+def _parse(u: str):
+    """(kind, host, port or None) for an allowed URL form, else None; kind is https, ssh or scp."""
+    for kind, rx in (("https", _HTTPS), ("ssh", _SSH), ("scp", _SCP)):
+        m = rx.match(u)
+        if m:
+            g = m.groupdict()
+            return kind, g["host"], int(g["port"]) if g.get("port") else None
+    return None
+
+
 def canonical(url: str) -> str:
-    """The stored form: trimmed, no trailing slashes, no .git suffix. Raises Rejected (400) if not allowed."""
+    """The stored form: trimmed, no trailing slashes, no .git suffix, no https userinfo.
+    Raises Rejected (400) if not allowed."""
     if not isinstance(url, str):
         raise Rejected("repo url required")
     u = url.strip()
-    if not u or u.startswith("-") or not (_HTTPS.match(u) or _SCP.match(u)):
-        raise Rejected("repo url must be https://... or git@host:path")
+    if not u or u.startswith("-") or _parse(u) is None:
+        raise Rejected(f"repo url must be {_FORMS}")
+    u = re.sub(r"^(https://)[^/@]+@", r"\1", u)  # a user or token in an https URL is never stored
     u = u.rstrip("/")
     if u.endswith(".git"):
         u = u[:-4].rstrip("/")
-    if u.endswith(":") or u.endswith("//") or "/../" in u or u.endswith("/.."):
-        raise Rejected("repo url must be https://... or git@host:path")
+    if (u.endswith(":") or u.endswith("//") or "/../" in u or u.endswith("/..") or _parse(u) is None):
+        raise Rejected(f"repo url must be {_FORMS}")
     return u
 
 
@@ -130,16 +149,12 @@ def remove_repo(store, workspace: str, url: str) -> None:
 
 
 def _destination(url: str) -> tuple[str, int, list[tuple[int, tuple]]]:
-    if url.startswith("https://"):
-        parsed = urlsplit(url)
-        host = parsed.hostname
-        try:
-            port = 443 if parsed.port is None else parsed.port
-        except ValueError:
-            raise Rejected("invalid repository port") from None
-    else:
-        host = url.split("@", 1)[1].split(":", 1)[0]
-        port = 22
+    parsed = _parse(url)
+    if parsed is None:
+        raise Rejected("invalid repository host or port")
+    kind, host, port = parsed
+    if port is None:
+        port = 443 if kind == "https" else 22
     if not host or not 1 <= port <= 65535:
         raise Rejected("invalid repository host or port")
     addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)

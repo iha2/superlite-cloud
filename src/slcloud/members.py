@@ -232,8 +232,10 @@ def remove(store: Store, member_id: str, by: str) -> None:
             db.execute("DELETE FROM invites WHERE member=?", (member_id,))
             if _has_col(store, "run_shares", "member"):
                 db.execute("DELETE FROM run_shares WHERE member=?", (member_id,))
-            # email=NULL frees the UNIQUE address for a re-invite; the handle stays, so history still names them
-            db.execute("UPDATE members SET password=NULL, email=NULL, locked=1, removed=1 WHERE id=?",
+            # email=NULL frees the UNIQUE address for a re-invite; the handle stays, so history still names them.
+            # removed_email (not UNIQUE) keeps the address so their queued/waiting runs still credit them.
+            keep = ", removed_email=COALESCE(email, removed_email)" if _has_col(store, "members", "removed_email") else ""
+            db.execute(f"UPDATE members SET password=NULL{keep}, email=NULL, locked=1, removed=1 WHERE id=?",
                        (member_id,))
             db.commit()
         except BaseException:

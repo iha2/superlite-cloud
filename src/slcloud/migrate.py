@@ -36,6 +36,7 @@ COLUMNS = [
     ("workspaces", "deleted_at", "TEXT"),
     ("workspaces", "purge_at", "TEXT"),
     ("members", "removed", "INTEGER NOT NULL DEFAULT 0"),
+    ("members", "removed_email", "TEXT"),  # not UNIQUE: a removed starter's address, kept for run credit
     ("invites", "created", "TEXT"),
     ("run_metrics", "cost_source", "TEXT"),
     ("run_metrics", "duration_s", "REAL"),

@@ -278,10 +278,11 @@ def _handle(deps: Deps, member: str) -> str:
 
 def starter_env(deps: Deps, task) -> dict[str, str]:
     """Git env for one run: authored by the starter, committed by the factory, plus the trailer.
-    A starter without an email is refused: the run never falls back to the factory identity."""
+    A starter without an email is refused: the run never falls back to the factory identity.
+    A removed starter is still credited with the address they had (removed_email)."""
     rows = deps.engine.store.query(
-        "SELECT m.handle, m.email FROM tasks t JOIN members m ON m.id=COALESCE(t.started_by, t.owner) "
-        "WHERE t.id=?", (task.id,))
+        "SELECT m.handle, COALESCE(m.email, CASE WHEN m.removed=1 THEN m.removed_email END) AS email "
+        "FROM tasks t JOIN members m ON m.id=COALESCE(t.started_by, t.owner) WHERE t.id=?", (task.id,))
     if not rows or not (rows[0]["email"] or "").strip():
         raise Rejected("the person who started this run has no email: add one in Settings first")
     return {**_GIT_ENV, **gitops.author_env(rows[0]["handle"], rows[0]["email"]),
@@ -311,7 +312,9 @@ def _pump_nudges(task, deps: Deps, driver, stop: threading.Event, secrets: list[
     eng, off = deps.engine, False
     cancel = cancel if cancel is not None else threading.Event()
     # Nudges a driver has queued for its next turn: still pending in the inbox until that turn starts.
-    lock, accepted = threading.Lock(), []
+    # Ids handed to the driver this run: a poll snapshot read before resumed() marked one delivered
+    # must not hand it over again (F-R8-5).
+    lock, accepted, handed = threading.Lock(), [], set()
 
     def resumed(count: int) -> None:
         with lock:
@@ -337,12 +340,14 @@ def _pump_nudges(task, deps: Deps, driver, stop: threading.Event, secrets: list[
                     eng.mark_nudge(n["id"], "unsupported")
                     continue
                 with lock:
-                    if any(a["id"] == n["id"] for a in accepted):
-                        continue  # already queued in the driver; waits for the resumed turn
+                    if n["id"] in handed:
+                        continue  # queued in the driver or already delivered: stale snapshot
                     try:
                         res = driver.nudge(n["text"])
                     except Exception:  # noqa: BLE001 - a broken driver means watch-only
                         res = "unsupported"
+                    if res in ("queued", "delivered"):
+                        handed.add(n["id"])
                     if res == "queued":
                         accepted.append(n)
                         continue

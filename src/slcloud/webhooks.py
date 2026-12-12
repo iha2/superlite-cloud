@@ -19,6 +19,7 @@ from .store import Store
 
 # task status -> the event name a hook subscribes to (statuses not listed use their own name)
 _EVENT_OF = {"running": "started"}
+_MAX_TRIES = 4  # addresses tried per delivery, so a host with many dead records cannot stall it
 
 
 def sign(secret: str, body: bytes) -> str:
@@ -51,21 +52,17 @@ class Notifier:
                 continue
             status = None
             try:
-                ip = _public_url(h["url"], self._resolve)
-                url, host_hdr, ext = _pinned(h["url"], ip)
-                r = self._post(
-                    url,
-                    content=body,
-                    headers={
-                        "Content-Type": "application/json",
-                        **host_hdr,
-                        "X-Slcloud-Signature": sign(h["secret"] or "", body),
-                    },
-                    timeout=10,
-                    follow_redirects=False,
-                    extensions=ext,
-                )
-                status = getattr(r, "status_code", None)
+                body_headers = {"Content-Type": "application/json",
+                                "X-Slcloud-Signature": sign(h["secret"] or "", body)}
+                for ip in _public_addrs(h["url"], self._resolve)[:_MAX_TRIES]:  # in resolver order; next one on a connect failure
+                    url, host_hdr, ext = _pinned(h["url"], ip)
+                    try:
+                        r = self._post(url, content=body, headers={**body_headers, **host_hdr}, timeout=10,
+                                       follow_redirects=False, extensions=ext)
+                    except Exception:
+                        continue
+                    status = getattr(r, "status_code", None)
+                    break
             except Exception:
                 pass
             _record(self._store, h["id"], status)
@@ -105,26 +102,34 @@ def _pinned(url: str, ip: str) -> tuple[str, dict, dict]:
     return parts._replace(netloc=netloc).geturl(), {"Host": host_hdr}, ext
 
 
-def _public_url(url: str, resolve=socket.getaddrinfo) -> str:
+def _public_addrs(url: str, resolve=socket.getaddrinfo) -> list[str]:
     """Refuse non-http(s) URLs and hosts that are, or resolve to, non-public addresses.
 
-    Returns one checked address; the caller connects to that address, so a second lookup cannot differ."""
+    Returns the checked addresses in the resolver's order (so the OS's v4/v6 preference holds); the caller
+    connects to one of them, so a second lookup cannot differ."""
     parts = urlsplit(url or "")
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise Rejected("url must be http(s)")
     try:
         infos = resolve(parts.hostname, parts.port or (443 if parts.scheme == "https" else 80),
                         proto=socket.IPPROTO_TCP)
-        addrs = {i[4][0].split("%")[0] for i in infos}
+        addrs = list(dict.fromkeys(i[4][0].split("%")[0] for i in infos))
     except OSError:
         raise Rejected("host does not resolve") from None
+    if not addrs:
+        raise Rejected("host does not resolve")
     for a in addrs:
         ip = ipaddress.ip_address(a)
         if getattr(ip, "ipv4_mapped", None):
             ip = ip.ipv4_mapped
         if not ip.is_global:
             raise Rejected("url points at a private address")
-    return sorted(addrs)[0]
+    return addrs
+
+
+def _public_url(url: str, resolve=socket.getaddrinfo) -> str:
+    """The first checked address from `_public_addrs`."""
+    return _public_addrs(url, resolve)[0]
 
 
 def _events(raw) -> list[str]:
@@ -155,14 +160,19 @@ def test_hook(store: Store, workspace: str, hook_id: str, *, post=_client_post, 
     rows = store.query("SELECT url, secret FROM webhooks WHERE id=? AND workspace=?", (hook_id, workspace))
     if not rows:
         raise NotFound("no such webhook")
-    ip = _public_url(rows[0]["url"], resolve)
-    url, host_hdr, ext = _pinned(rows[0]["url"], ip)  # connect to the checked address, keep Host and SNI
+    addrs = _public_addrs(rows[0]["url"], resolve)
     body = json.dumps({"event": "ping"}, sort_keys=True).encode()
-    try:
-        r = post(url, content=body, timeout=5, follow_redirects=False, extensions=ext,
-                 headers={"Content-Type": "application/json", **host_hdr,
-                          "X-Slcloud-Signature": sign(rows[0]["secret"] or "", body)})
-    except Exception:
+    r = None
+    for ip in addrs[:_MAX_TRIES]:  # in resolver order; the next address when one cannot be reached
+        url, host_hdr, ext = _pinned(rows[0]["url"], ip)  # connect to the checked address, keep Host and SNI
+        try:
+            r = post(url, content=body, timeout=5, follow_redirects=False, extensions=ext,
+                     headers={"Content-Type": "application/json", **host_hdr,
+                              "X-Slcloud-Signature": sign(rows[0]["secret"] or "", body)})
+            break
+        except Exception:
+            continue
+    if r is None:
         _record(store, hook_id, None)
         return {"ok": False, "status": 0}
     _record(store, hook_id, r.status_code)

@@ -58,3 +58,81 @@ def test_scoped(st):
 def test_remove_unknown(st):
     with pytest.raises(NotFound):
         repos.remove_repo(st, "demo", "https://nope")
+
+
+# Accepted URL forms: each is stored in one stable canonical form, so the repo cache key stays the same.
+@pytest.mark.parametrize("raw,want", [
+    ("https://github.com/acme/app", "https://github.com/acme/app"),
+    ("https://github.com/acme/app.git/", "https://github.com/acme/app"),
+    ("git@github.com:acme/app.git", "git@github.com:acme/app"),
+    ("git@git.internal:team/app", "git@git.internal:team/app"),
+    ("https://git.internal:8443/team/app.git", "https://git.internal:8443/team/app"),
+    ("ssh://git@host.io/acme/app.git", "ssh://git@host.io/acme/app"),
+    ("ssh://host.io/acme/app", "ssh://host.io/acme/app"),
+    ("ssh://git@host.io:2222/acme/app", "ssh://git@host.io:2222/acme/app"),
+    ("ssh://deploy@host.io:2222/~/app.git/", "ssh://deploy@host.io:2222/~/app"),
+    ("deploy@host.io:acme/app.git", "deploy@host.io:acme/app"),
+    ("gitlab-user@git.internal:/srv/git/app.git", "gitlab-user@git.internal:/srv/git/app"),
+    ("https://alice@github.com/acme/app.git", "https://github.com/acme/app"),
+    ("  https://github_pat_abc123@github.com/acme/app  ", "https://github.com/acme/app"),
+])
+def test_canonical_forms(raw, want):
+    assert repos.canonical(raw) == want
+    assert repos.canonical(want) == want  # stable
+
+
+@pytest.mark.parametrize("bad", [
+    "https://alice:secret@github.com/acme/app", "https://alice:@github.com/acme/app",
+    "ssh://alice:secret@host.io/acme/app", "ssh://host.io", "ssh://host.io/", "ssh://-oProxyCommand=x/a",
+    "ssh://host.io:port/a", "ssh://host.io:22", "-u@host.io:a", "git@-oProxyCommand=x:a", "git@host.io:",
+    "git@host.io:a b", "ssh://host.io/a b", "ssh://host.io/a\nb", "https://host.io/a\x00b", " -oFoo=x",
+    "--upload-pack=x", "ssh://git@host.io/a/../b", "ftp://host.io/a", "git://host.io/a", "https://evil.io\\@host.io/a",
+])
+def test_canonical_refuses(bad):
+    with pytest.raises(Rejected):
+        repos.canonical(bad)
+
+
+@pytest.mark.parametrize("url,host,port", [
+    ("git@example.com:a/b", "example.com", 22),
+    ("deploy@example.com:a/b", "example.com", 22),
+    ("ssh://git@example.com/a/b", "example.com", 22),
+    ("ssh://git@example.com:2222/a/b", "example.com", 2222),
+    ("https://example.com/a/b", "example.com", 443),
+    ("https://example.com:8443/a/b", "example.com", 8443),
+])
+def test_destination_host_and_port(monkeypatch, url, host, port):
+    import socket
+    seen = []
+    monkeypatch.setattr(socket, "getaddrinfo", lambda h, p, **k: seen.append((h, p)) or
+                        [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", p))])
+    assert repos._destination(url)[:2] == (host, port)
+    assert seen == [(host, port)]
+
+
+def test_check_ssh_url_keeps_port_and_pins_address(monkeypatch):
+    import socket
+    import subprocess
+    monkeypatch.setattr(socket, "getaddrinfo", lambda h, p, **k: [(socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                                                                  ("93.184.216.34", p))])
+    calls = []
+
+    def run(args, **kw):
+        calls.append((args, kw["env"]))
+        return subprocess.CompletedProcess(args, 0, "ref: refs/heads/main\tHEAD\n", "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert repos.check("ssh://deploy@git.internal:2222/team/app.git")["default_branch"] == "main"
+    args, env = calls[0]
+    assert "ssh://deploy@git.internal:2222/team/app" in args  # git passes -p 2222 itself
+    assert "HostName=93.184.216.34" in env["GIT_SSH_COMMAND"] and "HostKeyAlias=git.internal" in env["GIT_SSH_COMMAND"]
+
+
+def test_cache_key_same_across_forms():
+    from slcloud import repocache
+    a = repocache.cache_for("/d", "w", "ssh://git@h.io:2222/a/app.git")
+    b = repocache.cache_for("/d", "w", "ssh://git@h.io:2222/a/app/")
+    c = repocache.cache_for("/d", "w", "https://alice@h.io/a/app.git")
+    d = repocache.cache_for("/d", "w", "https://h.io/a/app")
+    assert a.path == b.path and a.repo == "ssh://git@h.io:2222/a/app"
+    assert c.path == d.path and c.repo == "https://h.io/a/app"
