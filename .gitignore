@@ -34,3 +34,4 @@ docs-site/_main/
 .next/
 web/node_modules/
 web/next-env.d.ts
+!tests/fixtures/main_db/slcloud.db
