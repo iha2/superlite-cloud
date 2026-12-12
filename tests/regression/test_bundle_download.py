@@ -93,8 +93,17 @@ def test_bundle_reused_and_removed_on_delete(monkeypatch, tmp_path):
          files.final_ref(task.id), "refs/artifacts/other/base")
     response = asyncio.run(web_runs.run_bundle(request, task.id))
     download = os.path.join(data_dir, "bundles", f"{task.id}.{sha}.bundle")
+    with open(download, "rb") as fh:
+        expected = fh.read()
+    os.unlink(download)
+
+    async def read_body():
+        return b"".join([chunk async for chunk in response.body_iterator])
+
+    assert asyncio.run(read_body()) == expected
     asyncio.run(response.background())
-    assert download == os.path.join(data_dir, "bundles", f"{task.id}.{sha}.bundle")
+    response = asyncio.run(web_runs.run_bundle(request, task.id))
+    asyncio.run(response.background())
     make_bundle = files.make_bundle
     monkeypatch.setattr(files, "make_bundle", lambda *args: (_ for _ in ()).throw(AssertionError("rebuilt")))
     reused = asyncio.run(web_runs.run_bundle(request, task.id))
