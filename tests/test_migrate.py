@@ -6,7 +6,8 @@ from slcloud.store import Store
 
 FRESH = ["tables", "tasks.started_by", "workspaces.deleted_at", "workspaces.purge_at",
          "members.removed", "invites.created", "run_metrics.cost_source", "run_metrics.duration_s",
-         "keys.set_at", "webhooks.events", "backfill.started_by"]
+         "keys.set_at", "webhooks.events", "webhooks.last_status", "webhooks.last_at",
+         "backfill.started_by"]
 
 
 def bare(tmp_path):

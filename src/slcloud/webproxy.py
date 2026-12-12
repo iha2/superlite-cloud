@@ -27,15 +27,28 @@ def _named_in_connection(headers: list[tuple[bytes, bytes]]) -> set[str]:
 
 
 def make_proxy(upstream: str, client: httpx.AsyncClient | None = None) -> ASGIApp:
+    """The proxy app. Without `client` it makes one AsyncClient on first use and reuses it (connection
+    pooling); `await app.aclose()` closes that client at shutdown, and a later request makes a new one."""
     base = httpx.URL(upstream.rstrip("/"))
-    shared = client
+    own: list[httpx.AsyncClient] = []
+
+    def _client() -> httpx.AsyncClient:
+        if client is not None:
+            return client
+        if not own:
+            own.append(httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=None)))
+        return own[0]
+
+    async def aclose() -> None:
+        while own:
+            await own.pop().aclose()
 
     async def app(scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             return
         path = scope["path"]
         immutable = path.startswith("/_next/")  # hashed assets keep the web app's own caching
-        c = shared or httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=None))
+        c = _client()
         drop = DROP_IN | _named_in_connection(scope["headers"])
         headers = [(k, v) for k, v in scope["headers"] if k.decode("latin-1").lower() not in drop]
         if not any(k.lower() == b"accept-encoding" for k, _ in headers):
@@ -89,8 +102,6 @@ def make_proxy(upstream: str, client: httpx.AsyncClient | None = None) -> ASGIAp
                 (b"content-type", b"text/plain; charset=utf-8"), (b"content-length", str(len(data)).encode()),
                 (b"cache-control", b"no-store"), (b"x-frame-options", b"DENY")]})
             await send({"type": "http.response.body", "body": data})
-        finally:
-            if shared is None:
-                await c.aclose()
 
+    app.aclose = aclose  # type: ignore[attr-defined]
     return app

@@ -70,17 +70,20 @@ def grant(store, member_id: str, by: str) -> None:
             raise
 
 
+# operators who can sign in: enrolled (non-empty password), not locked or removed, workspace live
+_USABLE_OP = ("SELECT 1 FROM operators o JOIN members m ON m.id=o.member JOIN workspaces w ON w.id=m.workspace "
+              "WHERE m.password IS NOT NULL AND m.password<>'' AND m.locked=0 AND COALESCE(m.removed,0)=0 "
+              "AND w.deleted_at IS NULL AND ")
+
+
 def revoke(store, member_id: str, by: str) -> None:
     with store._lock:
         _need_op(store, by)
         if not is_operator(store, member_id):
             raise NotFound("not an operator")
-        # count only operators who can still sign in: a removed or locked member, or one whose workspace
-        # is soft-deleted, is no operator
-        if not store.query(
-                "SELECT 1 FROM operators o JOIN members m ON m.id=o.member JOIN workspaces w ON w.id=m.workspace "
-                "WHERE o.member<>? AND m.locked=0 AND COALESCE(m.removed,0)=0 AND w.deleted_at IS NULL",
-                (member_id,)):
+        # count only operators who can still sign in: a removed, locked or password-less member (an unlock
+        # clears the password), or one whose workspace is soft-deleted, is no operator
+        if not store.query(_USABLE_OP + "o.member<>?", (member_id,)):
             raise Conflict("cannot revoke the last operator")
         store.exec("DELETE FROM operators WHERE member=?", (member_id,))
         _audit(store, by, None, "operator.revoke", member_id)
@@ -120,10 +123,7 @@ def delete_workspace(store, wid: str, by: str) -> dict:
         name = ws["name"]
         if ws["deleted_at"]:
             raise Conflict("workspace already deleted")
-        if not store.query(
-                "SELECT 1 FROM operators o JOIN members m ON m.id=o.member JOIN workspaces w ON w.id=m.workspace "
-                "WHERE m.workspace<>? AND m.locked=0 AND COALESCE(m.removed,0)=0 AND w.deleted_at IS NULL",
-                (ws["id"],)):
+        if not store.query(_USABLE_OP + "m.workspace<>?", (ws["id"],)):
             raise Conflict("this workspace holds the last operator: grant operator to someone in another "
                            "workspace first")
         if store.query("SELECT 1 FROM tasks WHERE workspace=? AND status NOT IN ('done','failed','cancelled') "

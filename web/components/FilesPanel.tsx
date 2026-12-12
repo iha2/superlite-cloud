@@ -12,7 +12,7 @@ export function FilesPanel({ runRef }: { runRef: string }) {
   const [files, setFiles] = useState<RunFile[] | null>(null);
   const [sel, setSel] = useState<string | null>(null);
   const [diff, setDiff] = useState<string | null>(null);
-  const want = useRef<string | null>(null);
+  const token = useRef(0); // one per diff request; a run change or unmount bumps it so older ones are dropped
 
   useEffect(() => {
     let live = true;
@@ -22,15 +22,16 @@ export function FilesPanel({ runRef }: { runRef: string }) {
     void runsApi.files(runRef).then((f) => live && setFiles(f));
     return () => {
       live = false;
+      token.current += 1;
     };
   }, [runRef]);
 
   const pick = async (path: string) => {
-    want.current = path;
+    const mine = ++token.current;
     setSel(path);
     setDiff(null);
     const d = await runsApi.diff(runRef, path);
-    if (want.current === path) setDiff(d);
+    if (token.current === mine) setDiff(d);
   };
 
   if (files === null) return <Text type="supporting">Loading…</Text>;

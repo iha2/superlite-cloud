@@ -81,7 +81,9 @@ def team_runs(store: Store, who: Principal, scope: str) -> list[dict]:
         me = handles.get(who.member)
         rows = [r for r in rows if r["owner"] != who.member
                 and any(s["handle"] == me for s in runs.shares_of(store, r["id"]))]
-    return [_summary(store, who, r, handles) for r in rows]
+    # explicit share rows for the caller: an admin's access is "owner" everywhere, so access can't tell
+    mine = {r["task"] for r in store.query("SELECT task FROM run_shares WHERE member=?", (who.member,))}
+    return [{**_summary(store, who, r, handles), "shared_with_me": r["id"] in mine} for r in rows]
 
 
 def _find(store: Store, who: Principal, ref: str) -> dict:

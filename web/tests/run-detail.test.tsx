@@ -41,7 +41,7 @@ import RunPage from "@/app/runs/[...ref]/page";
 const base: RunDetail = {
   id: "1", name: "login_fix", ref: "chris/login_fix", owner_handle: "chris", started_by: "chris",
   repo: "app", agent: "claude", status: "running", step: "T1", doing: "editing",
-  created: "", updated: "", access: "owner", shares: [],
+  created: "", updated: "", access: "owner", shared_with_me: false, shares: [],
 };
 const ev = (id: number, kind: string, data: Record<string, unknown>): RunEvent => ({
   id, kind, data, at: "",

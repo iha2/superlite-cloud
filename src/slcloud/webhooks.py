@@ -39,7 +39,7 @@ class Notifier:
     def __call__(self, task) -> None:
         ws = getattr(task, "workspace", None) or getattr(task, "ws", None)
         try:
-            cols = "url, secret, events" if migrate.has_column(self._store, "webhooks", "events") else "url, secret"
+            cols = "id, url, secret, events" if migrate.has_column(self._store, "webhooks", "events") else "id, url, secret"
             hooks = self._store.query(f"SELECT {cols} FROM webhooks WHERE workspace=?", (ws,))
         except Exception:
             return
@@ -49,10 +49,11 @@ class Notifier:
             subs = {e.removeprefix("run.") for e in _events(h.get("events"))}
             if subs and name not in subs:  # a selection limits delivery; none (NULL or []) means every event
                 continue
+            status = None
             try:
                 ip = _public_url(h["url"], self._resolve)
                 url, host_hdr, ext = _pinned(h["url"], ip)
-                self._post(
+                r = self._post(
                     url,
                     content=body,
                     headers={
@@ -64,8 +65,21 @@ class Notifier:
                     follow_redirects=False,
                     extensions=ext,
                 )
+                status = getattr(r, "status_code", None)
             except Exception:
-                continue
+                pass
+            _record(self._store, h["id"], status)
+
+
+def _record(store: Store, hook_id: str, status) -> None:
+    """Keep the last delivery result: the HTTP status, or NULL when no response came back."""
+    try:
+        if migrate.has_column(store, "webhooks", "last_status"):
+            store.exec("UPDATE webhooks SET last_status=?, last_at=? WHERE id=?",
+                       (int(status) if isinstance(status, int) else None,
+                        datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), hook_id))
+    except Exception:
+        pass
 
 
 def _client_post(url: str, **kw):
@@ -123,10 +137,10 @@ def _events(raw) -> list[str]:
 
 def list_hooks(store: Store, workspace: str) -> list[dict]:
     """The workspace's hooks; the signing secret is never returned."""
-    has_events = migrate.has_column(store, "webhooks", "events")
-    rows = store.query(f"SELECT id, url{', events' if has_events else ''} FROM webhooks WHERE workspace=? ORDER BY rowid",
-                       (workspace,))
-    return [{"id": r["id"], "url": r["url"], "events": _events(r.get("events")), "created": None} for r in rows]
+    extra = "".join(f", {c}" for c in ("events", "last_status", "last_at") if migrate.has_column(store, "webhooks", c))
+    rows = store.query(f"SELECT id, url{extra} FROM webhooks WHERE workspace=? ORDER BY rowid", (workspace,))
+    return [{"id": r["id"], "url": r["url"], "events": _events(r.get("events")), "created": None,
+             "last_status": r.get("last_status"), "last_at": r.get("last_at")} for r in rows]
 
 
 def remove_hook(store: Store, workspace: str, hook_id: str, by: str) -> None:
@@ -149,5 +163,7 @@ def test_hook(store: Store, workspace: str, hook_id: str, *, post=_client_post, 
                  headers={"Content-Type": "application/json", **host_hdr,
                           "X-Slcloud-Signature": sign(rows[0]["secret"] or "", body)})
     except Exception:
+        _record(store, hook_id, None)
         return {"ok": False, "status": 0}
+    _record(store, hook_id, r.status_code)
     return {"ok": 200 <= r.status_code < 300, "status": r.status_code}

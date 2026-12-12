@@ -33,6 +33,8 @@ export type RunSummary = {
   created: string;
   updated: string;
   access: Access;
+  /** True when the run was shared with the signed-in member (by share membership, not by access level). */
+  shared_with_me: boolean;
 };
 
 export type RunDetail = RunSummary & {

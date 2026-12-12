@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useEffect, useId, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { Stack } from "@astryxdesign/core/Stack";
 import { Text } from "@astryxdesign/core/Text";
@@ -178,9 +178,22 @@ export function RunView({ ws }: { ws?: string }) {
   const [tab, setTab] = useState<TabId>("overview");
   const tabsId = useId();
 
+  // Each load takes a generation; only the newest one may write state. A ref or client change and
+  // unmount bump it too, so a response that arrives late is dropped.
+  const generation = useRef(0);
+  useEffect(
+    () => () => {
+      generation.current += 1;
+    },
+    [ref, client],
+  );
   const load = useCallback(async () => {
+    const mine = ++generation.current;
     const r = await client.run(ref);
-    setPlans(r && r.access !== "none" ? await client.plans(ref) : []);
+    if (mine !== generation.current) return;
+    const p = r && r.access !== "none" ? await client.plans(ref) : [];
+    if (mine !== generation.current) return;
+    setPlans(p);
     setRun(r);
     setLoaded(true);
   }, [ref, client]);

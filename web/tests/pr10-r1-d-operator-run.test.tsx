@@ -27,7 +27,7 @@ const wrap = (ui: React.ReactElement) => render(<Theme theme={themes.neutral}>{u
 const run: RunDetail = {
   id: "1", name: "csv_export", ref: "pat/csv_export", owner_handle: "pat", started_by: "pat",
   repo: "app", agent: "claude", status: "running", step: "T1", doing: "writing", created: "", updated: "",
-  access: "owner", shares: [],
+  access: "owner", shared_with_me: false, shares: [],
 };
 let calls: { url: string; method: string; body?: string }[] = [];
 

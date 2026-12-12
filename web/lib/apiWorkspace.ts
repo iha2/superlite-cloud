@@ -1,26 +1,8 @@
+import { errOf, send, type Err } from "./http";
 import type { Lesson, ProviderKey, Repo, RepoCheck, Stats, Webhook, WebhookEvent } from "./types";
 
 const BASE = "/web/api";
-type Err = { error?: string };
-
-async function call(method: string, path: string, body?: unknown) {
-  const res = await fetch(BASE + path, {
-    method,
-    credentials: "same-origin",
-    headers: body === undefined ? undefined : { "Content-Type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  let json: unknown = null;
-  try {
-    json = await res.json();
-  } catch {
-    json = null;
-  }
-  return { ok: res.ok, status: res.status, json };
-}
-type R = Awaited<ReturnType<typeof call>>;
-const errOf = (r: R): Err =>
-  r.ok ? {} : { error: (r.json as Err | null)?.error ?? `request failed (${r.status})` };
+const call = (method: string, path: string, body?: unknown) => send(BASE + path, method, body);
 const list = async <T>(path: string): Promise<T[]> => {
   const r = await call("GET", path);
   return r.ok && Array.isArray(r.json) ? (r.json as T[]) : [];

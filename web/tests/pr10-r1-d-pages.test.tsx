@@ -41,7 +41,7 @@ const me = { handle: "chris", email: "chris@example.com", role: "admin", workspa
 const detail = (o: Partial<RunDetail>): RunDetail => ({
   id: "t_1", name: "csv_export", ref: "chris/csv_export", owner_handle: "chris", started_by: "chris",
   repo: "app", agent: "claude", status: "running", step: "T1", doing: "", created: "", updated: "",
-  access: "owner", shares: [], ...o,
+  access: "owner", shared_with_me: false, shares: [], ...o,
 });
 const polyfill = () => {
   const d = HTMLDialogElement.prototype as Partial<HTMLDialogElement>;
@@ -100,7 +100,7 @@ describe("repo detail (c4893987019)", () => {
     const run = (id: string, repo: string): RunSummary => ({
       id, name: id, ref: `chris/${id}`, owner_handle: "chris", started_by: "chris",
       repo, agent: "claude", status: "running", step: "", doing: "",
-      created: "2026-12-11T10:00:00Z", updated: new Date().toISOString(), access: "owner",
+      created: "2026-12-11T10:00:00Z", updated: new Date().toISOString(), access: "owner", shared_with_me: false,
     });
     data = [
       run("matching", "git@github.com:acme.inc/web.git"),
@@ -127,7 +127,7 @@ describe("repo detail (c4893987019)", () => {
     const run = (o: Partial<RunSummary>): RunSummary => ({
       id: "r1", name: "term_run", ref: "chris/term_run", owner_handle: "chris", started_by: "chris",
       repo: "git@github.com:acme/web.git", agent: "claude", status: "running", step: "", doing: "",
-      created: "2026-12-11T10:00:00Z", updated: new Date().toISOString(), access: "owner", ...o,
+      created: "2026-12-11T10:00:00Z", updated: new Date().toISOString(), access: "owner", shared_with_me: false, ...o,
     });
     data = [run({}), run({ id: "r2", name: "elsewhere", ref: "chris/elsewhere", repo: "https://github.com/acme/other" })];
     wrap(<RepoDetail />);

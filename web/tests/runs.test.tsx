@@ -7,7 +7,7 @@ import type { RunSummary } from "@/lib/types";
 const mk = (o: Partial<RunSummary>): RunSummary => ({
   id: "r1", name: "docs_site", ref: "pat/docs_site", owner_handle: "pat", started_by: "pat", repo: "acme/web",
   agent: "claude", status: "waiting", step: "T2", doing: "waiting for plan approval",
-  created: "2026-12-11T10:00:00Z", updated: new Date().toISOString(), access: "owner", ...o,
+  created: "2026-12-11T10:00:00Z", updated: new Date().toISOString(), access: "owner", shared_with_me: false, ...o,
 });
 let data: RunSummary[] = [];
 let live = true;

@@ -1,8 +1,7 @@
 import { api } from "./api";
 import { runsApi } from "./apiRuns";
+import { errOf, send, type Err } from "./http";
 import type { PlanDoc, RunDetail } from "./types";
-
-type Err = { error?: string };
 
 /** What the run detail view needs from the server: the member's own API or an operator's, per workspace. */
 export type RunClient = {
@@ -31,26 +30,8 @@ const enc = encodeURIComponent;
 /** An operator's view of any workspace's runs: /web/api/operator/workspaces/<workspace id>/runs/<ref>. */
 export function opRunClient(ws: string): RunClient {
   const url = (ref: string, tail = "") => `/web/api/operator/workspaces/${enc(ws)}/runs/${enc(ref)}${tail}`;
-  async function call(method: string, path: string, body?: unknown) {
-    const res = await fetch(path, {
-      method,
-      credentials: "same-origin",
-      headers: body === undefined ? undefined : { "Content-Type": "application/json" },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
-    let json: unknown = null;
-    try {
-      json = await res.json();
-    } catch {
-      json = null;
-    }
-    return { ok: res.ok, status: res.status, json };
-  }
-  async function write(method: string, path: string, body?: unknown): Promise<Err> {
-    const r = await call(method, path, body);
-    if (r.ok) return {};
-    return { error: (r.json as Err | null)?.error ?? `request failed (${r.status})` };
-  }
+  const call = (method: string, path: string, body?: unknown) => send(path, method, body);
+  const write = async (method: string, path: string, body?: unknown): Promise<Err> => errOf(await call(method, path, body));
   return {
     run: async (ref) => {
       const r = await call("GET", url(ref));

@@ -10,34 +10,16 @@ import type {
   Token,
 } from "./types";
 
-const BASE = "/web/api";
+import { errOf, send, type Err, type Result } from "./http";
 
-type Err = { error?: string };
+const BASE = "/web/api";
 
 async function call(
   method: string,
   path: string,
   body?: unknown,
-): Promise<{ ok: boolean; status: number; json: unknown }> {
-  const res = await fetch(BASE + path, {
-    method,
-    credentials: "same-origin",
-    headers: body === undefined ? undefined : { "Content-Type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  let json: unknown = null;
-  try {
-    json = await res.json();
-  } catch {
-    json = null;
-  }
-  return { ok: res.ok, status: res.status, json };
-}
-
-function errOf(r: { ok: boolean; status: number; json: unknown }): Err {
-  if (r.ok) return {};
-  const e = (r.json as { error?: string } | null)?.error;
-  return { error: e ?? `request failed (${r.status})` };
+): Promise<Result> {
+  return send(BASE + path, method, body);
 }
 
 async function write(method: string, path: string, body?: unknown): Promise<Err> {

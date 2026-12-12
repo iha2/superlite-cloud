@@ -34,7 +34,7 @@ import RunPage from "@/app/runs/[...ref]/page";
 const base: RunDetail = {
   id: "1", name: "csv_export", ref: "chris/csv_export", owner_handle: "chris", started_by: "chris",
   repo: "app", agent: "claude", status: "running", step: "T1", doing: "",
-  created: "", updated: "", access: "owner", shares: [],
+  created: "", updated: "", access: "owner", shared_with_me: false, shares: [],
 };
 // Astryx Tab renders its label twice (a hidden sizer), so halve a doubled text.
 const label = (t: HTMLElement) => {

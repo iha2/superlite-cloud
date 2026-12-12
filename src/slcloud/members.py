@@ -206,23 +206,34 @@ def remove(store: Store, member_id: str, by: str) -> None:
     if member_id == by:
         raise PermissionError("you can't remove yourself")
     with store._lock:
-        if m["role"] == "admin" and not store.query(
-                "SELECT 1 FROM members WHERE workspace=? AND role='admin' AND id<>? AND locked=0 AND removed=0",
-                (m["workspace"], member_id)):
-            raise PermissionError("you can't remove the last admin")
-        heir = _heir(store, m, by)
-        if _has_col(store, "tasks", "started_by"):
-            store.exec("UPDATE tasks SET started_by=owner WHERE owner=? AND started_by IS NULL", (member_id,))
-        for task in store.query("SELECT id,workspace,repo,name FROM tasks WHERE owner=? ORDER BY rowid", (member_id,)):
-            live = store.query(
-                "SELECT name FROM tasks WHERE workspace=? AND repo IS ? AND id<>? "
-                "AND status NOT IN ('done','failed','cancelled')",
-                (task["workspace"], task["repo"], task["id"]))
-            name = names.free_name(task["name"], {r["name"] for r in live})
-            store.exec("UPDATE tasks SET owner=?,name=? WHERE id=?", (heir, name, task["id"]))
-        store.exec("DELETE FROM tokens WHERE member=?", (member_id,))
-        store.exec("DELETE FROM web_sessions WHERE member=?", (member_id,))
-        store.exec("DELETE FROM invites WHERE member=?", (member_id,))
-        if _has_col(store, "run_shares", "member"):
-            store.exec("DELETE FROM run_shares WHERE member=?", (member_id,))
-        store.exec("UPDATE members SET password=NULL, locked=1, removed=1 WHERE id=?", (member_id,))
+        db = store._db
+        # one write transaction across the check and every update: another connection (a second Store or
+        # process) can't remove the other admin in between
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            m = _get(store, member_id)
+            if m["role"] == "admin" and not db.execute(
+                    "SELECT 1 FROM members WHERE workspace=? AND role='admin' AND id<>? AND locked=0 "
+                    "AND COALESCE(removed,0)=0", (m["workspace"], member_id)).fetchall():
+                raise PermissionError("you can't remove the last admin")
+            heir = _heir(store, m, by)
+            if _has_col(store, "tasks", "started_by"):
+                db.execute("UPDATE tasks SET started_by=owner WHERE owner=? AND started_by IS NULL", (member_id,))
+            for task in store.query("SELECT id,workspace,repo,name FROM tasks WHERE owner=? ORDER BY rowid",
+                                    (member_id,)):
+                live = store.query(
+                    "SELECT name FROM tasks WHERE workspace=? AND repo IS ? AND id<>? "
+                    "AND status NOT IN ('done','failed','cancelled')",
+                    (task["workspace"], task["repo"], task["id"]))
+                name = names.free_name(task["name"], {r["name"] for r in live})
+                db.execute("UPDATE tasks SET owner=?,name=? WHERE id=?", (heir, name, task["id"]))
+            db.execute("DELETE FROM tokens WHERE member=?", (member_id,))
+            db.execute("DELETE FROM web_sessions WHERE member=?", (member_id,))
+            db.execute("DELETE FROM invites WHERE member=?", (member_id,))
+            if _has_col(store, "run_shares", "member"):
+                db.execute("DELETE FROM run_shares WHERE member=?", (member_id,))
+            db.execute("UPDATE members SET password=NULL, locked=1, removed=1 WHERE id=?", (member_id,))
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise

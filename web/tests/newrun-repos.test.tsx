@@ -52,7 +52,7 @@ const repo = (o: Partial<Repo>): Repo => ({
 const run = (o: Partial<RunSummary>): RunSummary => ({
   id: "r1", name: "a", ref: "chris/a", owner_handle: "chris", started_by: "chris", repo: "iha2/superlite", agent: "claude",
   status: "running", step: "", doing: "", created: "2026-12-11T10:00:00Z", updated: new Date().toISOString(),
-  access: "owner", ...o,
+  access: "owner", shared_with_me: false, ...o,
 });
 
 afterEach(cleanup);

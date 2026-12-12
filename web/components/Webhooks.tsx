@@ -7,6 +7,7 @@ import { CheckboxInput } from "@astryxdesign/core/CheckboxInput";
 import { HStack } from "@astryxdesign/core/HStack";
 import { Table } from "@astryxdesign/core/Table";
 import { Empty } from "@/components/Empty";
+import { relTime } from "@/components/RunsTable";
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { VStack } from "@astryxdesign/core/VStack";
@@ -63,7 +64,13 @@ export function Webhooks() {
             header: "Last status",
             renderCell: (h: Webhook) => (
               <Text>
-                {tested[h.id] !== undefined ? `test ${tested[h.id]}` : (h.last_status ?? "never")}
+                {tested[h.id] !== undefined
+                  ? `test ${tested[h.id]}`
+                  : h.last_status === null || h.last_status === undefined
+                    ? "never"
+                    : h.last_at
+                      ? `${h.last_status} · ${relTime(h.last_at)}`
+                      : String(h.last_status)}
               </Text>
             ),
           },

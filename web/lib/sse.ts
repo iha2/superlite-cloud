@@ -16,6 +16,9 @@ export const KINDS = [
 // The workspace stream only announces status changes, so progress inside a running run (step, doing,
 // updated) is picked up by reloading the summaries on this interval while any run is still active.
 export const REFRESH_MS = 10_000;
+// The stream also says nothing about sharing, giving or deleting a finished run, so when every run is
+// final the list is still reloaded on this slower interval.
+export const IDLE_REFRESH_MS = 30_000;
 
 export function useRuns(scope: "team" | "mine" | "shared"): {
   runs: RunSummary[];
@@ -94,11 +97,15 @@ export function useRuns(scope: "team" | "mine" | "shared"): {
     const tick = setInterval(() => {
       if (active) void load();
     }, REFRESH_MS);
+    const idleTick = setInterval(() => {
+      if (!active) void load();
+    }, IDLE_REFRESH_MS);
     return () => {
       dead = true;
       reload.current = () => {};
       if (timer) clearTimeout(timer);
       clearInterval(tick);
+      clearInterval(idleTick);
       es?.close();
     };
   }, [scope]);

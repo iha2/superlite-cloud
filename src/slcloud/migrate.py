@@ -40,6 +40,8 @@ COLUMNS = [
     ("run_metrics", "duration_s", "REAL"),
     ("keys", "set_at", "TEXT"),
     ("webhooks", "events", "TEXT"),
+    ("webhooks", "last_status", "INTEGER"),
+    ("webhooks", "last_at", "TEXT"),
 ]
 OLD_COLUMNS = [("tasks", "orchestrator", "TEXT"), ("tasks", "waiting_on", "TEXT")]
 

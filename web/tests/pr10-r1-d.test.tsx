@@ -38,7 +38,7 @@ class StubES {
 const row = (o: Partial<RunSummary> = {}): RunSummary => ({
   id: "r1", name: "cache_bug", ref: "sam/cache_bug", owner_handle: "sam", started_by: "sam", repo: "acme/web",
   agent: "claude", status: "queued", step: "", doing: "", created: "2026-12-11T10:00:00Z",
-  updated: "2026-12-11T10:00:00Z", access: "owner", ...o,
+  updated: "2026-12-11T10:00:00Z", access: "owner", shared_with_me: false, ...o,
 });
 
 beforeEach(() => {

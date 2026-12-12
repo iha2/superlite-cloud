@@ -26,9 +26,7 @@ export default function RunsPage() {
   const mine = { ...team, runs: team.runs.filter((r) => r.owner_handle === me.handle) };
   const shared = {
     ...team,
-    runs: team.runs.filter(
-      (r) => (r.access === "view" || r.access === "edit") && r.owner_handle !== me.handle,
-    ),
+    runs: team.runs.filter((r) => r.shared_with_me),
   };
   const cur = { team, mine, shared }[scope];
   const runs = status === "all" ? cur.runs : cur.runs.filter((r) => r.status === status);

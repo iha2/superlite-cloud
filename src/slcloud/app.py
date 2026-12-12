@@ -84,12 +84,19 @@ def build(settings: Settings, runner=None) -> _Front:
     mcp_app = mcp.streamable_http_app()  # serves /mcp
     app.mount("/", mcp_app)
 
+    proxy = webproxy.make_proxy(settings.web_url)
+
     @contextlib.asynccontextmanager
     async def lifespan(_app):
         log.warning("master key is not in backups: store SLCLOUD_MASTER_KEY somewhere safe")
         await run_in_threadpool(files.sweep_bundle_build_refs, settings.data_dir)
-        async with mcp.session_manager.run():
-            yield
+        try:
+            async with mcp.session_manager.run():
+                yield
+        finally:
+            close = getattr(proxy, "aclose", None)  # the proxy's pooled client
+            if close is not None:
+                await close()
 
     app.router.lifespan_context = lifespan
     app.add_middleware(auth.BearerMiddleware, store=store)
@@ -98,7 +105,7 @@ def build(settings: Settings, runner=None) -> _Front:
     web = FastAPI(title="slcloud web")
     web.include_router(webapi.make_router(
         {"store": store, "settings": settings, "engine": engine, "vault": vault}))
-    return _Front(app, web, webproxy.make_proxy(settings.web_url))
+    return _Front(app, web, proxy)
 
 
 def init_workspace(settings: Settings, name: str, member: str | None = None) -> tuple[str, str]:

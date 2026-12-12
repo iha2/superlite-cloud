@@ -14,7 +14,7 @@ pnpm dev
 bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Port 3000 alone is not a working app: the pages call relative `/web/api/*` endpoints that only the Python server serves. Work with the two-server setup in the [root README](../README.md#web-app): run the Python server (`SLCLOUD_WEB_URL=http://localhost:3000 SLCLOUD_DATA=./data slcloud serve`) next to `npm run dev`, then open the Python front door at [http://localhost:8787](http://localhost:8787), not port 3000.
 
 You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
 
