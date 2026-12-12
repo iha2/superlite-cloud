@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import functools
+import fcntl
 import os
+import re
 import tempfile
 import uuid
+from contextlib import contextmanager
 
 from fastapi import APIRouter, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -116,35 +119,21 @@ def _artifact(store, task, cache=None) -> dict:
     if row is not None and row["sha"]:
         if row["edits"]:
             sha = row["edits"]["sha"]
-            snapshot = _snapshot_for_cache(cache, task.id, sha)
             return {"sha": sha, "ref": files.snapshot_ref(task.id, sha),
-                    "source_ref": files.edits_ref(task.id), "bundle": snapshot}
+                    "source_ref": files.edits_ref(task.id), "bundle": ""}
         final_ref = files.final_ref(task.id)
-        snapshot = _snapshot_for_cache(cache, task.id, row["sha"])
-        has_final = ((cache is not None and files._has(cache, final_ref))
-                     or bool(snapshot and task.status == "failed"))
+        has_final = cache is not None and files._has(cache, final_ref)
         source_ref = final_ref if task.status == "done" or has_final else files.gate_ref(task.id)
         return {"sha": row["sha"], "ref": files.snapshot_ref(task.id, row["sha"]),
                 "source_ref": source_ref,
-                "bundle": snapshot or row["bundle"]}
+                "bundle": ""}
     res = task.result if isinstance(task.result, dict) else {}
     if task.status == "done" and isinstance(res.get("sha"), str) and res["sha"]:
         sha = res["sha"]
         return {"sha": sha, "ref": files.snapshot_ref(task.id, sha),
                 "source_ref": files.final_ref(task.id),
-                "bundle": _snapshot_for_cache(cache, task.id, sha) or res.get("bundle") or ""}
+                "bundle": ""}
     raise NotFound("files not ready")
-
-
-def _snapshot_for_cache(cache, task_id: str, sha: str) -> str:
-    if cache is None:
-        return ""
-    try:
-        data_dir = os.path.dirname(os.path.dirname(os.path.dirname(cache.path)))
-        path = files.snapshot_path(data_dir, task_id, sha)
-        return path if os.path.isfile(path) else ""
-    except (AttributeError, ValueError):
-        return ""
 
 
 def _base(cache, task, sha: str) -> str:
@@ -165,9 +154,6 @@ def _restore_artifact(cache, task, art: dict, store=None) -> None:
         if current.stdout.strip() != art["sha"]:
             raise NotFound("files not ready")
         return
-    if art["bundle"] and os.path.isfile(art["bundle"]):
-        if files.restore_snapshot(cache, task.id, art["sha"], art["ref"], art["bundle"], store):
-            return
     source_ref = art.get("source_ref")
     if source_ref:
         with cache.lock():
@@ -177,10 +163,6 @@ def _restore_artifact(cache, task, art: dict, store=None) -> None:
                 resolved = files._git(
                     cache, ["rev-parse", "--verify", "-q", f"{source_ref}^{{commit}}"], check=False)
                 if resolved.returncode == 0 and resolved.stdout.strip() == art["sha"]:
-                    files._git(cache, ["update-ref", art["ref"], art["sha"]])
-                    return
-                present = files._git(cache, ["cat-file", "-e", f"{art['sha']}^{{commit}}"], check=False)
-                if present.returncode == 0:
                     files._git(cache, ["update-ref", art["ref"], art["sha"]])
                     return
             if store is not None and hasattr(store, "_lock"):
@@ -274,35 +256,54 @@ async def run_bundle(request: Request, ref: str):
     task = runs.get_run(d["store"], who, ref, need="view")
     cache = repocache.cache_for(d["settings"].data_dir, task.ws, task.repo)
     art = await run_in_threadpool(_artifact, d["store"], task, cache)
-    if art["bundle"] and os.path.isfile(art["bundle"]):
-        prerequisites = await run_in_threadpool(files._bundle_prerequisites, art["bundle"])
-        if prerequisites:
-            snapshot = files.snapshot_path(d["settings"].data_dir, task.id, art["sha"])
-            out = snapshot[:-len(".bundle")] + ".download.bundle"
-            out = await run_in_threadpool(
-                _make_bundle, cache, task.id, out, art["ref"], d["store"], art["sha"],
-                art.get("source_ref"), (task, art))
-        else:
-            out = art["bundle"]
-    elif art["ref"]:  # compatibility for pre-snapshot runs
-        out = await run_in_threadpool(
-            _make_bundle, cache, task.id,
-            os.path.join(d["settings"].data_dir, "bundles", f"{task.id}.{art['sha']}.bundle"),
-            art["ref"], d["store"], art["sha"], art.get("source_ref"))
-    else:
+    if (os.path.basename(task.id) != task.id or task.id in ("", ".", "..")
+            or not re.fullmatch(r"[0-9a-f]{40,64}", art["sha"])):
         raise NotFound("files not ready")
+    out = await run_in_threadpool(
+        _make_bundle, cache, task.id,
+        os.path.join(d["settings"].data_dir, "bundles", f"{task.id}.{art['sha']}.bundle"),
+        art["ref"], d["store"], art["sha"], art.get("source_ref"))
     return FileResponse(out, media_type="application/octet-stream", filename=f"{task.name}.bundle")
 
 
+def _reusable_bundle(cache, path: str, task_id: str, sha: str) -> bool:
+    try:
+        with open(path, "rb") as fh:
+            if fh.readline(128) not in (b"# v2 git bundle\n", b"# v3 git bundle\n"):
+                return False
+            for _ in range(100):
+                line = fh.readline(4096)
+                if line == b"\n":
+                    break
+                if not line or line.startswith(b"-") or not line.endswith(b"\n"):
+                    return False
+            else:
+                return False
+        heads = files._git(cache, ["bundle", "list-heads", path], check=False)
+        parts = heads.stdout.split()
+        return (heads.returncode == 0 and len(parts) == 2 and parts[0] == sha
+                and re.fullmatch(rf"refs/bundle-build/{re.escape(task_id)}/[0-9a-f]{{32}}", parts[1]) is not None)
+    except OSError:
+        return False
+
+
+@contextmanager
+def _bundle_lock(cache):
+    with open(cache.path + ".bundle.lock", "a+") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
 def _make_bundle(cache, task_id: str, out: str, ref: str, store=None, sha: str | None = None,
-                 source_ref: str | None = None, restore_artifact=None) -> str:
+                 source_ref: str | None = None) -> str:
     """Create outside the cache lock, then publish only if deletion has not won the race."""
     bundle_dir = os.path.dirname(out)
     os.makedirs(bundle_dir, exist_ok=True)
     temp_ref = f"refs/bundle-build/{task_id}/{uuid.uuid4().hex}"
-    with cache.pin():
-        if restore_artifact is not None:
-            _restore_artifact(cache, restore_artifact[0], restore_artifact[1], store)
+    with cache.pin(), _bundle_lock(cache):
         with cache.lock():
             def capture():
                 if (store is not None and hasattr(store, "query")
@@ -317,6 +318,8 @@ def _make_bundle(cache, task_id: str, out: str, ref: str, store=None, sha: str |
                 if resolved.returncode != 0 or (sha and resolved.stdout.strip() != sha):
                     raise NotFound("files not ready")
                 captured_sha = resolved.stdout.strip()
+                if _reusable_bundle(cache, out, task_id, captured_sha):
+                    return None
                 files._git(cache, ["update-ref", temp_ref, captured_sha])
                 return captured_sha
             if store is not None and hasattr(store, "_lock"):
@@ -324,6 +327,8 @@ def _make_bundle(cache, task_id: str, out: str, ref: str, store=None, sha: str |
                     sha = capture()
             else:
                 sha = capture()
+        if sha is None:
+            return out
         try:
             with tempfile.TemporaryDirectory(prefix=f".{task_id}.", dir=bundle_dir) as td:
                 tmp = os.path.join(td, "run.bundle")

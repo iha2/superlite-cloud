@@ -45,6 +45,16 @@ const tk = { id: "tk_1", name: "ci", created: "2026-11-30T09:12:00Z", last_used:
 const env = "SUPERLITE_CLOUD_URL=http://localhost:3100\nSUPERLITE_CLOUD_TOKEN=slc_4f9c";
 const writeText = vi.fn();
 
+async function clickReady(name: RegExp | string) {
+  const button = await screen.findByRole("button", { name });
+  await waitFor(() => {
+    expect(button.getAttribute("aria-busy")).not.toBe("true");
+    expect(button.getAttribute("aria-disabled")).not.toBe("true");
+    expect((button as HTMLButtonElement).disabled).toBe(false);
+  });
+  fireEvent.click(button);
+}
+
 afterEach(cleanup);
 beforeEach(() => {
   vi.clearAllMocks();
@@ -60,10 +70,10 @@ describe("tokens", () => {
     render(wrap(<Tokens />));
     const input = await screen.findByLabelText(/token name/i) as HTMLInputElement;
     fireEvent.change(input, { target: { value: "laptop" } });
-    fireEvent.click(screen.getByRole("button", { name: "Create token" }));
+    await clickReady("Create token");
     expect(await screen.findByText("token denied")).toBeTruthy();
     expect(input.value).toBe("laptop");
-    fireEvent.click(screen.getByRole("button", { name: "Create token" }));
+    await clickReady("Create token");
     expect(await screen.findByText(/SUPERLITE_CLOUD_TOKEN/)).toBeTruthy();
     expect(input.value).toBe("");
     expect(screen.queryByText("token denied")).toBeNull();
@@ -128,11 +138,11 @@ describe("members", () => {
     render(wrap(<Members />));
     const input = await screen.findByLabelText(/invite handle/i) as HTMLInputElement;
     fireEvent.change(input, { target: { value: "dana" } });
-    fireEvent.click(await screen.findByRole("button", { name: "Create invite" }));
+    await clickReady("Create invite");
     expect(await screen.findByText("handle taken")).toBeTruthy();
     expect(input.value).toBe("dana");
     expect(screen.queryByText(/undefined/)).toBeNull();
-    fireEvent.click(await screen.findByRole("button", { name: "Create invite" }));
+    await clickReady("Create invite");
     expect(await screen.findByText(`${window.location.origin}/register?code=ok`)).toBeTruthy();
     expect(input.value).toBe("");
     expect(screen.queryByText("handle taken")).toBeNull();
@@ -143,10 +153,10 @@ describe("members", () => {
     m.lockMember.mockResolvedValue({});
     m.createInvite.mockResolvedValue({ code: "c0de", url: "/register?code=c0de" });
     render(wrap(<Members />));
-    fireEvent.click(await screen.findByRole("button", { name: /^lock/i }));
+    await clickReady(/^lock/i);
     await waitFor(() => expect(m.lockMember).toHaveBeenCalledWith("m_1"));
     fireEvent.change(await screen.findByLabelText(/invite handle/i), { target: { value: "dana" } });
-    fireEvent.click(await screen.findByRole("button", { name: /create invite/i }));
+    await clickReady(/create invite/i);
     expect(
       await screen.findByText(`${window.location.origin}/register?code=c0de`),
     ).toBeTruthy();

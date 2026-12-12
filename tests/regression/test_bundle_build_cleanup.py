@@ -121,3 +121,26 @@ def test_api_startup_sweeps_all_caches_but_skips_pinned(tmp_path):
             assert not _refs(caches[1])
     with TestClient(app.build(settings, runner=object())):
         assert not _refs(caches[0])
+
+
+def test_startup_skips_locked_cache_and_retries(tmp_path):
+    cache = repocache.cache_for(str(tmp_path), "w", "repo")
+    cache._ensure()
+    tree = files._git(cache, ["mktree"], inp="").stdout.strip()
+    sha = files._git(cache, ["commit-tree", tree, "-m", "test"]).stdout.strip()
+    files._git(cache, ["update-ref", "refs/bundle-build/t/build", sha])
+    settings = Settings(data_dir=str(tmp_path), db_path=str(tmp_path / "app.db"),
+                        work_dir=str(tmp_path / "work"), master_key="k", sandbox="process")
+    with cache.lock():
+        with TestClient(app.build(settings, runner=object())):
+            assert _refs(cache)
+    with TestClient(app.build(settings, runner=object())):
+        assert not _refs(cache)
+
+
+def test_sweep_catches_git_timeout(tmp_path, monkeypatch):
+    cache = repocache.cache_for(str(tmp_path), "w", "repo")
+    cache._ensure()
+    monkeypatch.setattr(files, "drop_bundle_build_refs",
+                        lambda *args: (_ for _ in ()).throw(subprocess.TimeoutExpired("git", 1)))
+    files.sweep_bundle_build_refs(str(tmp_path))

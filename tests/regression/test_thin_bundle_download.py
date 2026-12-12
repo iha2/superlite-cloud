@@ -1,7 +1,6 @@
 import asyncio
 import json
 import os
-import shutil
 import subprocess
 import threading
 from types import SimpleNamespace
@@ -28,7 +27,7 @@ def _git(*args, cwd=None):
     ).stdout.strip()
 
 
-def test_thin_snapshot_download_is_self_contained_and_removed_on_delete(monkeypatch, tmp_path):
+def test_bundle_reused_and_removed_on_delete(monkeypatch, tmp_path):
     data_dir = str(tmp_path)
     store = Store(str(tmp_path / "store.db"))
     migrate.apply(store, data_dir, "test")
@@ -62,14 +61,6 @@ def test_thin_snapshot_download_is_self_contained_and_removed_on_delete(monkeypa
         (json.dumps({"sha": sha}), task.id),
     )
 
-    snapshot = files.save_snapshot(
-        cache, task.id, sha, files.final_ref(task.id), data_dir, "main", store
-    )
-    assert files._bundle_prerequisites(snapshot)
-    shutil.rmtree(cache.path)
-    assert not os.path.exists(cache.path)
-    with open(snapshot, "rb") as fh:
-        original_snapshot = fh.read()
     task = SimpleNamespace(
         id=task.id, name=task.name, ws=workspace, repo=str(origin), base="main"
     )
@@ -77,7 +68,7 @@ def test_thin_snapshot_download_is_self_contained_and_removed_on_delete(monkeypa
         "sha": sha,
         "ref": files.snapshot_ref(task.id, sha),
         "source_ref": files.final_ref(task.id),
-        "bundle": snapshot,
+        "bundle": "",
     }
     deps = {
         "store": store,
@@ -94,27 +85,26 @@ def test_thin_snapshot_download_is_self_contained_and_removed_on_delete(monkeypa
     monkeypatch.setattr(web_runs, "_artifact", lambda *args: art)
     monkeypatch.setattr(repocache, "cache_for", lambda *args: cache)
     monkeypatch.setattr(runviews.repocache, "cache_for", lambda *args: cache)
-    prerequisite_threads = []
-    bundle_prerequisites = files._bundle_prerequisites
-
-    def record_prerequisite_thread(bundle):
-        prerequisite_threads.append(threading.get_ident())
-        return bundle_prerequisites(bundle)
-
-    monkeypatch.setattr(files, "_bundle_prerequisites", record_prerequisite_thread)
-    loop_thread = threading.get_ident()
-
+    bundle_dir = tmp_path / "bundles"
+    bundle_dir.mkdir()
+    old_bundle = bundle_dir / f"{task.id}.{sha}.bundle"
+    _git("-C", cache.path, "update-ref", "refs/artifacts/other/base", sha)
+    _git("-C", cache.path, "bundle", "create", str(old_bundle),
+         files.final_ref(task.id), "refs/artifacts/other/base")
     response = asyncio.run(web_runs.run_bundle(request, task.id))
-    assert prerequisite_threads and prerequisite_threads[0] != loop_thread
     download = response.path
-    assert download != snapshot
-    assert not files._bundle_prerequisites(download)
-    with open(snapshot, "rb") as fh:
-        assert fh.read() == original_snapshot
+    assert download == os.path.join(data_dir, "bundles", f"{task.id}.{sha}.bundle")
+    make_bundle = files.make_bundle
+    monkeypatch.setattr(files, "make_bundle", lambda *args: (_ for _ in ()).throw(AssertionError("rebuilt")))
+    assert asyncio.run(web_runs.run_bundle(request, task.id)).path == download
+    monkeypatch.setattr(files, "make_bundle", make_bundle)
 
     fresh = tmp_path / "fresh.git"
     _git("init", "--bare", "-q", str(fresh))
-    bundle_head = _git("bundle", "list-heads", download).split()[1]
+    heads = _git("bundle", "list-heads", download).splitlines()
+    assert len(heads) == 1
+    bundle_head = heads[0].split()[1]
+    assert bundle_head.startswith(f"refs/bundle-build/{task.id}/")
     _git(
         "-C", str(fresh), "fetch", "-q", download,
         f"+{bundle_head}:refs/heads/download",
@@ -124,7 +114,6 @@ def test_thin_snapshot_download_is_self_contained_and_removed_on_delete(monkeypa
     started = threading.Event()
     resume = threading.Event()
     failures = []
-    make_bundle = files.make_bundle
 
     def blocked_bundle(*args):
         started.set()
@@ -140,7 +129,7 @@ def test_thin_snapshot_download_is_self_contained_and_removed_on_delete(monkeypa
         try:
             web_runs._make_bundle(
                 cache, task.id, raced_download, art["ref"], store, sha,
-                art["source_ref"], (task, art),
+                art["source_ref"],
             )
         except Exception as exc:  # noqa: BLE001 - asserted after the race
             failures.append(exc)
@@ -156,4 +145,3 @@ def test_thin_snapshot_download_is_self_contained_and_removed_on_delete(monkeypa
     assert failures and isinstance(failures[0], NotFound)
     assert not os.path.exists(download)
     assert not os.path.exists(raced_download)
-    assert not os.path.exists(snapshot)

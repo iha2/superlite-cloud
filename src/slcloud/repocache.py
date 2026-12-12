@@ -54,6 +54,28 @@ class RepoCache:
                     fcntl.flock(fh, fcntl.LOCK_UN)
 
     @contextmanager
+    def try_lock(self):
+        with RepoCache._tlocks_guard:
+            tl = RepoCache._tlocks.setdefault(self.path, threading.Lock())
+        if not tl.acquire(blocking=False):
+            yield False
+            return
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            with open(self.path + ".lock", "a+") as fh:
+                try:
+                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    yield False
+                    return
+                try:
+                    yield True
+                finally:
+                    fcntl.flock(fh, fcntl.LOCK_UN)
+        finally:
+            tl.release()
+
+    @contextmanager
     def pin(self):
         """Keep cleanup from evicting this cache during a lock-free snapshot operation."""
         with self.lock():

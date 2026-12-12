@@ -95,7 +95,7 @@ def _gate(task, deps: Deps, cache, sb, branch: str, who: dict | None = None) -> 
         base = _base_sha(cache, task.base, sha)
         names_ = files.changed(cache, base, sha) if base else []
         try:
-            # Keep each gate reachable until idle-cache cleanup can persist it.
+            # Keep each gate reachable even after the run resumes.
             files._git(cache, ["update-ref", files.snapshot_ref(task.id, sha), sha])
             base_ref = files.snapshot_base_ref(task.id)
             if not files._has(cache, base_ref):
@@ -103,8 +103,8 @@ def _gate(task, deps: Deps, cache, sb, branch: str, who: dict | None = None) -> 
                                               f"{task.base}^{{commit}}"], check=False)
                 if resolved.returncode == 0:
                     files._git(cache, ["update-ref", base_ref, resolved.stdout.strip()])
-        except Exception:  # noqa: BLE001 - publishing the gate must not depend on snapshotting
-            _log.warning("Unable to retain gate snapshot ref for task %s", task.id, exc_info=True)
+        except Exception:  # noqa: BLE001 - publishing the gate must not depend on extra refs
+            _log.warning("Unable to retain gate artifact ref for task %s", task.id, exc_info=True)
     plans = [p for p in names_ if _is_plan(p)]
     filestore.set_gate_sha(deps.engine.store, task.id, sha, plans)
     deps.engine.add_live_event(task.id, "plan", {"plans": plans})
@@ -195,12 +195,6 @@ def _keep_final(task, deps: Deps, cache, hb, box: dict) -> None:
         filestore.set_gate(deps.engine.store, task.id, hb.branch, hb.sha, hb.pushed, plans, hb.bundle or "")
     except Exception:  # noqa: BLE001 - the run is handed back; this is bookkeeping
         pass
-    else:
-        try:
-            files.save_snapshot(cache, task.id, hb.sha, files.final_ref(task.id),
-                                deps.settings.data_dir, task.base, deps.engine.store)
-        except Exception:  # noqa: BLE001 - cleanup will retry before eviction
-            _log.warning("Unable to snapshot final artifact for task %s", task.id, exc_info=True)
 
 
 def run_task(task, deps: Deps):
@@ -501,79 +495,10 @@ def _run_task(task, deps: Deps, run_dir: str, box: dict | None = None):
 def _cleanup(deps: Deps) -> None:
     try:
         st, eng = deps.settings, deps.engine
-        rows = eng.store.query(
-            "SELECT t.id, t.workspace, t.repo, t.status, t.base, t.result, f.sha, f.edits_sha "
-            "FROM tasks t LEFT JOIN task_files f ON f.task_id=t.id "
-            "WHERE t.repo IS NOT NULL AND t.repo!=''")
+        rows = eng.store.query("SELECT DISTINCT workspace, repo FROM tasks WHERE repo IS NOT NULL AND repo!=''")
         now = deps.clock()
         in_use = {repocache.cache_for(st.data_dir, row["workspace"], row["repo"]).path
-                  for row in rows if row["status"] not in _TERMINAL}
-        for row in rows:
-            cache = repocache.cache_for(st.data_dir, row["workspace"], row["repo"])
-            if cache.path in in_use:
-                continue
-            if not os.path.isdir(os.path.join(cache.path, "objects")):
-                continue
-            try:
-                if os.path.getmtime(cache.path) >= now - 14 * 86400:
-                    continue
-            except OSError:
-                continue
-
-            candidates = []
-            if row["sha"]:
-                candidates.append((row["sha"], files.final_ref(row["id"]) if row["status"] == "done"
-                                   else files.gate_ref(row["id"])))
-                if row["status"] == "done":
-                    candidates.append((row["sha"], files.gate_ref(row["id"])))
-            if row["edits_sha"]:
-                candidates.append((row["edits_sha"], files.edits_ref(row["id"])))
-            try:
-                result = json.loads(row["result"] or "{}")
-                if row["status"] == "done" and isinstance(result, dict) and result.get("sha"):
-                    candidates.append((result["sha"], files.final_ref(row["id"])))
-            except (TypeError, ValueError):
-                pass
-            with cache.lock():
-                refs = files._git(cache, ["for-each-ref", "--format=%(objectname) %(refname)",
-                                          f"refs/runs/{row['id']}/"], check=False)
-                for line in refs.stdout.splitlines():
-                    parts = line.split()
-                    if len(parts) == 2 and parts[1].endswith(("/gate", "/edits")):
-                        candidates.append((parts[0], parts[1]))
-                artifact_refs = files._git(
-                    cache, ["for-each-ref", "--format=%(objectname) %(refname)",
-                            f"refs/artifacts/{row['id']}/"], check=False)
-                for line in artifact_refs.stdout.splitlines():
-                    parts = line.split()
-                    if len(parts) == 2 and parts[1] != files.snapshot_base_ref(row["id"]):
-                        candidates.append((parts[0], parts[1]))
-                final = files._git(cache, ["rev-parse", "--verify", "-q",
-                                           f"{files.final_ref(row['id'])}^{{commit}}"], check=False)
-                if final.returncode == 0:
-                    candidates.append((final.stdout.strip(), files.final_ref(row["id"])))
-
-            missing_snapshot = False
-            for sha, ref in dict.fromkeys(candidates):
-                try:
-                    snapshot = files.snapshot_path(st.data_dir, row["id"], sha)
-                    if os.path.isfile(snapshot):
-                        continue
-                    with cache.lock():
-                        resolved = files._git(cache, ["rev-parse", "--verify", "-q",
-                                                      f"{ref}^{{commit}}"], check=False)
-                        if resolved.returncode not in (0, 1):
-                            raise RuntimeError("could not inspect artifact ref")
-                        present = resolved.returncode == 0 and resolved.stdout.strip() == sha
-                    if present:
-                        files.save_snapshot(cache, row["id"], sha, ref, st.data_dir,
-                                            row["base"], eng.store)
-                except Exception:  # noqa: BLE001 - preserve the cache for a later retry
-                    _log.warning("Unable to snapshot artifact for task %s", row["id"], exc_info=True)
-                    if eng.store.query("SELECT 1 FROM tasks WHERE id=?", (row["id"],)):
-                        missing_snapshot = True
-            if missing_snapshot and eng.store.query("SELECT 1 FROM tasks WHERE id=?", (row["id"],)):
-                in_use.add(cache.path)
+                  for row in rows}
         repocache.cleanup(st.data_dir, in_use, now)
     except Exception:  # noqa: BLE001 - housekeeping only
         pass
@@ -603,10 +528,6 @@ def loop_once(deps: Deps) -> bool:
         except Exception:  # noqa: BLE001 - retry abandoned builds on the next sweep
             _log.warning("Unable to sweep abandoned bundle refs", exc_info=True)
         _cleanup(deps)
-        try:
-            files.gc_snapshot_bases(deps.settings.data_dir)
-        except Exception:  # noqa: BLE001 - retain bases when cleanup cannot safely scan
-            _log.warning("Unable to collect unused snapshot bases", exc_info=True)
     try:
         if publish_pending(deps):
             return True

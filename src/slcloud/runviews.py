@@ -144,28 +144,16 @@ def plan_docs(store: Store, data_dir: str, who: Principal, ref: str) -> list[dic
     cache = repocache.cache_for(data_dir, task.ws, task.repo)
     if row and row["sha"]:
         sha, plans = (row["edits"]["sha"] if row["edits"] else row["sha"]), row["plans"]
-        ref = files.edits_ref(task.id) if row["edits"] else (
-            files.final_ref(task.id) if task.status == "done" else files.gate_ref(task.id))
-        bundle = files.snapshot_path(data_dir, task.id, sha)
-        if not os.path.isfile(bundle):
-            bundle = row["bundle"] or ""
     else:
         # The gate row is deleted when the run resumes: read the handed-back commit instead.
         res = task.result if isinstance(task.result, dict) else {}
         sha = res.get("sha") if task.status == "done" and isinstance(res.get("sha"), str) else ""
-        plans, ref = None, files.final_ref(task.id)
-        bundle = ""
-        if sha:
-            bundle = files.snapshot_path(data_dir, task.id, sha)
-            if not os.path.isfile(bundle):
-                bundle = res.get("bundle") if isinstance(res.get("bundle"), str) else ""
+        plans = None
     if not sha or plans == []:
         return []
-    if not os.path.isdir(os.path.join(cache.path, "objects")) and not os.path.isfile(bundle):
+    if not os.path.isdir(os.path.join(cache.path, "objects")):
         return []
     with cache.pin():
-        if ref and bundle:
-            files.restore_snapshot(cache, task.id, sha, files.snapshot_ref(task.id, sha), bundle, store)
         with cache.lock():
             if not store.query("SELECT 1 FROM tasks WHERE id=?", (task.id,)):
                 raise NotFound("not found")
