@@ -11,6 +11,7 @@ import { Markdown } from "@astryxdesign/core/Markdown";
 import { RadioList, RadioListItem } from "@astryxdesign/core/RadioList";
 import { Selector } from "@astryxdesign/core/Selector";
 import { Tab, TabList } from "@astryxdesign/core/TabList";
+import { Text } from "@astryxdesign/core/Text";
 import { TextArea } from "@astryxdesign/core/TextArea";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { VStack } from "@astryxdesign/core/VStack";
@@ -27,6 +28,7 @@ export default function NewRunPage() {
   const me = useMe();
   const [repos, setRepos] = useState<Repo[]>([]);
   const [repo, setRepo] = useState<string | undefined>(undefined);
+  const [typed, setTyped] = useState("");
   const [base, setBase] = useState("");
   const [agent, setAgent] = useState("claude");
   const [name, setName] = useState("");
@@ -51,21 +53,24 @@ export default function NewRunPage() {
 
   function pickRepo(v: string | null) {
     setRepo(v ?? undefined);
+    setTyped("");
     const r = repos.find((x) => x.url === v);
     setBase(r?.default_branch ?? "");
   }
 
+  function typeRepo(v: string) {
+    setTyped(v);
+    const known = repos.find((x) => x.url === v.trim());
+    if (known) setBase(known.default_branch ?? "");
+  }
+
+  // A pasted URL wins over the picker; the server accepts any valid git URL, listed or not.
+  const url = typed.trim() || repo;
+
   async function start() {
-    if (!repo || !base.trim() || !prompt.trim() || busy) return;
+    if (!url || !base.trim() || !prompt.trim() || busy) return;
     setBusy(true);
     setError(null);
-    // The server hands this to the worker as the Git remote, so send the repo's URL, not its display name.
-    const url = repos.find((r) => r.url === repo)?.url;
-    if (!url) {
-      setBusy(false);
-      setError("pick a repo from the list");
-      return;
-    }
     const res = await runsApi.create({
       repo: url,
       base: base.trim(),
@@ -96,13 +101,14 @@ export default function NewRunPage() {
         )}
         <Selector
           label="Repo"
-          value={repo}
+          value={typed.trim() ? undefined : repo}
           onChange={pickRepo}
           options={repos.map((r) => ({
             value: r.url,
             label: repos.filter((x) => x.name === r.name).length > 1 ? r.url : r.name,
           }))}
         />
+        <TextInput label="Or paste a git URL" isOptional value={typed} onChange={typeRepo} />
         <HStack gap={3} align="end">
           <TextInput label="Base branch" value={base} onChange={setBase} />
           <Selector
@@ -135,11 +141,12 @@ export default function NewRunPage() {
         ) : (
           <Markdown>{prompt}</Markdown>
         )}
+        <Text color="secondary">Secrets you paste here are visible to anyone the run is shared with.</Text>
         <HStack gap={2}>
           <Button
             label="Start run"
             variant="primary"
-            isDisabled={!repo || !base.trim() || !prompt.trim() || busy}
+            isDisabled={!url || !base.trim() || !prompt.trim() || busy}
             clickAction={start}
           />
         </HStack>

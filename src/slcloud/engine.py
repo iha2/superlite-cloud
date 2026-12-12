@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 
 from . import names, repos
 from .adapters import get_adapter
-from .errors import BadTransition, NotFound, Rejected
+from .errors import BadTransition, NotFound
 from .store import Store
 
 ALLOWED = {
@@ -102,9 +102,10 @@ class Engine:
             listed = next((r["url"] for r in self.store.query(
                 "SELECT url FROM repos WHERE workspace=?", (ws,))
                 if repos._key(r["url"]) == repos._key(repo)), None)
-            if listed is None:
-                raise Rejected("repo is not in the workspace repo list")
-            repo = repos.canonical(listed)
+            if listed is None:  # not an allow-list: a run's first use of a repo puts it on the list
+                repos.list_repo(self.store, ws, repo, owner)
+            else:
+                repo = repos.canonical(listed)
             name = names.free_name(name, self._live_names_of(ws, repo))
             self.store.exec(
                 "INSERT INTO tasks(id,workspace,repo,prompt,agent,base,status,created,updated,owner,name,orchestrator,started_by)"

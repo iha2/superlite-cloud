@@ -71,31 +71,63 @@ def test_add_rechecks_and_persists_results(api, monkeypatch):
     assert store.query("SELECT default_branch, read_ok, error FROM repos WHERE workspace=?", (ws,))[0] == {
         "default_branch": "trunk", "read_ok": 1, "error": None}
 
-    result.update(read=False, default_branch=None, error="cannot read the repository")
+    # check 17: an unreachable URL is refused with the git error, and the saved row is left alone
+    result.update(read=False, default_branch=None, error="cannot read the repository: fatal: not found")
     response = client.post("/web/api/repos", json={"url": url + ".git"}, headers=headers)
-    assert response.status_code == 200
-    repo = response.json()["repo"]
-    assert (repo["default_branch"], repo["read"], repo["error"]) == (None, False, result["error"])
+    assert response.status_code == 400 and response.json()["error"] == result["error"]
     assert client.get("/web/api/repos").json()[0] == repo
+    response = client.post("/web/api/repos", json={"url": "https://github.com/acme/none"}, headers=headers)
+    assert response.status_code == 400
+    assert [r["url"] for r in client.get("/web/api/repos").json()] == [url]
 
 
-def test_internal_repo_is_saved_with_ssrf_verification_error(api, monkeypatch):
+def test_add_refuses_unreachable_url_with_git_error(api, monkeypatch):
+    client, store, ws = api
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: addresses("93.184.216.34"))
+    monkeypatch.setattr(subprocess, "run", lambda args, **kw: subprocess.CompletedProcess(
+        args, 128, "", "fatal: repository 'https://github.com/acme/gone/' not found\n"))
+    response = client.post("/web/api/repos", json={"url": "https://github.com/acme/gone"},
+                           headers={"Origin": "http://testserver"})
+    assert response.status_code == 400
+    assert response.json()["error"] == (
+        "cannot read the repository: fatal: repository 'https://github.com/acme/gone/' not found")
+    assert store.query("SELECT * FROM repos") == []
+
+
+def test_any_member_adds_only_admin_removes(api, monkeypatch):
+    client, store, ws = api
+    store.exec("UPDATE members SET role='member'")
+    monkeypatch.setattr(repos, "check", lambda url: {"read": True, "push": None, "default_branch": "main",
+                                                      "error": None})
+    headers = {"Origin": "http://testserver"}
+    assert client.post("/web/api/repos/check", json={"url": "https://github.com/acme/app"},
+                       headers=headers).status_code == 200
+    assert client.post("/web/api/repos", json={"url": "https://github.com/acme/app"},
+                       headers=headers).status_code == 200
+    assert client.delete("/web/api/repos/acme/app", headers=headers).status_code == 403
+    assert client.post("/web/api/repos/acme/app/recheck", headers=headers).status_code == 403
+
+
+def test_private_git_host_is_allowed(api, monkeypatch):
+    """Private Git hosts are allowed (only webhooks block private addresses): an internal repo that
+    git can read is added and rechecked like any other."""
     client, store, ws = api
     monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: addresses("10.0.0.8"))
+    seen = []
+
+    def run(args, **kw):
+        seen.append(args)
+        return subprocess.CompletedProcess(args, 0, "ref: refs/heads/main\tHEAD\n", "")
+
+    monkeypatch.setattr(subprocess, "run", run)
     headers = {"Origin": "http://testserver"}
-    url = "https://git.internal/team/app"
-
+    url = "git@git.internal:team/app"
     added = client.post("/web/api/repos", json={"url": url}, headers=headers)
-    assert added.status_code == 200
-    assert added.json()["repo"]["read"] is False
-    assert added.json()["repo"]["error"] == "repository host resolves to a non-global address"
-    assert store.query("SELECT url, read_ok, error FROM repos WHERE workspace=?", (ws,))[0] == {
-        "url": url, "read_ok": 0, "error": "repository host resolves to a non-global address"}
-
+    assert added.status_code == 200, added.text
+    assert (added.json()["repo"]["read"], added.json()["repo"]["error"]) == (True, None)
     checked = client.post("/web/api/repos/team/app/recheck", headers=headers)
-    assert checked.status_code == 200
-    assert checked.json() == {"read": False, "push": None, "default_branch": None,
-                              "error": "repository host resolves to a non-global address"}
+    assert checked.json() == {"read": True, "push": None, "default_branch": "main", "error": None}
+    assert seen and all(a[-2] == url for a in seen)
 
 
 def test_configured_https_proxy_connects_to_pinned_ip(monkeypatch):
@@ -334,17 +366,6 @@ def test_proxy_socket_closed_on_setup_failure(monkeypatch, scheme):
         assert closed.wait(3)
 
 
-@pytest.mark.parametrize("no_proxy", ["repo.example.com:8443", ""])
-def test_non_global_host_rejected_before_proxy_or_direct_connect(monkeypatch, no_proxy):
-    monkeypatch.setenv("https_proxy", "http://egress.example:3128")
-    monkeypatch.setenv("no_proxy", no_proxy)
-    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: addresses("10.0.0.8"))
-    monkeypatch.setattr(socket, "create_connection", lambda *a, **k: pytest.fail("unexpected connection"))
-    result = repos.check("https://repo.example.com:8443/a/b")
-    assert result["error"] == "repository host resolves to a non-global address"
-    assert result["read"] is False
-
-
 def test_unknown_check_state_is_not_invented():
     item = product._repo_json({"url": "https://github.com/a/b"})
     assert item["default_branch"] is None
@@ -356,15 +377,11 @@ def addresses(*ips):
              (ip, 443, 0, 0) if ":" in ip else (ip, 443)) for ip in ips]
 
 
-@pytest.mark.parametrize("ip", ["127.0.0.1", "10.0.0.1", "169.254.169.254", "100.64.0.1",
-                                 "192.0.0.8", "192.88.99.2", "224.0.0.1", "::1", "fc00::1",
-                                 "::ffff:127.0.0.1"])
-def test_check_rejects_non_global_dns_results(monkeypatch, ip):
-    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: addresses("93.184.216.34", ip))
-    for url in ("https://example.com/a/b", "git@example.com:a/b"):
-        result = repos.check(url)
-        assert result["read"] is False
-        assert result["error"] == "repository host resolves to a non-global address"
+@pytest.mark.parametrize("ip", ["127.0.0.1", "10.0.0.1", "100.64.0.1", "fc00::1"])
+def test_check_allows_private_dns_results(monkeypatch, ip):
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: addresses(ip))
+    host, port, pinned = repos._destination("git@example.com:a/b")
+    assert (host, port) == ("example.com", 22) and pinned[0][1][0] == ip
 
 
 def test_check_pins_ssh_and_isolates_git_config(monkeypatch):

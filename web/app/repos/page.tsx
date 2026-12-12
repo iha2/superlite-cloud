@@ -39,6 +39,7 @@ export default function ReposPage() {
   const [check, setCheck] = useState<RepoCheck | null>(null);
   const [checkedUrl, setCheckedUrl] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [addError, setAddError] = useState<string | null>(null);
 
   const load = useCallback(() => wsApi.repos().then(setRepos), []);
   useEffect(() => {
@@ -47,13 +48,15 @@ export default function ReposPage() {
 
   async function runCheck() {
     setError(null);
+    setAddError(null);
     setCheck(await wsApi.checkRepo(url.trim()));
     setCheckedUrl(url.trim());
   }
   async function add() {
+    setAddError(null);
     const r = await wsApi.addRepo(checkedUrl);
     if (r.error) {
-      setError(r.error);
+      setAddError(r.error);
       return;
     }
     setUrl("");
@@ -88,7 +91,14 @@ export default function ReposPage() {
             {
               key: "name",
               header: "Repo",
-              renderCell: (r: Repo) => <Link href={repoHref(r.name, r.url)}>{r.name}</Link>,
+              renderCell: (r: Repo) => (
+                <HStack gap={2} align="center">
+                  <Link href={repoHref(r.name, r.url)}>{r.name}</Link>
+                  {r.source === "history" && (
+                    <Badge label="used by runs" variant="neutral" className={styles.square} />
+                  )}
+                </HStack>
+              ),
             },
             { key: "default_branch", header: "Default" },
             { key: "live_runs", header: "Live runs" },
@@ -104,7 +114,7 @@ export default function ReposPage() {
               renderCell: (r: Repo) => (
                 <HStack gap={2}>
                   <Button label="Recheck" size="sm" clickAction={() => recheck(r.url)} />
-                  {isAdmin && (
+                  {isAdmin && r.source !== "history" && (
                     <Button label="Remove" size="sm" variant="destructive" clickAction={() => remove(r.url)} />
                   )}
                 </HStack>
@@ -119,6 +129,7 @@ export default function ReposPage() {
           <Button label="Check access" clickAction={runCheck} isDisabled={!url.trim()} />
           <Button label="Add" variant="primary" isDisabled={!canAdd} clickAction={add} />
         </HStack>
+        {addError && <Banner status="error" title={addError} />}
         {check && (
           <Text color="secondary">
             {check.error

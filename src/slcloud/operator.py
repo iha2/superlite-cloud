@@ -123,6 +123,8 @@ def delete_workspace(store, wid: str, by: str) -> dict:
         name = ws["name"]
         if ws["deleted_at"]:
             raise Conflict("workspace already deleted")
+        if store.query("SELECT 1 FROM members WHERE id=? AND workspace=?", (by, ws["id"])):
+            raise Conflict("You can't delete your own workspace")
         if not store.query(_USABLE_OP + "m.workspace<>?", (ws["id"],)):
             raise Conflict("this workspace holds the last operator: grant operator to someone in another "
                            "workspace first")

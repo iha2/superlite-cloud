@@ -166,9 +166,9 @@ def test_check7_bundle_fallback(rig):
         f.write(dl.content)
     d = str(rig.tmp / "viabundle")
     sh("init", "-q", "-b", "main", d)
-    head = sh("bundle", "list-heads", bpath).split()  # the shared build names its one head itself
-    assert head[0] == body["sha"]
-    sh("fetch", "-q", bpath, f"+{head[1]}:refs/heads/gate", cwd=d)
+    head = sh("bundle", "list-heads", bpath).split()
+    assert head == [body["sha"], f"refs/runs/{rig.id}/gate"]  # the stable head name
+    sh("fetch", "-q", bpath, f"+refs/runs/{rig.id}/gate:refs/heads/gate", cwd=d)
     sh("checkout", "-q", "gate", cwd=d)
     assert sh("rev-parse", "HEAD", cwd=d) == body["sha"] and os.path.isfile(os.path.join(d, PLAN))
     sha = commit_edit(d, "a.txt", "via bundle\n")

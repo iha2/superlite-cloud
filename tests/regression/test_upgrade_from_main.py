@@ -146,9 +146,9 @@ def test_repos_canonical_once_per_repo(up):
             repocache.cache_path(str(up.data), r["workspace"], r["repo"])
 
 
-def _bootstrap(up, handle):
+def _bootstrap(up, handle, sub="bootstrap"):
     out, err = io.StringIO(), io.StringIO()
-    return cli.main(["operator", "bootstrap", handle], env={"SLCLOUD_DATA": str(up.data)}, out=out, err=err)
+    return cli.main(["operator", sub, handle], env={"SLCLOUD_DATA": str(up.data)}, out=out, err=err)
 
 
 def test_operator_bootstrap_for_first_admin(up, client):
@@ -157,9 +157,10 @@ def test_operator_bootstrap_for_first_admin(up, client):
     assert client.get("/web/api/me", cookies={"sid": sid}).json()["operator"] is False
     assert _bootstrap(up, "bob") == 2  # not an admin
     assert _bootstrap(up, "dan") == 2  # admin of beta, never enrolled
-    assert _bootstrap(up, "ada") == 0
+    assert _bootstrap(up, "ada", "add") == 0  # the plan's name; bootstrap is its alias
     assert up.store.query("SELECT member FROM operators") == [{"member": up.ids["ada"]}]
     assert _bootstrap(up, "ada") == 2  # only once
+    assert _bootstrap(up, "ada", "add") == 2
     assert client.get("/web/api/me", cookies={"sid": sid}).json()["operator"] is True
 
 

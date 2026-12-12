@@ -132,7 +132,7 @@ def test_admin_routes_403(env):
                                ("delete", "webhooks/h1", None), ("post", "webhooks/h1/test", None),
                                ("get", "webhooks", None),
                                ("post", "lessons/l1/approve", None), ("post", "lessons/l1/withdraw", None),
-                               ("post", "repos", {"url": "https://github.com/a/b"}), ("delete", "repos/acme/app", None)):
+                               ("delete", "repos/acme/app", None)):  # anyone adds a repo; only admins remove
         r = c.request(method, f"/web/api/{path}", json=body, headers=ORIGIN)
         assert r.status_code == 403 and r.json() == {"error": "forbidden"}, (method, path)
     assert not [x for x in CALLS if x[0] != "query"]

@@ -11,9 +11,9 @@ from datetime import datetime, timezone
 
 from slcloud import learning
 from slcloud.connect import AGENTS, connect_command
-from slcloud.errors import HandleTaken, Rejected
+from slcloud.errors import Conflict, HandleTaken, Rejected
 
-USAGE = ("usage: slcloud init [name] --member H [--email E]|operator bootstrap <handle>|token create <ws> <role> --member H [--email E]|member list|rename|email|role"
+USAGE = ("usage: slcloud init [name] --member H [--email E]|operator add <handle>|token create <ws> <role> --member H [--email E]|member list|rename|email|role"
          "|invite H [--email E]|backup FILE|restore FILE|key set <provider>|connect <agent>|sync|serve|worker")
 
 
@@ -191,8 +191,8 @@ def _admin(argv: list[str], env, out, err, server_running, stdin=None) -> int:
     from slcloud.store import Store
 
     cmd, rest = argv[0], argv[1:]
-    if cmd == "operator":
-        if len(rest) != 2 or rest[0] != "bootstrap" or rest[1].startswith("--"):
+    if cmd == "operator":  # `operator add <handle>` makes the first operator; `bootstrap` is an alias
+        if len(rest) != 2 or rest[0] not in ("add", "bootstrap") or rest[1].startswith("--"):
             return _usage(err)
         if not os.path.isfile(_db_path(env)):
             err.write("database not found\n")
@@ -200,11 +200,11 @@ def _admin(argv: list[str], env, out, err, server_running, stdin=None) -> int:
         store = Store(_db_path(env))
         try:
             if not _operator_bootstrap(store, rest[1]):
-                err.write("bootstrap refused: an operator exists or the member is not an active enrolled admin\n")
+                err.write(f"{rest[0]} refused: an operator exists or the member is not an active enrolled admin\n")
                 return 2
         finally:
             store._db.close()
-        out.write("operator bootstrapped\n")
+        out.write("operator added\n" if rest[0] == "add" else "operator bootstrapped\n")
         return 0
     if cmd == "backup" or cmd == "restore":
         if len(rest) != 1:
@@ -226,11 +226,8 @@ def _admin(argv: list[str], env, out, err, server_running, stdin=None) -> int:
         if o is None or len(o[0]) > 1:
             return _usage(err)
         settings = load_settings(dict(env))
-        email = o[1].get("email")
-        if email is None and stdin is not None and getattr(stdin, "isatty", lambda: False)():
-            err.write("admin email (runs are credited to it; without one they fail): ")
-            err.flush()
-            email = (stdin.readline() or "").strip() or None
+        email = o[1].get("email")  # optional, never prompted for: scripts under `exec` must not hang
+        name = o[0][0] if o[0] else "team"
         if email is not None:
             # checked before anything is created, so a bad email leaves no workspace behind
             try:
@@ -243,9 +240,15 @@ def _admin(argv: list[str], env, out, err, server_running, stdin=None) -> int:
                 err.write("email already in use\n")
                 return 2
         try:
-            token, invite = app.init_workspace(settings, o[0][0] if o[0] else "team", member=o[1].get("member"))
+            token, invite = app.init_workspace(settings, name, member=o[1].get("member"))
         except HandleTaken:
             err.write("handle taken\n")
+            return 2
+        except Conflict:
+            err.write("workspace exists\n")
+            return 2
+        except app.BadWorkspaceName as e:
+            err.write(f"invalid workspace name: {e}\n")
             return 2
         except ValueError as e:
             err.write(f"invalid member: {e}\n")

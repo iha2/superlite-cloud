@@ -105,12 +105,16 @@ def _unlist(env):
     repos.remove_repo(env.store, "w1", env.remote)
 
 
-def test_unlisted_repo_fails_before_fetch(env):
+def _break(env, task):
+    env.store.exec("UPDATE tasks SET repo=? WHERE id=?", ("/not/a/url", task.id))
+
+
+def test_unlisted_repo_still_runs(env):
+    """The repo list is not an allow-list: a run on a repo removed from it carries on."""
     task = submit(env, "anything")
     _unlist(env)
     r = worker.run_task(task, env.deps)
-    assert r.status == "failed" and "no longer in the workspace repo list" in r.error
-    assert not os.path.isdir(cache_of(env, task).path)
+    assert r.status == "done", r.error
 
 
 def test_invalid_repo_fails(env):
@@ -118,23 +122,25 @@ def test_invalid_repo_fails(env):
     env.store.exec("UPDATE tasks SET repo=? WHERE id=?", (env.origin, task.id))
     r = worker.run_task(env.eng._load(task.id), env.deps)
     assert r.status == "failed" and "not valid" in r.error
+    assert not os.path.isdir(cache_of(env, env.eng._load(task.id)).path)
 
 
 def test_resume_rechecks_repo(penv):
     task = gated(penv)
-    _unlist(penv)
+    _break(penv, task)
     penv.eng.respond("w1", task.id, "approve")
     r = worker.run_task(penv.eng.claim(), penv.deps)
-    assert r.status == "failed" and "no longer in the workspace repo list" in r.error
+    assert r.status == "failed" and "not valid" in r.error
 
 
 def test_publish_rechecks_repo(penv):
     task = gated(penv)
-    _unlist(penv)
+    _unlist(penv)  # off the list is fine: it still publishes
+    _break(penv, task)
     filestore.request_publish(penv.store, task.id)
     worker.publish_pending(penv.deps)
     assert filestore.get(penv.store, task.id)["state"] == "gated"
-    assert any(e["kind"] == "notice" and "no longer in the workspace repo list" in e["data"]["text"]
+    assert any(e["kind"] == "notice" and "not valid" in e["data"]["text"]
                for e in penv.eng.events(task.id))
     out = subprocess.run(["git", "-C", penv.origin, "for-each-ref", "refs/heads/superlite"],
                          capture_output=True, text=True).stdout

@@ -37,29 +37,31 @@ def ids(res):
 def test_role_scope(st):
     assert ids(analytics.query(st, CHRIS, None, None, None)) == ["t1", "t2"]
     assert ids(analytics.query(st, PAT, None, None, None)) == ["t1", "t2", "t3"]
-    assert ids(analytics.query(st, OP, None, None, None)) == ["t1", "t2", "t3", "t4"]
+    assert ids(analytics.query(st, OP, None, None, None)) == ["t1", "t2", "t3"]  # own workspace by default
+    assert ids(analytics.query(st, OP, None, None, None, workspace="all")) == ["t1", "t2", "t3", "t4"]
     assert ids(analytics.query(st, OP, None, None, None, workspace="w2")) == ["t4"]
-    assert analytics.query(st, OP, None, None, "workspace")["groups"][1]["key"] == "w2"
+    assert analytics.query(st, OP, None, None, "workspace", workspace="all")["groups"][1]["key"] == "w2"
     assert analytics.query(st, CHRIS, None, None, "person")["groups"][0]["key"] == "chris"
 
 
 def test_member_cannot_read_other_workspace(st):
-    with pytest.raises(analytics.BadRequest):
-        analytics.query(st, CHRIS, None, None, None, workspace="w2")
+    for ws in ("w2", "all"):
+        with pytest.raises(analytics.Forbidden):
+            analytics.query(st, CHRIS, None, None, None, workspace=ws)
     assert ids(analytics.query(st, CHRIS, None, None, None, workspace="w1")) == ["t1", "t2"]  # its own is fine
 
 
 def test_admin_cannot_read_other_workspace(st):
-    with pytest.raises(analytics.BadRequest):
+    with pytest.raises(analytics.Forbidden):
         analytics.query(st, PAT, None, None, None, workspace="w2")
-    with pytest.raises(analytics.BadRequest):
+    with pytest.raises(analytics.Forbidden):
         analytics.query(st, PAT, None, None, None, workspace="all")
     assert ids(analytics.query(st, PAT, None, None, None, workspace="w1")) == ["t1", "t2", "t3"]
 
 
 def test_limit_clamped(st):
-    assert len(analytics.query(st, OP, None, None, None, limit=10**9)["rows"]) == 4
-    assert len(analytics.query(st, OP, None, None, None, limit=1)["rows"]) == 1
+    assert len(analytics.query(st, OP, None, None, None, workspace="all", limit=10**9)["rows"]) == 4
+    assert len(analytics.query(st, OP, None, None, None, workspace="all", limit=1)["rows"]) == 1
 
 
 def test_group_by_allowlist(st):
@@ -100,9 +102,9 @@ def test_csv_injection(st):
 
 
 def test_since_cursor(st):
-    r = analytics.query(st, OP, None, None, None, limit=2)
+    r = analytics.query(st, OP, None, None, None, workspace="all", limit=2)
     assert ids(r) == ["t1", "t2"] and r["next"]
-    r2 = analytics.query(st, OP, None, None, None, since=r["next"], limit=2)
+    r2 = analytics.query(st, OP, None, None, None, workspace="all", since=r["next"], limit=2)
     assert ids(r2) == ["t3", "t4"] and r2["next"] is None
     st.exec("INSERT INTO run_metrics(task,workspace,started_by,outcome,created,ended) VALUES('t5','w1','m_c','done','2026-12-09','2026-12-09')")
     assert ids(analytics.query(st, CHRIS, None, None, None, since="4")) == ["t5"]

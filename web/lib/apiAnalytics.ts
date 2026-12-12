@@ -11,6 +11,7 @@ export type AnalyticsParams = {
 };
 
 const BASE = "/web/api/analytics";
+export const FORBIDDEN = "You do not have access to these analytics.";
 
 function qs(p: AnalyticsParams, extra: Record<string, string> = {}): string {
   const u = new URLSearchParams();
@@ -26,6 +27,10 @@ async function query(p: AnalyticsParams): Promise<Grouped | Raw> {
   try {
     const res = await fetch(BASE + qs(p), { credentials: "same-origin" });
     if (res.ok) return (await res.json()) as Grouped | Raw;
+    if (res.status === 403) {
+      const error = FORBIDDEN;
+      return p.group_by ? { groups: [], error } : { rows: [], next: null, error };
+    }
   } catch {
     // fall through to an empty result
   }

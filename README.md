@@ -150,7 +150,7 @@ Requirements: Docker with Compose, and a git repository your tasks can clone.
 | Command | What it does |
 |---|---|
 | `slcloud init [name] [--member <handle>]` | Create a workspace and print its admin token and invite |
-| `slcloud operator bootstrap <handle>` | Bootstrap an existing enrolled admin as the first operator |
+| `slcloud operator add <handle>` | Make an existing enrolled admin the first operator (alias: `bootstrap`) |
 | `slcloud token create <workspace> <role> --member <handle>` | Make a token for a member. The role is `admin` or `member` |
 | `slcloud member ...`, `slcloud invite <handle>` | Manage members: lock them, rename them, invite them |
 | `slcloud key set <provider>` | Store a provider key, read from stdin |
@@ -190,7 +190,7 @@ Everything the server keeps lives under `SLCLOUD_DATA`: the database `slcloud.db
 
 ### Operators
 
-The first admin created by setup becomes an operator. For an existing installation with no operators, run `docker compose exec server slcloud operator bootstrap <handle>` locally against its data directory. Choose an active, enrolled workspace admin; the command invalidates that member's outstanding invites and refuses if any operator already exists. Access to the server and its data directory is privileged; do not expose this command to untrusted users. An operator can act on any workspace, through the operator routes, and an admin acts only on their own workspace. Deleting a workspace is a soft delete: it can be undone for 30 days, after which the purge removes it.
+The first admin created by setup becomes an operator. For an existing installation with no operators, run `docker compose exec server slcloud operator add <handle>` locally against its data directory. Choose an active, enrolled workspace admin; the command invalidates that member's outstanding invites and refuses if any operator already exists. Access to the server and its data directory is privileged; do not expose this command to untrusted users. An operator can act on any workspace, through the operator routes, and an admin acts only on their own workspace. Deleting a workspace is a soft delete: it can be undone for 30 days, after which the purge removes it.
 
 ### Run credit
 

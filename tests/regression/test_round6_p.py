@@ -50,15 +50,20 @@ def test_revoke_ignores_unlocked_operator_without_password(ops):
 
 
 def test_delete_workspace_ignores_unlocked_operator_without_password(ops):
+    """Nobody deletes their own workspace (check 20); the last-operator guard ignores an unusable one."""
     st, ws, op, other, sam = ops
     _lock_unlock(st, sam)
-    with pytest.raises(errors.Conflict, match="last operator"):
+    with pytest.raises(errors.Conflict, match="own workspace"):
         operator.delete_workspace(st, ws, op)
+    with pytest.raises(errors.Conflict, match="last operator"):
+        operator.delete_workspace(st, ws, sam)
     st.exec("UPDATE members SET password='' WHERE id=?", (sam,))
     with pytest.raises(errors.Conflict, match="last operator"):
-        operator.delete_workspace(st, ws, op)
+        operator.delete_workspace(st, ws, sam)
     _enrolled(st, sam)
-    operator.delete_workspace(st, ws, op)
+    with pytest.raises(errors.Conflict, match="own workspace"):
+        operator.delete_workspace(st, ws, op)
+    operator.delete_workspace(st, ws, sam)
 
 
 # c4896747668: the last-admin check on remove holds across connections

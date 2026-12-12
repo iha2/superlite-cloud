@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import ipaddress
 import os
 import re
 import select
@@ -89,6 +88,8 @@ def list_repos(store, workspace: str) -> list[dict]:
 def add_repo(store, workspace: str, url: str, by: str, *, verify: bool = False) -> dict:
     u = canonical(url)
     result = check(u) if verify else None
+    if result is not None and not result["read"]:
+        raise Rejected(result["error"] or "cannot read the repository")  # an unreachable URL is refused
     with store._lock:
         existing = next((r["url"] for r in store.query("SELECT url FROM repos WHERE workspace=?", (workspace,))
                          if _key(r["url"]) == _key(u)), None)
@@ -105,6 +106,17 @@ def add_repo(store, workspace: str, url: str, by: str, *, verify: bool = False) 
                        (result["default_branch"], int(result["read"]), result["error"],
                         datetime.now(timezone.utc).isoformat(), workspace, existing))
     return next(r for r in list_repos(store, workspace) if _key(r["url"]) == _key(u) and r["source"] == "added")
+
+
+def list_repo(store, workspace: str, url: str, by: str | None) -> None:
+    """Put a canonical URL on the workspace list, unchecked, unless it is there already."""
+    with store._lock:
+        if any(_key(r["url"]) == _key(url) for r in store.query("SELECT url FROM repos WHERE workspace=?",
+                                                                  (workspace,))):
+            return
+        name = url.rsplit("/", 1)[-1].rsplit(":", 1)[-1]
+        store.exec("INSERT INTO repos(workspace,url,name,added_by,checked_at,default_branch,read_ok,push_ok,error) "
+                   "VALUES(?,?,?,?,NULL,NULL,NULL,NULL,NULL)", (workspace, url, name, by))
 
 
 def remove_repo(store, workspace: str, url: str) -> None:
@@ -133,13 +145,8 @@ def _destination(url: str) -> tuple[str, int, list[tuple[int, tuple]]]:
     addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     if not addresses:
         raise socket.gaierror("cannot resolve repository host")
-    for family, _, _, _, address in addresses:
-        ip = ipaddress.ip_address(address[0])
-        if (not ip.is_global or ip.is_multicast or ip.is_reserved
-                or ip in ipaddress.ip_network("192.0.0.0/24")
-                or ip in ipaddress.ip_network("192.88.99.0/24")
-                or ip in ipaddress.ip_network("2001::/23")):
-            raise Rejected("repository host resolves to a non-global address")
+    # Private Git hosts are allowed (only webhooks block private addresses); the resolved
+    # addresses are still pinned so git connects to the host that was resolved here.
     return host, port, [(family, address) for family, _, _, _, address in addresses]
 
 
@@ -301,8 +308,8 @@ def check(url: str) -> dict:
     """Can the server read this repo? `git ls-remote --symref -- <url> HEAD`, with a timeout.
 
     Returns {read, push, default_branch, error}. push is always None: pushing is not tested here.
-    Raises Rejected (400) only for a URL the repo list would not accept. A destination rejected
-    by the SSRF guard is returned as a failed verification so internal repos can be listed."""
+    Raises Rejected (400) only for a URL the repo list would not accept. A failed read carries
+    git's first error line. Private hosts are allowed."""
     u = canonical(url)
     out = {"read": False, "push": None, "default_branch": None, "error": None}
     try:
@@ -323,7 +330,8 @@ def check(url: str) -> dict:
         out["error"] = "git is not available"
         return out
     if r.returncode != 0:
-        out["error"] = "cannot read the repository"
+        detail = next((ln.strip() for ln in (r.stderr or "").splitlines() if ln.strip()), "")
+        out["error"] = "cannot read the repository" + (f": {detail[:300]}" if detail else "")
         return out
     out["read"] = True
     m = re.search(r"^ref: refs/heads/(\S+)\s+HEAD$", r.stdout or "", re.M)

@@ -140,9 +140,9 @@ def test_bundle_generation_runs_off_event_loop_thread(monkeypatch, tmp_path):
     monkeypatch.setattr(web_runs.repocache, "cache_for", lambda *args: cache)
     monkeypatch.setattr(web_runs.files, "_has", lambda *args: True)
 
-    def make_bundle(cache, task_id, out, ref):
+    def make_bundle(scratch, task_id, out, ref):
         thread_ids.append(threading.get_ident())
-        assert cache.lock_depth == 0
+        assert cache.lock_depth == 0 and ref == "refs/final/t_bundle"  # built under the stable name
         with open(out, "wb") as fh:
             fh.write(b"bundle")
         return out
@@ -456,7 +456,7 @@ def test_bundle_uses_commit_captured_before_source_ref_mutates(
     started, resume = threading.Event(), threading.Event()
 
     def blocked_bundle(cache_arg, task_id, out, ref):
-        assert ref.startswith(f"refs/bundle-build/{task.id}/")
+        assert ref == edited_ref  # the stable name, in a scratch repo pinned to the captured commit
         started.set()
         assert resume.wait(2)
         return original_bundle(cache_arg, task_id, out, ref)

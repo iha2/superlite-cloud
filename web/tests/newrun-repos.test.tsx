@@ -199,6 +199,64 @@ describe("new run", () => {
   });
 });
 
+describe("plan realignment F-PLN-2", () => {
+  it("new run picker lists history repos and accepts a typed unlisted URL", async () => {
+    w.repos.mockResolvedValue([
+      repo({ source: "added" }),
+      repo({ name: "old/hist", url: "https://github.com/old/hist", default_branch: "trunk", source: "history" }),
+    ]);
+    r.create.mockResolvedValue({ ref: "t_7" });
+    wrap(<NewRun />);
+    fireEvent.click(await screen.findByRole("combobox", { name: /repo/i }));
+    expect(await screen.findByRole("option", { name: "old/hist" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("option", { name: "old/hist" }));
+    await waitFor(() => expect((screen.getByLabelText(/base branch/i) as HTMLInputElement).value).toBe("trunk"));
+    fireEvent.change(screen.getByLabelText(/paste a git url/i), { target: { value: " https://example.com/x/unlisted.git " } });
+    fireEvent.change(screen.getByLabelText(/base branch/i), { target: { value: "dev" } });
+    fireEvent.change(screen.getByLabelText(/prompt/i), { target: { value: "Go" } });
+    fireEvent.click(screen.getByRole("button", { name: "Start run" }));
+    await waitFor(() => expect(r.create).toHaveBeenCalledWith(expect.objectContaining({
+      repo: "https://example.com/x/unlisted.git", base: "dev",
+    })));
+  });
+
+  it("new run warns that pasted secrets are visible to sharees", async () => {
+    wrap(<NewRun />);
+    expect(await screen.findByText("Secrets you paste here are visible to anyone the run is shared with.")).toBeTruthy();
+    expect(screen.queryByText(/masked/i)).toBeNull();
+  });
+
+  it("repos marks history rows and offers Remove only on added rows, to admins", async () => {
+    w.repos.mockResolvedValue([
+      repo({ source: "added" }),
+      repo({ name: "old/hist", url: "https://github.com/old/hist", source: "history" }),
+    ]);
+    wrap(<Repos />);
+    await screen.findByText("old/hist");
+    expect(screen.getAllByText("used by runs")).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "Remove" })).toHaveLength(1);
+    cleanup();
+    me.mockResolvedValue(pat);
+    wrap(<Repos />);
+    await screen.findByText("old/hist");
+    expect(screen.queryByRole("button", { name: "Remove" })).toBeNull();
+    expect(screen.getByLabelText(/repo url/i)).toBeTruthy();
+  });
+
+  it("shows an add-repo git error inline", async () => {
+    me.mockResolvedValue(pat);
+    w.checkRepo.mockResolvedValue({ read: true, push: null, default_branch: "main", error: null });
+    w.addRepo.mockResolvedValue({ error: "fatal: repository not found" });
+    wrap(<Repos />);
+    await screen.findByText("acme/billing");
+    fireEvent.change(screen.getByLabelText(/repo url/i), { target: { value: "https://github.com/acme/nope" } });
+    fireEvent.click(screen.getByRole("button", { name: "Check access" }));
+    await waitFor(() => expect(addOff()).toBe(false));
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    expect(await screen.findByText("fatal: repository not found")).toBeTruthy();
+  });
+});
+
 describe("runs", () => {
   it("runs_new_button", async () => {
     me.mockResolvedValue(pat);

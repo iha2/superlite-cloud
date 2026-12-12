@@ -12,8 +12,9 @@ import tempfile
 import uuid
 from contextlib import contextmanager
 
-from . import files
+from . import files, repocache
 from .errors import NotFound
+from .repocache import RepoCache
 
 _SHA = r"(?:[0-9a-f]{40}|[0-9a-f]{64})"
 
@@ -30,7 +31,7 @@ def bundle_path(data_dir: str, task_id: str, sha: str) -> str:
     return os.path.join(data_dir, "bundles", f"{task_id}.{sha}.bundle")
 
 
-def reusable_bundle(cache, path: str, task_id: str, sha: str) -> bool:
+def reusable_bundle(cache, path: str, task_id: str, sha: str, name: str | None = None) -> bool:
     try:
         with open(path, "rb") as fh:
             if fh.readline(128) not in (b"# v2 git bundle\n", b"# v3 git bundle\n"):
@@ -45,8 +46,7 @@ def reusable_bundle(cache, path: str, task_id: str, sha: str) -> bool:
                 return False
         heads = files._git(cache, ["bundle", "list-heads", path], check=False)
         parts = heads.stdout.split()
-        return (heads.returncode == 0 and len(parts) == 2 and parts[0] == sha
-                and re.fullmatch(rf"refs/bundle-build/{re.escape(task_id)}/[0-9a-f]{{32}}", parts[1]) is not None)
+        return heads.returncode == 0 and len(parts) == 2 and parts[0] == sha and parts[1] == name
     except OSError:
         return False
 
@@ -80,9 +80,30 @@ def bundle_lock(cache, task_id, store):
             return
 
 
+def _scratch(cache, td: str, name: str, sha: str) -> RepoCache:
+    """A throwaway bare repo that borrows the cache's objects and holds only `name` -> `sha`.
+
+    The bundle is built there, so its one head carries the run's stable ref name (for example
+    refs/runs/<id>/gate) while the commit stays the one captured under the lock: the cache's
+    own ref may have moved since, and the cache keeps the commit alive through the build ref."""
+    path = os.path.join(td, "scratch.git")
+    repocache._git(["init", "--bare", "-q", path])
+    with open(os.path.join(path, "objects", "info", "alternates"), "w") as fh:
+        fh.write(os.path.join(os.path.abspath(cache.path), "objects") + "\n")
+    scratch = RepoCache(path, "")
+    files._git(scratch, ["update-ref", name, sha])
+    return scratch
+
+
 def make_bundle(cache, task_id: str, out: str, ref: str, store=None, sha: str | None = None,
                  source_ref: str | None = None) -> str:
-    """Create outside the cache lock, then publish only if deletion has not won the race."""
+    """Create outside the cache lock, then publish only if deletion has not won the race.
+
+    The bundle's one head is named after the run's stable ref (`source_ref`, else `ref`), so
+    both download routes give the same file for the same commit."""
+    name = source_ref or ref
+    if not re.fullmatch(r"refs/[A-Za-z0-9._/-]+", name or "") or ".." in name or name.endswith((".lock", "/")):
+        raise NotFound("files not ready")
     bundle_dir = os.path.dirname(out)
     os.makedirs(bundle_dir, exist_ok=True)
     temp_ref = f"refs/bundle-build/{task_id}/{uuid.uuid4().hex}"
@@ -101,7 +122,7 @@ def make_bundle(cache, task_id: str, out: str, ref: str, store=None, sha: str | 
                 if resolved.returncode != 0 or (sha and resolved.stdout.strip() != sha):
                     raise NotFound("files not ready")
                 captured_sha = resolved.stdout.strip()
-                if reusable_bundle(cache, out, task_id, captured_sha):
+                if reusable_bundle(cache, out, task_id, captured_sha, name):
                     return None
                 files._git(cache, ["update-ref", temp_ref, captured_sha])
                 return captured_sha
@@ -115,7 +136,7 @@ def make_bundle(cache, task_id: str, out: str, ref: str, store=None, sha: str | 
         try:
             with tempfile.TemporaryDirectory(prefix=f".{task_id}.", dir=bundle_dir) as td:
                 tmp = os.path.join(td, "run.bundle")
-                files.make_bundle(cache, task_id, tmp, temp_ref)
+                files.make_bundle(_scratch(cache, td, name, sha), task_id, tmp, name)
                 with cache.lock():
                     if store is not None and hasattr(store, "_lock"):
                         with store._lock:

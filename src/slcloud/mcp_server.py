@@ -55,7 +55,7 @@ def tools(engine, store, settings, whoami) -> dict:
     def get_task(task_id: str):
         """Return one task."""
         p = whoami()
-        return runs.public_task(store, p, runs.get_run(store, p, task_id, need="view"))
+        return runs.get_run(store, p, task_id, need="view").public()
 
     @guard
     def list_tasks():
@@ -72,27 +72,27 @@ def tools(engine, store, settings, whoami) -> dict:
             "WHERE t.id=? AND t.status='waiting' AND t.waiting_on='question' AND e.kind='question' "
             "ORDER BY e.id DESC LIMIT 1", (t.id,))
         question = json.loads(rows[0]["data"]).get("text") if rows else None
-        return {"question": runs.for_access(store, p, t, question)}
+        return {"question": question}
 
     @guard
     def respond(task_id: str, answer: str):
         """Answer a waiting task, for example approve."""
         p = whoami()
         t = runs.get_run(store, p, task_id, need="edit")
-        return runs.public_task(store, p, engine.respond(p.workspace, t.id, answer))
+        return engine.respond(p.workspace, t.id, answer).public()
 
     @guard
     def cancel_task(task_id: str):
         """Cancel a task."""
         p = whoami()
         t = runs.get_run(store, p, task_id, need="edit")
-        return runs.public_task(store, p, engine.cancel(p.workspace, t.id))
+        return engine.cancel(p.workspace, t.id).public()
 
     @guard
     def fetch_command(task_id: str):
         """Return the git command that fetches a finished task's branch."""
         p = whoami()
-        t = runs.public_task(store, p, runs.get_run(store, p, task_id, need="view"))
+        t = runs.get_run(store, p, task_id, need="view").public()
         if t["status"] != "done":
             return {"error": "task is not done"}
         res = t.get("result") or {}

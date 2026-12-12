@@ -7,7 +7,7 @@ import io
 from datetime import date, timedelta
 from typing import TYPE_CHECKING
 
-from .errors import BadRequest
+from .errors import BadRequest, Forbidden
 
 if TYPE_CHECKING:
     from .auth import Principal
@@ -107,13 +107,13 @@ def query(store: Store, who: Principal, frm: str | None, to: str | None, group_b
     limit = (limit or MAX_LIMIT) if fmt == "csv" else min(limit or MAX_LIMIT, MAX_LIMIT)
 
     where, args = ["rowid > ?"], [cursor]
-    if operator:
-        if workspace and workspace != "all":
+    if operator:  # their own workspace by default; every workspace only with workspace=all
+        if workspace != "all":
             where.append("workspace=?")
-            args.append(workspace)
+            args.append(workspace or who.workspace)
     else:
         if workspace and workspace != who.workspace:
-            raise BadRequest("workspace must be your own")
+            raise Forbidden("Forbidden")  # 403: all workspaces, or another one, is operator-only
         where.append("workspace=?")
         args.append(who.workspace)
         if who.role != "admin":

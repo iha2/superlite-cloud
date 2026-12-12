@@ -38,7 +38,9 @@ def submission(tmp_path):
 
 
 @pytest.mark.parametrize("route", ["cookie", "bearer", "mcp"])
-def test_submission_requires_listed_remote(submission, route):
+def test_submission_takes_any_valid_remote_and_lists_it(submission, route):
+    """Check 9: the repo list is not an allow-list. Any valid URL runs as before and is put on the
+    list on first use; an invalid one is still refused."""
     store, engine, settings, who, client = submission
 
     def submit(repo):
@@ -52,15 +54,24 @@ def test_submission_requires_listed_remote(submission, route):
         result = mcp_server.tools(engine, store, settings, lambda: who)["submit_task"](repo, "fix")
         return (400 if "error" in result else 201), result
 
-    for repo in ("/srv/private", "file:///srv/private", "https://github.com/acme/other",
-                 "https://github.com/acme/unlisted"):
+    for repo in ("/srv/private", "file:///srv/private", "-u", "ext::sh -c x"):
         status, result = submit(repo)
         assert status == 400, result
     assert store.query("SELECT id FROM tasks") == []
-    assert store.query("SELECT id FROM events") == []
     status, result = submit("  https://github.com/acme/project.git/  ")
     assert status in (200, 201), result
-    assert store.query("SELECT repo FROM tasks") == [{"repo": LISTED}]
+    for repo in ("https://github.com/acme/unlisted.git", "git@git.internal:team/app"):
+        status, result = submit(repo)
+        assert status in (200, 201), result
+    assert [r["repo"] for r in store.query("SELECT repo FROM tasks ORDER BY rowid")] == [
+        LISTED, "https://github.com/acme/unlisted", "git@git.internal:team/app"]
+    listed = store.query("SELECT url, added_by FROM repos WHERE workspace=? ORDER BY url", (who.workspace,))
+    assert [r["url"] for r in listed] == [
+        "git@git.internal:team/app", LISTED, "https://github.com/acme/unlisted"]
+    assert {r["added_by"] for r in listed} == {who.member}
+    status, _ = submit("https://github.com/acme/unlisted")  # listed once, whatever the form
+    assert status in (200, 201)
+    assert len(store.query("SELECT 1 FROM repos WHERE workspace=?", (who.workspace,))) == 3
 
 
 @pytest.fixture

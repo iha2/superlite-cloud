@@ -1,7 +1,7 @@
 """Shared fixture helpers for tests that submit runs.
 
-`Engine.submit` only accepts a repo that is in the workspace repo list, so a fixture registers its repo
-through the real `repos.add_repo` (valid canonical URL). A worker test that needs a local bare repo as the
+`Engine.submit` takes any valid repo URL and lists it on first use; a fixture still registers its repo
+through the real `repos.add_repo` (valid canonical URL) so the list starts as production would. A worker test that needs a local bare repo as the
 remote lists a normal https URL and has git rewrite that URL to the bare repo; nothing about
 `repos.canonical` or the submit check is bypassed.
 """

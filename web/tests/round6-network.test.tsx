@@ -1,9 +1,14 @@
 // PR #10 round 6: a rejected fetch must come back as an {error} result so no busy flag sticks.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor, fireEvent, cleanup } from "@testing-library/react";
+import { render, screen, waitFor, fireEvent, cleanup, configure } from "@testing-library/react";
 import { Theme } from "@astryxdesign/core/theme";
 import { themes } from "../astryx-themes";
 import type { RunDetail } from "@/lib/types";
+
+// Under a full-suite run (one jsdom worker per file) the default 1 s waitFor/findBy window is too tight.
+// Every wait here is on a concrete element or call, so a generous ceiling costs nothing when it passes.
+configure({ asyncUtilTimeout: 20000 });
+vi.setConfig({ testTimeout: 30000 });
 
 const push = vi.fn();
 vi.mock("next/navigation", () => ({
@@ -74,6 +79,17 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
 });
+// Astryx Button swallows clicks until its clickAction transition has settled (aria-busy), which is a tick
+// after the error text is already on screen. Wait for the button to be idle instead of racing it.
+const clickWhenIdle = async (name: string) => {
+  const b = await waitFor(() => {
+    const el = screen.getByRole("button", { name });
+    expect(el.getAttribute("aria-busy")).toBeNull();
+    expect(el.getAttribute("aria-disabled")).toBeNull();
+    return el;
+  });
+  fireEvent.click(b);
+};
 const failOnce = (pattern: RegExp) => failures.push({ pattern, left: 1 });
 const count = (re: RegExp) => calls.filter((c) => re.test(c)).length;
 
@@ -104,7 +120,7 @@ describe("round 6: stuck buttons recover after a network rejection", () => {
     fireEvent.change(screen.getByLabelText(/prompt/i), { target: { value: "Go" } });
     fireEvent.click(screen.getByRole("button", { name: "Start run" }));
     expect(await screen.findByText(NET)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Start run" }));
+    await clickWhenIdle("Start run");
     await waitFor(() => expect(push).toHaveBeenCalledWith("/runs/chris%2Fnew"));
     expect(count(/^POST \/web\/api\/runs$/)).toBe(2);
   });
@@ -115,7 +131,7 @@ describe("round 6: stuck buttons recover after a network rejection", () => {
     fireEvent.click(await screen.findByRole("tab", { name: "Account" }));
     fireEvent.click(await screen.findByRole("button", { name: "Save email" }));
     expect(await screen.findByText(NET)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Save email" }));
+    await clickWhenIdle("Save email");
     expect(await screen.findByText("Email saved")).toBeTruthy();
     expect(count(/^PUT \/web\/api\/me\/email$/)).toBe(2);
   });
@@ -135,7 +151,7 @@ describe("round 6: stuck buttons recover after a network rejection", () => {
     // the same mounted dialog, reopened: Delete must work again
     rerender(<Theme theme={themes.neutral}><DeleteWorkspaceDialog wid="w_1" name="acme" open onClose={() => {}} onDone={onDone} onError={onError} /></Theme>);
     fireEvent.change(await screen.findByLabelText(/type acme/i), { target: { value: "acme" } });
-    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    await clickWhenIdle("Delete");
     await waitFor(() => expect(onDone).toHaveBeenCalled());
   });
 
@@ -145,7 +161,7 @@ describe("round 6: stuck buttons recover after a network rejection", () => {
     wrap(<RemoveMemberDialog wid="w_1" member={{ id: "m_1", handle: "lee" }} onClose={() => {}} onDone={onDone} />);
     fireEvent.click(await screen.findByRole("button", { name: "Confirm remove" }));
     await waitFor(() => expect(onDone).toHaveBeenCalledWith(NET));
-    fireEvent.click(screen.getByRole("button", { name: "Confirm remove" }));
+    await clickWhenIdle("Confirm remove");
     await waitFor(() => expect(onDone).toHaveBeenCalledTimes(2));
     expect(onDone).toHaveBeenLastCalledWith(undefined);
   });
@@ -158,7 +174,7 @@ describe("round 6: stuck buttons recover after a network rejection", () => {
     fireEvent.change(await screen.findByLabelText("Give to"), { target: { value: "pat" } });
     fireEvent.click(screen.getByRole("button", { name: "Give run" }));
     expect(await screen.findByText(NET)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Give run" }));
+    await clickWhenIdle("Give run");
     await waitFor(() => expect(onDone).toHaveBeenCalledWith("pat/csv_export"));
   });
 
@@ -168,7 +184,7 @@ describe("round 6: stuck buttons recover after a network rejection", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Delete run" }));
     fireEvent.click(await screen.findByRole("button", { name: "Delete" }));
     expect(await screen.findByText(NET)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    await clickWhenIdle("Delete");
     await waitFor(() => expect(push).toHaveBeenCalledWith("/runs"));
   });
 });

@@ -108,6 +108,8 @@ export type Repo = {
   read: boolean | null;
   push: boolean | null;
   error: string | null;
+  /** "history" repos are only known from past runs; they were never added by hand. */
+  source?: "added" | "history";
 };
 
 export type RepoCheck = {
@@ -248,5 +250,5 @@ export type Group = {
   removed?: boolean;
 };
 
-export type Grouped = { groups: Group[] };
-export type Raw = { rows: RunMetric[]; next: string | null };
+export type Grouped = { groups: Group[]; error?: string };
+export type Raw = { rows: RunMetric[]; next: string | null; error?: string };

@@ -92,6 +92,17 @@ def test_key_works_and_fails():
     assert keytest.test_key("openai", "sk-zzzz", get=bad) == (False, "invalid x-api-key")
 
 
+def test_claude_setup_token_is_not_sent_as_api_key():
+    """A `setup-token` (sk-ant-oat…) is OAuth: as x-api-key it would always fail, so it is not live-tested."""
+    calls = []
+    refuse = lambda url, headers=None, timeout=None: calls.append(headers) or resp(
+        401, {"error": {"message": "invalid x-api-key"}})
+    assert keytest.test_key("anthropic", "sk-ant-oat01-abc", get=refuse) == (True, "not checked")
+    assert calls == []
+    assert keytest.test_key("anthropic", "sk-ant-api03-abc", get=refuse) == (False, "invalid x-api-key")
+    assert calls[0]["x-api-key"] == "sk-ant-api03-abc"
+
+
 def test_agents_and_check():
     c, _ = client()
     a = c.get("/api/agents").json()

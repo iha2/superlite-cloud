@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from fastapi import FastAPI
 from starlette.concurrency import run_in_threadpool
 
-from . import accounts, auth, files, members, setup, webapi, webproxy
+from . import accounts, auth, files, members, operator, setup, webapi, webproxy
 from .api import create_app
 from .config import Settings
 from .engine import Engine
@@ -108,6 +108,10 @@ def build(settings: Settings, runner=None) -> _Front:
     return _Front(app, web, proxy)
 
 
+class BadWorkspaceName(ValueError):
+    """A workspace name `slcloud init` may not use (it contains "/")."""
+
+
 def init_workspace(settings: Settings, name: str, member: str | None = None) -> tuple[str, str]:
     """Create a workspace with its admin member. Returns (token, invite code).
 
@@ -123,7 +127,12 @@ def init_workspace(settings: Settings, name: str, member: str | None = None) -> 
         raise HandleTaken(member)
     ws = None
     try:
-        ws = auth.create_workspace(store, name)
+        with store._lock:  # the web's rule: unique (any case) and no "/"; checked with the insert
+            try:
+                operator.check_new_workspace_name(store, name)  # Conflict (409) when taken
+            except ValueError as e:
+                raise BadWorkspaceName(str(e)) from None
+            ws = auth.create_workspace(store, name)
         mid = members.create_member(store, ws, member, None, "admin")
         # Only the first workspace gets an automatic operator. Existing installations must
         # explicitly bootstrap an enrolled admin, even if they have no operators yet.

@@ -134,7 +134,7 @@ def test_errors_map(env):
     c = env.c
     assert c.delete(f"{BASE}/operators/op1", headers=ORIGIN).status_code == 409  # the last operator
     r = c.request("DELETE", f"{BASE}/workspaces/{env.ws['ops']}", json={"confirm": "ops"}, headers=ORIGIN)
-    assert r.status_code == 409 and "last operator" in r.text  # the workspace holding every operator
+    assert r.status_code == 409 and r.json() == {"error": "You can't delete your own workspace"}  # check 20
     assert c.get(f"{BASE}/workspaces/w_nope").status_code == 404
     assert c.put(f"{BASE}/prices/gpt-5", json={"input_per_mtok": -1, "output_per_mtok": 1}, headers=ORIGIN).status_code == 400
     assert c.delete("/web/api/agent-tokens/gemini", headers=ORIGIN).status_code == 404

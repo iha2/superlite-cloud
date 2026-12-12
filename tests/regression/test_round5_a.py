@@ -64,9 +64,29 @@ def test_init_stores_admin_email(tmp_path):
     assert code == 0 and out.startswith("token: "), err
     st = Store(str(tmp_path / "slcloud.db"))
     assert st.query("SELECT email FROM members WHERE handle='chris'")[0]["email"] == "chris@example.com"
-    code, _, _ = _init(tmp_path, "b", "--member", "pat", stdin=_Tty("pat@example.com\n"))
-    assert code == 0
-    assert st.query("SELECT email FROM members WHERE handle='pat'")[0]["email"] == "pat@example.com"
+
+
+def test_init_never_prompts_on_a_tty(tmp_path):
+    """Scripts under `docker compose exec` have a TTY: init must not wait for input. --email is optional:
+    without it, a warning on stderr only, and stdout is the usual token and invite."""
+    tty = _Tty("pat@example.com\n")
+    code, out, err = _init(tmp_path, "b", "--member", "pat", stdin=tty)
+    assert code == 0 and tty.tell() == 0  # nothing read
+    assert out.startswith("token: ") and "\ninvite: " in out and "email" not in out
+    assert "no --email" in err and "admin email" not in err
+    st = Store(str(tmp_path / "slcloud.db"))
+    assert st.query("SELECT email FROM members WHERE handle='pat'")[0]["email"] is None
+
+
+def test_init_workspace_name_is_unique_and_slash_free(tmp_path):
+    assert _init(tmp_path, "acme", "--member", "chris")[0] == 0
+    code, out, err = _init(tmp_path, "ACME", "--member", "pat")
+    assert code == 2 and out == "" and "workspace exists" in err
+    code, out, err = _init(tmp_path, "a/b", "--member", "pat")
+    assert code == 2 and out == "" and "/" in err
+    st = Store(str(tmp_path / "slcloud.db"))
+    assert [r["name"] for r in st.query("SELECT name FROM workspaces")] == ["acme"]
+    assert [r["handle"] for r in st.query("SELECT handle FROM members")] == ["chris"]
 
 
 def test_init_rejects_bad_or_taken_email_before_creating_anything(tmp_path):

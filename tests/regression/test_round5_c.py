@@ -169,14 +169,15 @@ def _web_client(tmp_path):
     return c, store, ws, ada, deps["engine"]
 
 
-def test_history_only_repo_is_not_listed(tmp_path):
+def test_history_repo_is_listed_with_its_source(tmp_path):
     c, store, ws, ada, engine = _web_client(tmp_path)
     repos.add_repo(store, ws, "https://github.com/acme/kept", ada)
     repos.add_repo(store, ws, "https://github.com/acme/gone", ada)
     engine.submit(ws, "https://github.com/acme/gone", "x", "claude", "main", owner=ada, name="old")
     repos.remove_repo(store, ws, "https://github.com/acme/gone")
     assert any(r["source"] == "history" for r in repos.list_repos(store, ws))  # the premise
-    assert [r["url"] for r in c.get("/web/api/repos").json()] == ["https://github.com/acme/kept"]
+    assert [(r["url"], r["source"]) for r in c.get("/web/api/repos").json()] == [
+        ("https://github.com/acme/kept", "added"), ("https://github.com/acme/gone", "history")]
 
 
 def test_one_repo_on_two_hosts_or_schemes_lists_each_url(tmp_path):

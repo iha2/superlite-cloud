@@ -314,3 +314,14 @@ describe("insights", () => {
     expect(screen.queryByRole("button", { name: "Withdraw" })).toBeNull();
   });
 });
+
+describe("insights forbidden", () => {
+  it("shows a clear message, not empty tables, when analytics returns 403", async () => {
+    me.mockResolvedValue(pat);
+    an.query.mockResolvedValue({ groups: [], error: "You do not have access to these analytics." });
+    wrap(<Insights />);
+    expect(await screen.findByText("You do not have access to these analytics.")).toBeTruthy();
+    expect(screen.queryByText("No agent runs in this range")).toBeNull();
+    expect(screen.queryByText("No runs in this range")).toBeNull();
+  });
+});

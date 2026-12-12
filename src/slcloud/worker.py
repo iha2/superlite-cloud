@@ -98,14 +98,11 @@ def _gate(task, deps: Deps, cache, sb, branch: str, who: dict | None = None) -> 
 
 
 def _check_repo(deps: Deps, task) -> None:
-    """Raise Rejected unless the run's repo is a valid URL still on its workspace's repo list."""
+    """Raise Rejected unless the run's repo is a valid URL. The repo list is not an allow-list."""
     try:
-        key = repos._key(repos.canonical(task.repo))
+        repos.canonical(task.repo)
     except Rejected:
         raise Rejected("repo url is not valid: it must be https://... or git@host:path") from None
-    listed = deps.engine.store.query("SELECT url FROM repos WHERE workspace=?", (task.ws,))
-    if not any(repos._key(r["url"]) == key for r in listed):
-        raise Rejected("repo is no longer in the workspace repo list")
 
 
 def publish_pending(deps: Deps) -> bool:
@@ -128,7 +125,7 @@ def publish_pending(deps: Deps) -> bool:
             try:
                 _check_repo(deps, task)
             except Rejected as e:
-                # Never push a gate to a repo the workspace dropped; the waiting run fails on resume.
+                # Never push a gate to an invalid repo URL; the waiting run fails on resume.
                 filestore.mark_gated(eng.store, tid)
                 eng.add_live_event(tid, "notice", {"text": f"not published: {e}"})
                 continue

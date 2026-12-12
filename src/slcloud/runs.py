@@ -6,7 +6,6 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 from . import members, names
-from .adapters import redact
 from .capture import rel
 from .errors import NotFound
 
@@ -67,27 +66,6 @@ def access(store: Store, who: Principal, task: Task) -> str:
     """The caller's level on a run: none, view, edit or owner (admin is owner-level in its workspace)."""
     rows = store.query("SELECT * FROM tasks WHERE id=?", (task.id,))
     return _level(store, who, rows[0]) if rows else "none"
-
-
-def _redact_shared(value):
-    if isinstance(value, str):
-        return redact(value)
-    if isinstance(value, dict):
-        return {_redact_shared(key): _redact_shared(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_redact_shared(item) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_redact_shared(item) for item in value)
-    return value
-
-
-def for_access(store: Store, who: Principal, task: Task, value):
-    """Redact secret-like strings from run data returned below owner access."""
-    return value if access(store, who, task) == "owner" else _redact_shared(value)
-
-
-def public_task(store: Store, who: Principal, task: Task) -> dict:
-    return for_access(store, who, task, task.public())
 
 
 def get_run(store: Store, who: Principal, ref: str, need: str = "owner") -> Task:

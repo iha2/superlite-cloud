@@ -22,7 +22,8 @@ SECRET = "sk-" + "a1b2c3d4e5f6g7h8i9j0"
 
 @pytest.mark.parametrize("level", ["view", "edit", "owner"])
 @pytest.mark.parametrize("route", ["cookie", "bearer"])
-def test_shared_stream_redacts_each_event(tmp_path, level, route):
+def test_shared_stream_is_unmasked_at_every_level(tmp_path, level, route):
+    """View means full detail and live feed: no masking below owner, on either stream."""
     store = Store(str(tmp_path / "slcloud.db"))
     ws = auth.create_workspace(store, "team")
     owner = members.create_member(store, ws, "owner", "owner@example.com", "member")
@@ -54,7 +55,7 @@ def test_shared_stream_redacts_each_event(tmp_path, level, route):
     assert response.status_code == 200
     for kind in ("text", "tool", "result", "question"):
         assert f"event: {kind}" in response.text
-    assert (SECRET in response.text) == (level == "owner")
+    assert SECRET in response.text
 
 
 def test_removed_member_cannot_authenticate_or_be_invited(tmp_path):

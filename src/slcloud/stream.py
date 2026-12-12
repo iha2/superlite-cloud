@@ -130,8 +130,6 @@ def _current_who(store, who):
 
 def run_stream(engine, store, who, ref: str, after: int):
     """SSE response for one run the caller may view (404 JSON if not). Closes when access is lost."""
-    from . import runs
-
     try:
         task = _get_run(store, who, ref, need="view")
     except NotFound:
@@ -155,11 +153,8 @@ def run_stream(engine, store, who, ref: str, after: int):
         except NotFound:
             return True
 
-    def transform(data):
-        current = _current_who(store, who)
-        return runs.for_access(store, current, task, data) if current else runs._redact_shared(data)
-
-    gen = async_sse_lines(engine, tid, after, alive, run=task.name, finished=finished, transform=transform)
+    # view means full detail and live feed: a sharee gets the same frames as the owner, unmasked
+    gen = async_sse_lines(engine, tid, after, alive, run=task.name, finished=finished)
     return StreamingResponse(gen, media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
 
 

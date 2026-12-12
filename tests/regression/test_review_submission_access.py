@@ -52,7 +52,8 @@ def _secret_task(engine, ws, owner, secret, name="shared"):
     return task
 
 
-def test_shared_task_and_events_are_redacted_below_owner(setup):
+def test_view_sharee_sees_the_prompt_unmasked(setup):
+    """The plan: view means full detail and live feed, with no masking below owner."""
     store, ws, owner, viewer, engine, who, settings = setup
     secret = "sk-12345678901234567890"
     task = _secret_task(engine, ws, owner, secret)
@@ -61,27 +62,23 @@ def test_shared_task_and_events_are_redacted_below_owner(setup):
     with TestClient(create_app(settings, store, engine, lambda: who)) as client:
         response = client.get(f"/api/tasks/{task.id}")
         assert response.status_code == 200
-        assert secret not in response.text
-        assert secret not in client.get(f"/api/tasks/{task.id}/events").text
+        assert response.json()["prompt"] == f"prompt {secret}"
+        assert response.json()["plan"] == f"plan {secret}"
+        assert secret in client.get(f"/api/tasks/{task.id}/events").text
+        # the levels stay: view reads, edit acts
+        assert client.post(f"/api/tasks/{task.id}/respond", json={"answer": "a"}).status_code == 404
+        assert client.post(f"/api/tasks/{task.id}/cancel").status_code == 404
 
         runs.share(store, owner_who, task.id, "viewer", "edit")
-        assert secret not in client.get(f"/api/tasks/{task.id}").text
-        assert secret not in client.get(f"/api/tasks/{task.id}/events").text
         response = client.post(f"/api/tasks/{task.id}/respond", json={"answer": "answer"})
-        assert response.status_code == 200
-        assert secret not in response.text
+        assert response.status_code == 200 and response.json()["prompt"] == f"prompt {secret}"
         engine.claim()
         engine.transition(task.id, "waiting", waiting_on="question")
         cancelled = client.post(f"/api/tasks/{task.id}/cancel")
-        assert cancelled.status_code == 200
-        assert secret not in cancelled.text
-
-    with TestClient(create_app(settings, store, engine, lambda: owner_who)) as owner_client:
-        assert secret in owner_client.get(f"/api/tasks/{task.id}").text
-        assert secret in owner_client.get(f"/api/tasks/{task.id}/events").text
+        assert cancelled.status_code == 200 and secret in cancelled.text
 
 
-def test_shared_mcp_task_question_and_mutations_redact_secrets(setup):
+def test_shared_mcp_task_and_question_are_unmasked(setup):
     store, ws, owner, viewer, engine, who, settings = setup
     secret = "sk-12345678901234567890"
     task = _secret_task(engine, ws, owner, secret)
@@ -89,25 +86,18 @@ def test_shared_mcp_task_question_and_mutations_redact_secrets(setup):
     runs.share(store, owner_who, task.id, "viewer", "view")
     tools = mcp_server.tools(engine, store, settings, lambda: who)
 
-    for result in (tools["get_task"](task.id), tools["get_question"](task.id)):
-        assert secret not in str(result)
+    assert tools["get_task"](task.id)["prompt"] == f"prompt {secret}"
+    assert tools["get_question"](task.id) == {"question": f"question {secret}"}
     assert tools["respond"](task.id, "answer") == {"error": "not found"}
     assert tools["cancel_task"](task.id) == {"error": "not found"}
-    owner_tools = mcp_server.tools(engine, store, settings, lambda: owner_who)
-    assert owner_tools["get_question"](task.id) == {"question": f"question {secret}"}
 
     runs.share(store, owner_who, task.id, "viewer", "edit")
     response = tools["respond"](task.id, "answer")
-    assert response["status"] == "queued"
-    assert secret not in str(response)
+    assert response["status"] == "queued" and secret in str(response)
     engine.claim()
     engine.transition(task.id, "waiting", waiting_on="question")
     cancelled = tools["cancel_task"](task.id)
-    assert cancelled["status"] == "cancelled"
-    assert secret not in str(cancelled)
-
-    assert secret in str(owner_tools["get_task"](task.id))
-    assert owner_tools["get_question"](task.id) == {"question": None}
+    assert cancelled["status"] == "cancelled" and secret in str(cancelled)
 
 
 def test_member_removal_renames_colliding_live_runs(setup):

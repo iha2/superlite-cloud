@@ -84,12 +84,14 @@ def test_r1_analytics_forwards_workspace_and_limit(b1):
     c = _as(b1, "ada")
     assert len(c.get("/web/api/analytics?limit=2").json()["rows"]) == 2
     assert c.get("/web/api/analytics?limit=x").status_code == 400
-    assert c.get("/web/api/analytics?workspace=other").status_code == 400  # a foreign workspace stays refused
+    assert c.get("/web/api/analytics?workspace=other").status_code == 403  # a foreign workspace stays refused
+    assert c.get("/web/api/analytics?workspace=all").status_code == 403
     b1.store.exec("INSERT INTO operators(member,granted_by,at) VALUES(?,?,?)", (b1.ids["ada"], "t", "now"))
     other = _auth.create_workspace(b1.store, "zeta")
     _metric(b1.store, other, "m-z", 3)
     assert len(c.get(f"/web/api/analytics?workspace={other}").json()["rows"]) == 3
-    assert len(c.get("/web/api/analytics").json()["rows"]) == 8
+    assert len(c.get("/web/api/analytics").json()["rows"]) == 5  # an operator's default is their own workspace
+    assert len(c.get("/web/api/analytics?workspace=all").json()["rows"]) == 8
 
 
 def test_r1_bearer_analytics_forwards_workspace_and_limit(b1):
@@ -97,7 +99,9 @@ def test_r1_bearer_analytics_forwards_workspace_and_limit(b1):
     h = {"Authorization": f"Bearer {b1.tok}"}
     assert len(b1.a.get("/api/analytics?limit=3", headers=h).json()["rows"]) == 3
     assert b1.a.get("/api/analytics?limit=x", headers=h).status_code == 400
-    assert b1.a.get("/api/analytics?workspace=other", headers=h).status_code == 400
+    r = b1.a.get("/api/analytics?workspace=all", headers=h)
+    assert r.status_code == 403 and r.json() == {"error": "Forbidden"}
+    assert b1.a.get("/api/analytics?workspace=other", headers=h).status_code == 403
 
 
 def test_r1_stats_reads_rows_and_pages(b1, monkeypatch):
@@ -266,9 +270,9 @@ def test_a_c705_delete_refused_with_live_runs(a_env):
     _a_operator.grant(st, ids["ada"], ids["op"])
     t = a_env.engine.submit(a_env.ws["ops"], _REPO, "p", "claude", "main", owner=ids["op2"], name="busy")
     with _a_pytest.raises(_a_Conflict, match="live runs"):
-        _a_operator.delete_workspace(st, a_env.ws["ops"], ids["op"])
+        _a_operator.delete_workspace(st, a_env.ws["ops"], ids["ada"])  # an operator from another workspace
     a_env.engine.cancel(a_env.ws["ops"], t.id)
-    assert _a_operator.delete_workspace(st, a_env.ws["ops"], ids["op"])["deleted_at"]
+    assert _a_operator.delete_workspace(st, a_env.ws["ops"], ids["ada"])["deleted_at"]
 
 
 # c4893985752: the shared stream liveness check sees workspace deletion

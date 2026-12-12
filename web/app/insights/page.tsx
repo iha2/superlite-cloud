@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { Heading } from "@astryxdesign/core/Heading";
 import { HStack } from "@astryxdesign/core/HStack";
@@ -43,13 +44,19 @@ function InsightsBody({ isAdmin, workspace }: { isAdmin: boolean; workspace: str
   const [people, setPeople] = useState<Group[]>([]);
   const [rows, setRows] = useState<Group[]>([]);
   const [lessons, setLessons] = useState<Lesson[]>([]);
+  const [denied, setDenied] = useState<string | null>(null);
 
   const range_ = useMemo(() => ({ from: ymd(Date.now() - DAYS[range] * 86400000), to: ymd(Date.now()), workspace }), [range, workspace]);
 
   useEffect(() => {
     let live = true;
     wsApi.stats(range).then((s) => live && setStats(s));
-    analyticsApi.query({ ...range_, group_by: "agent" }).then((r) => live && setAgents(r.groups));
+    setDenied(null);
+    analyticsApi.query({ ...range_, group_by: "agent" }).then((r) => {
+      if (!live) return;
+      setDenied(r.error ?? null);
+      setAgents(r.groups);
+    });
     analyticsApi.query({ ...range_, group_by: "person" }).then((r) => live && setPeople(r.groups));
     return () => {
       live = false;
@@ -57,7 +64,11 @@ function InsightsBody({ isAdmin, workspace }: { isAdmin: boolean; workspace: str
   }, [range, range_]);
   useEffect(() => {
     let live = true;
-    analyticsApi.query({ ...range_, group_by: by }).then((r) => live && setRows(r.groups));
+    analyticsApi.query({ ...range_, group_by: by }).then((r) => {
+      if (!live) return;
+      if (r.error) setDenied(r.error);
+      setRows(r.groups);
+    });
     return () => {
       live = false;
     };
@@ -104,7 +115,8 @@ function InsightsBody({ isAdmin, workspace }: { isAdmin: boolean; workspace: str
           />
         </HStack>
       </HStack>
-      {agents && (
+      {denied && <Banner status="error" title={denied} />}
+      {agents && !denied && (
         <>
           <HStack gap={6}>
             {totals.map(([k, v]) => (

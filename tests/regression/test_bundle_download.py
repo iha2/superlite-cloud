@@ -117,7 +117,7 @@ def test_bundle_reused_and_removed_on_delete(monkeypatch, tmp_path):
     heads = _git("bundle", "list-heads", download).splitlines()
     assert len(heads) == 1
     bundle_head = heads[0].split()[1]
-    assert bundle_head.startswith(f"refs/bundle-build/{task.id}/")
+    assert bundle_head == files.final_ref(task.id)  # the run's stable ref name, not a build ref
     _git(
         "-C", str(fresh), "fetch", "-q", download,
         f"+{bundle_head}:refs/heads/download",

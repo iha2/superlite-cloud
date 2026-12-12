@@ -517,6 +517,15 @@ So the new paths must be added to `_Front`, or they get a 401: `/web/api/*` goes
 - Decided (try-out): Setup holds **factory-wide agent tokens** (one per agent, e.g. a Claude `setup-token`), stored encrypted server-wide like workspace keys and editable by operators only. Precedence at run start: the workspace model key, then the factory token. Setup sits last in the nav. Assumption: "factory wide" means every workspace on this server.
 - Decided (try-out): a `/repos` page over the existing per-workspace repo caches (`repocache.py`), plus a small `repos` table for the ones added by hand. Its access check uses the worker's own git credentials. Assumption: setting up credentials for private repos (deploy keys or tokens) is out of scope; the page only reports "needs auth".
 - Decided (try-out): status badges are square and centered. The shell uses Astryx `AppShell`, so the nav collapses into a drawer on narrow widths instead of vanishing.
+- Decided (PR #10 review, 2026-12-12):
+  - The repo list is not an allow-list. A run on any valid repo works, as before (check 9). A repo is added to the list on first use; anyone can add and only admins can remove. Private Git hosts are allowed. Only webhooks block private addresses.
+  - Sharing keeps "view = full detail and live feed", with no masking. The New run warning about pasted secrets stays.
+  - Run names that collide with sub-routes (`plan`, `files`, `diff`, `bundle`, `shares`, `events`, `attach`, `give`, `nudge`, `respond`, `cancel`, `publish`) are reserved, because routes use `{ref:path}`.
+  - Workspace names are unique (case-insensitive) and contain no `/`, both on the web and in `slcloud init`.
+  - A git author name or email may contain `=`, because the value goes in through the environment, not a shell. Newline, CR and NUL are still rejected. This replaces int-product T14's `=` case.
+  - `slcloud operator add <handle>` makes an operator from the command line; `bootstrap` is an alias. `slcloud init --email` sets the first admin's email. Runs with no email still fail, with no fallback.
+  - Analytics CSV with no `limit` returns every row; JSON stays capped at 1000.
+  - A repo cache is kept while any run still references its repo; deleting runs, or purging their workspace, lets it be evicted after 14 idle days.
 
 ## Prototype scope
 

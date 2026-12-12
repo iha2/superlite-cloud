@@ -34,7 +34,7 @@ def _repo_json(r: dict) -> dict:
             "live_runs": r.get("live_runs") or 0, "last_run": r.get("last_run"),
             "read": bool(r["read_ok"]) if r.get("read_ok") is not None else None,
             "push": bool(r["push_ok"]) if r.get("push_ok") is not None else None,
-            "error": r.get("error")}
+            "error": r.get("error"), "source": r.get("source", "added")}
 
 
 def _key_json(k: dict, member: bool = False) -> dict:
@@ -83,14 +83,13 @@ def register(router, deps: dict) -> None:
     @mapped
     async def repos_list(request: Request):
         who = need_session(request)
-        # history-only rows are not registered: submit rejects them, so the UI never lists them
-        return [_repo_json(r) for r in _mod("repos").list_repos(store, who.workspace)
-                if r.get("source", "added") == "added"]
+        # repos added by hand plus every repo a run has used ("source": "added" | "history")
+        return [_repo_json(r) for r in _mod("repos").list_repos(store, who.workspace)]
 
     @router.post("/repos")
     @mapped
     async def repos_add(request: Request):
-        who = need_admin(request)
+        who = need_session(request)  # anyone can add; only admins remove
         url = _s(await _body(request), "url")
         if not url:
             raise ApiError(400, "url required")
@@ -100,7 +99,7 @@ def register(router, deps: dict) -> None:
     @router.post("/repos/check")
     @mapped
     async def repos_check(request: Request):
-        need_admin(request)
+        need_session(request)  # the Add repo dialog checks access first, for anyone
         url = _s(await _body(request), "url")
         if not url:
             raise ApiError(400, "url required")

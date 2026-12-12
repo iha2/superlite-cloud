@@ -244,8 +244,10 @@ def test_repo_check_routes(web, monkeypatch):
     row = store.query("SELECT read_ok, push_ok, error FROM repos")[0]
     assert row["read_ok"] == 0 and row["push_ok"] is None and row["error"]
     assert c.post("/web/api/repos/acme/nope/recheck", headers=ORIGIN).status_code == 404
-    _as(c, store, "bob")
-    assert c.post("/web/api/repos/check", json={"url": "https://github.com/acme/app"}, headers=ORIGIN).status_code == 403
+    _as(c, store, "bob")  # a member: the Add repo dialog checks access for anyone
+    monkeypatch.setattr(repos, "_run", run)
+    assert c.post("/web/api/repos/check", json={"url": "https://github.com/acme/app"}, headers=ORIGIN).status_code == 200
+    assert c.post("/web/api/repos/acme/app/recheck", headers=ORIGIN).status_code == 403
 
 
 def test_repo_check_invalid_url(web, monkeypatch):
