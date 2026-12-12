@@ -76,7 +76,7 @@ def member_by_email(store: Store, email: str) -> dict | None:
 
 
 def member_by_handle(store: Store, workspace: str, handle: str) -> dict | None:
-    rows = store.query(f"SELECT {_COLS} FROM members WHERE workspace=? AND handle=?", (workspace, handle))
+    rows = store.query(f"SELECT {_COLS}, removed FROM members WHERE workspace=? AND handle=?", (workspace, handle))
     return rows[0] if rows else None
 
 

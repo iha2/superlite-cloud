@@ -7,7 +7,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.requests import Request
 
-from slcloud import accounts, auth, cli, inventory, members, runs, stream, webapi
+from slcloud import accounts, auth, cli, inventory, members, runs, stream, webapi, webauth
 from slcloud.config import Settings
 from slcloud.engine import Engine
 from slcloud.errors import Forbidden
@@ -74,12 +74,23 @@ def test_removed_member_cannot_authenticate_or_be_invited(tmp_path):
         (b"cookie", f"sid={sid}".encode())]})
     request.state.webdeps = {"store": store}
     assert session_who(request) is None
+    assert webauth.session_principal(store, None)(request) is None
     with pytest.raises(Forbidden):
         accounts.create_invite(store, member, now)
     out, err = io.StringIO(), io.StringIO()
-    assert cli.main(["invite", "removed"], env={"SLCLOUD_DATA": str(tmp_path)},
-                    out=out, err=err, server_running=lambda: False) != 0
+    assert cli.main(["invite", "removed", "--email", "changed@example.com"],
+                    env={"SLCLOUD_DATA": str(tmp_path)}, out=out, err=err,
+                    server_running=lambda: False) == 2
+    assert err.getvalue() == "no such member\n"
     assert "invite:" not in out.getvalue()
+    assert store.query("SELECT email FROM members WHERE id=?", (member,))[0]["email"] == "removed@example.com"
+    out, err = io.StringIO(), io.StringIO()
+    assert cli.main(["token", "create", ws, "member", "--member", "removed"],
+                    env={"SLCLOUD_DATA": str(tmp_path)}, out=out, err=err,
+                    server_running=lambda: False) == 2
+    assert err.getvalue() == "no such member\n"
+    assert not out.getvalue()
+    assert len(store.query("SELECT id FROM tokens WHERE member=?", (member,))) == 1
 
 
 def test_inventory_refreshes_before_expiry(monkeypatch, tmp_path):

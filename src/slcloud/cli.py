@@ -252,6 +252,9 @@ def _admin(argv: list[str], env, out, err, server_running) -> int:
             return 2
         m = members.member_by_handle(store, ws, handle)
         if m is not None:
+            if m.get("removed"):
+                err.write("no such member\n")
+                return 2
             if m["role"] != role:
                 err.write(f"{handle} is {m['role']}, not {role}\n")
                 return 2

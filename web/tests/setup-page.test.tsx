@@ -26,6 +26,16 @@ const rows = [
   { agent: "gemini", version: null, installed: false, masked: null, set_by: null, tested_at: null, ready: false, hint: "install gemini" },
 ];
 
+async function clickReady(name: RegExp | string) {
+  const button = await screen.findByRole("button", { name });
+  await waitFor(() => {
+    expect(button.getAttribute("aria-busy")).not.toBe("true");
+    expect(button.getAttribute("aria-disabled")).not.toBe("true");
+    expect((button as HTMLButtonElement).disabled).toBe(false);
+  });
+  fireEvent.click(button);
+}
+
 afterEach(cleanup);
 beforeEach(() => {
   vi.clearAllMocks();
@@ -41,9 +51,9 @@ describe("setup page", () => {
     render(wrap(<Setup />));
     expect(await screen.findByText("****x9Qa")).toBeTruthy();
     expect(screen.queryByLabelText(/replace claude token/i)).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Replace token for claude" }));
+    await clickReady("Replace token for claude");
     expect(await screen.findByLabelText(/replace claude token/i)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Add token for codex" }));
+    await clickReady("Add token for codex");
     expect(await screen.findByLabelText(/add codex token/i)).toBeTruthy();
     expect(screen.queryByRole("button", { name: /token for gemini/i })).toBeNull();
     expect(screen.queryByLabelText(/gemini token/i)).toBeNull();
@@ -92,18 +102,18 @@ describe("setup page", () => {
   it("saving_clears_input", async () => {
     a.me.mockResolvedValue({ ...admin, handle: "chris", operator: true });
     render(wrap(<Setup />));
-    fireEvent.click(await screen.findByRole("button", { name: "Add token for codex" }));
+    await clickReady("Add token for codex");
     const input = (await screen.findByLabelText(/add codex token/i)) as HTMLInputElement;
     expect(input.type).toBe("password");
     fireEvent.change(input, { target: { value: "sk-1234" } });
     expect(input.value).toBe("sk-1234");
-    fireEvent.click(screen.getByRole("button", { name: /test and save codex/i }));
+    await clickReady(/test and save codex/i);
     await waitFor(() => expect(f.saveToken).toHaveBeenCalledWith("codex", "sk-1234"));
     await waitFor(() => expect(screen.queryByLabelText(/add codex token/i)).toBeNull());
     f.saveToken.mockResolvedValue({ error: "token rejected: 401" });
-    fireEvent.click(await screen.findByRole("button", { name: "Add token for codex" }));
+    await clickReady("Add token for codex");
     fireEvent.change(await screen.findByLabelText(/add codex token/i), { target: { value: "bad1" } });
-    fireEvent.click(screen.getByRole("button", { name: /test and save codex/i }));
+    await clickReady(/test and save codex/i);
     expect(await screen.findByText("token rejected: 401")).toBeTruthy();
     expect((screen.getByLabelText(/add codex token/i) as HTMLInputElement).value).toBe("");
   });

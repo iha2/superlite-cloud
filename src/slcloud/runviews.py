@@ -128,8 +128,8 @@ def view_run(store: Store, who: Principal, ref: str) -> dict:
 def _plans_of(cache, task: Task, sha: str) -> list[str]:
     """Plan documents the commit adds on top of the run's base."""
     p = files._git(cache, ["merge-base", task.base, sha], check=False)
-    if p.returncode != 0 and files._has(cache, files.snapshot_base_ref(task.id)):
-        base_ref = files.snapshot_base_ref(task.id)
+    if p.returncode != 0 and files._has(cache, files.artifact_base_ref(task.id)):
+        base_ref = files.artifact_base_ref(task.id)
         p = files._git(cache, ["merge-base", base_ref, sha], check=False)
     base = p.stdout.strip() if p.returncode == 0 else ""
     if not base:
@@ -261,6 +261,8 @@ def _drop_run_artifacts_locked(data_dir: str | None, workspace: str, repo: str, 
     if data_dir:
         _remove_run_bundles(os.path.join(data_dir, "bundles"), task_id)
     if cache is not None:
+        repocache.remove_bundle_lock(cache.path + "." + task_id + ".bundle.lock")
+        repocache.remove_bundle_lock(cache.path + ".bundle.lock")
         files.drop_refs(cache, task_id)
         cache.drop_ref(files.final_ref(task_id))
         cache.drop_ref(f"refs/published/{task_id}")

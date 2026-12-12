@@ -66,9 +66,8 @@ def test_bundle_reused_and_removed_on_delete(monkeypatch, tmp_path):
     )
     art = {
         "sha": sha,
-        "ref": files.snapshot_ref(task.id, sha),
+        "ref": files.artifact_ref(task.id, sha),
         "source_ref": files.final_ref(task.id),
-        "bundle": "",
     }
     deps = {
         "store": store,

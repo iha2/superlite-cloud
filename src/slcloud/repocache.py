@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import fcntl
+import glob
 import hashlib
 import os
 import shutil
@@ -160,6 +161,23 @@ def cache_for(data_dir: str, workspace: str, repo: str) -> RepoCache:
     return RepoCache(os.path.join(data_dir, "repos", workspace, h + ".git"), repo)
 
 
+def remove_bundle_lock(path: str) -> None:
+    """Unlink an idle bundle lock; callers hold the associated cache lock."""
+    try:
+        with open(path, "rb") as fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            try:
+                if os.path.samestat(os.fstat(fh.fileno()), os.stat(path)):
+                    os.unlink(path)
+            finally:
+                fcntl.flock(fh, fcntl.LOCK_UN)
+    except FileNotFoundError:
+        pass
+
+
 def cleanup(data_dir: str, in_use: set[str], now: float, idle_days: int = 14) -> list[str]:
     root = os.path.join(data_dir, "repos")
     removed: list[str] = []
@@ -170,6 +188,14 @@ def cleanup(data_dir: str, in_use: set[str], now: float, idle_days: int = 14) ->
         wdir = os.path.join(root, ws)
         if not os.path.isdir(wdir):
             continue
+        for ent in sorted(os.listdir(wdir)):
+            if ent.endswith(".git.bundle.lock"):
+                cache = RepoCache(os.path.join(wdir, ent[:-len(".bundle.lock")]), "")
+                try:
+                    with cache.lock():
+                        remove_bundle_lock(os.path.join(wdir, ent))
+                except OSError:
+                    continue
         for ent in sorted(os.listdir(wdir)):
             p = os.path.join(wdir, ent)
             if not ent.endswith(".git") or not os.path.isdir(p) or p in in_use:
@@ -189,6 +215,8 @@ def cleanup(data_dir: str, in_use: set[str], now: float, idle_days: int = 14) ->
                         try:
                             shutil.rmtree(p, ignore_errors=True)
                             if not os.path.exists(p):
+                                for lock_path in glob.glob(glob.escape(p) + "*.bundle.lock"):
+                                    remove_bundle_lock(lock_path)
                                 removed.append(p)
                         finally:
                             fcntl.flock(pin_fh, fcntl.LOCK_UN)

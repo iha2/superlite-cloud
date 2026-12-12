@@ -30,11 +30,11 @@ def _incoming_ref(task_id: str) -> str:
     return f"refs/runs/{task_id}/incoming"
 
 
-def snapshot_ref(task_id: str, sha: str) -> str:
+def artifact_ref(task_id: str, sha: str) -> str:
     return f"refs/artifacts/{task_id}/{sha}"
 
 
-def snapshot_base_ref(task_id: str) -> str:
+def artifact_base_ref(task_id: str) -> str:
     return f"refs/artifacts/{task_id}/base"
 
 

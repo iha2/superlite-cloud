@@ -95,8 +95,8 @@ def _gate(task, deps: Deps, cache, sb, branch: str, who: dict | None = None) -> 
         names_ = files.changed(cache, base, sha) if base else []
         try:
             # Keep each gate reachable even after the run resumes.
-            files._git(cache, ["update-ref", files.snapshot_ref(task.id, sha), sha])
-            base_ref = files.snapshot_base_ref(task.id)
+            files._git(cache, ["update-ref", files.artifact_ref(task.id, sha), sha])
+            base_ref = files.artifact_base_ref(task.id)
             if not files._has(cache, base_ref):
                 resolved = files._git(cache, ["rev-parse", "--verify", "-q",
                                               f"{task.base}^{{commit}}"], check=False)

@@ -55,6 +55,18 @@ const detail = {
   audit: [{ at: "2026-12-11T10:40:00Z", actor: "chris", action: "created workspace", target: "acme" }],
 };
 
+async function clickReady(name: RegExp | string, role: "button" | "tab" = "button", allowDisabled = false) {
+  const element = await screen.findByRole(role, { name });
+  await waitFor(() => {
+    expect(element.getAttribute("aria-busy")).not.toBe("true");
+    if (!allowDisabled) {
+      expect(element.getAttribute("aria-disabled")).not.toBe("true");
+      expect((element as HTMLButtonElement).disabled).toBe(false);
+    }
+  });
+  fireEvent.click(element);
+}
+
 afterEach(cleanup);
 beforeEach(() => {
   vi.clearAllMocks();
@@ -99,10 +111,10 @@ describe("operator console", () => {
     await screen.findByRole("link", { name: "acme" });
     fireEvent.change(screen.getByLabelText(/workspace name/i), { target: { value: "zeta" } });
     fireEvent.change(screen.getByLabelText(/admin email/i), { target: { value: "zed@zeta.io" } });
-    fireEvent.click(screen.getByRole("button", { name: "Create workspace" }));
+    await clickReady("Create workspace");
     expect(await screen.findByText(`${window.location.origin}/register?code=c0de`)).toBeTruthy();
     expect(o.createWorkspace).toHaveBeenCalledWith("zeta", "zed@zeta.io");
-    fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+    await clickReady("Copy");
     expect(writeText).toHaveBeenCalledWith(`${window.location.origin}/register?code=c0de`);
   });
 
@@ -113,9 +125,9 @@ describe("operator console", () => {
     render(wrap(<Operator />));
     await screen.findByRole("link", { name: "acme" });
     fireEvent.change(screen.getByLabelText(/grant operator to/i), { target: { value: "pat" } });
-    fireEvent.click(screen.getByRole("button", { name: "Grant" }));
+    await clickReady("Grant");
     await waitFor(() => expect(o.grant).toHaveBeenCalledWith("pat"));
-    fireEvent.click(await screen.findByRole("button", { name: "Revoke chris" }));
+    await clickReady("Revoke chris");
     await waitFor(() => expect(o.revoke).toHaveBeenCalledWith("chris"));
     expect(await screen.findByText("can't revoke the last operator")).toBeTruthy();
   });
@@ -142,11 +154,11 @@ describe("operator drill", () => {
     render(wrap(<Drill />));
     const input = await screen.findByLabelText(/invite handle/i) as HTMLInputElement;
     fireEvent.change(input, { target: { value: "sam" } });
-    fireEvent.click(screen.getByRole("button", { name: "Create invite" }));
+    await clickReady("Create invite");
     expect(await screen.findByText("invite denied")).toBeTruthy();
     expect(input.value).toBe("sam");
     expect(screen.queryByText(/undefined/)).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Create invite" }));
+    await clickReady("Create invite");
     expect(await screen.findByText(`${window.location.origin}/register?code=ok`)).toBeTruthy();
     expect(input.value).toBe("");
     expect(screen.queryByText("invite denied")).toBeNull();
@@ -157,7 +169,7 @@ describe("operator drill", () => {
       { id: "t_1", ref: "dana/duplicate", name: "duplicate", owner_handle: "dana", started_by: "dana", repo: "acme/web", status: "done", updated: new Date().toISOString() },
     ] });
     render(wrap(<Drill />));
-    fireEvent.click(await screen.findByRole("tab", { name: "Runs" }));
+    await clickReady("Runs", "tab");
     expect((await screen.findByRole("link", { name: "duplicate" })).getAttribute("href")).toBe("/operator/acme/runs/t_1");
   });
 
@@ -167,11 +179,11 @@ describe("operator drill", () => {
     render(wrap(<Drill />));
     expect(await screen.findByText("dana@acme.com")).toBeTruthy();
     expect(o.workspace).toHaveBeenCalledWith("acme");
-    fireEvent.click(screen.getByRole("button", { name: "Make admin lee" }));
+    await clickReady("Make admin lee");
     await waitFor(() => expect(o.setRole).toHaveBeenCalledWith("acme", "m_lee", "admin"));
-    fireEvent.click(screen.getByRole("button", { name: "Make member dana" }));
+    await clickReady("Make member dana");
     await waitFor(() => expect(o.setRole).toHaveBeenCalledWith("acme", "m_dana", "member"));
-    fireEvent.click(screen.getByRole("button", { name: "Lock lee" }));
+    await clickReady("Lock lee");
     await waitFor(() => expect(o.lock).toHaveBeenCalledWith("acme", "m_lee"));
     expect(screen.getByRole("tab", { name: "Runs" })).toBeTruthy();
   });
@@ -179,7 +191,7 @@ describe("operator drill", () => {
   it("drill_audit_tab_and_missing", async () => {
     render(wrap(<Drill />));
     await screen.findByText("dana@acme.com");
-    fireEvent.click(screen.getByRole("tab", { name: "Audit" }));
+    await clickReady("Audit", "tab");
     expect(await screen.findByText("created workspace")).toBeTruthy();
     cleanup();
     o.workspace.mockResolvedValue(null);
@@ -227,13 +239,13 @@ describe("delete and undo", () => {
     o.restoreWorkspace.mockResolvedValue({});
     render(wrap(<Operator />));
     await screen.findByRole("link", { name: "acme" });
-    fireEvent.click(screen.getByRole("button", { name: "Delete acme" }));
+    await clickReady("Delete acme");
     const off = (el: HTMLElement) => (el as HTMLButtonElement).disabled || el.getAttribute("aria-disabled") === "true";
     // The dialog is mounted before it is opened and its title and label follow the clicked row's name,
     // so wait for the labelled input (not just any "Delete" button) before touching anything.
     fireEvent.change(await screen.findByLabelText(/type acme to confirm/i), { target: { value: "acm" } });
     await waitFor(() => expect(off(screen.getByRole("button", { name: "Delete" }))).toBe(true));
-    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    await clickReady("Delete", "button", true);
     expect(o.deleteWorkspace).not.toHaveBeenCalled();
     fireEvent.change(await screen.findByLabelText(/type acme to confirm/i), { target: { value: "acme" } });
     o.workspaces.mockResolvedValue([
@@ -241,10 +253,10 @@ describe("delete and undo", () => {
       { ...wss[1], deleted_at: "2026-12-11T00:00:00Z", purge_at: "2027-01-10T00:00:00Z" },
     ]);
     await waitFor(() => expect(off(screen.getByRole("button", { name: "Delete" }))).toBe(false));
-    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    await clickReady("Delete");
     await waitFor(() => expect(o.deleteWorkspace).toHaveBeenCalledWith("acme", "acme"));
     expect(await screen.findByText("Deleted · purges 2027-01-10")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Undo delete acme" }));
+    await clickReady("Undo delete acme");
     await waitFor(() => expect(o.restoreWorkspace).toHaveBeenCalledWith("acme"));
   });
 
@@ -253,9 +265,9 @@ describe("delete and undo", () => {
     o.deleteWorkspace.mockResolvedValue({ error: "workspace has live runs" });
     render(wrap(<Operator />));
     await screen.findByRole("link", { name: "acme" });
-    fireEvent.click(screen.getByRole("button", { name: "Delete acme" }));
+    await clickReady("Delete acme");
     fireEvent.change(await screen.findByLabelText(/type acme to confirm/i), { target: { value: "acme" } });
-    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    await clickReady("Delete");
     expect(await screen.findByText("workspace has live runs")).toBeTruthy();
   });
 
@@ -268,10 +280,10 @@ describe("delete and undo", () => {
       members: [detail.members[0], { ...detail.members[1], locked: true }],
     });
     render(wrap(<Drill />));
-    fireEvent.click(await screen.findByRole("button", { name: "Unlock lee" }));
+    await clickReady("Unlock lee");
     await waitFor(() => expect(o.unlock).toHaveBeenCalledWith("acme", "m_lee"));
-    fireEvent.click(screen.getByRole("button", { name: "Remove lee" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Confirm remove" }));
+    await clickReady("Remove lee");
+    await clickReady("Confirm remove");
     await waitFor(() => expect(o.removeMember).toHaveBeenCalledWith("acme", "m_lee"));
     expect(screen.getByRole("button", { name: "Delete workspace" })).toBeTruthy();
   });

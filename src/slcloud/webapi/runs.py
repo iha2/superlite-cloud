@@ -121,20 +121,18 @@ def _artifact(store, task, cache=None) -> dict:
     if row is not None and row["sha"]:
         if row["edits"]:
             sha = row["edits"]["sha"]
-            return {"sha": sha, "ref": files.snapshot_ref(task.id, sha),
-                    "source_ref": files.edits_ref(task.id), "bundle": ""}
+            return {"sha": sha, "ref": files.artifact_ref(task.id, sha),
+                    "source_ref": files.edits_ref(task.id)}
         final_ref = files.final_ref(task.id)
         has_final = cache is not None and files._has(cache, final_ref)
         source_ref = final_ref if task.status == "done" or has_final else files.gate_ref(task.id)
-        return {"sha": row["sha"], "ref": files.snapshot_ref(task.id, row["sha"]),
-                "source_ref": source_ref,
-                "bundle": ""}
+        return {"sha": row["sha"], "ref": files.artifact_ref(task.id, row["sha"]),
+                "source_ref": source_ref}
     res = task.result if isinstance(task.result, dict) else {}
     if task.status == "done" and isinstance(res.get("sha"), str) and res["sha"]:
         sha = res["sha"]
-        return {"sha": sha, "ref": files.snapshot_ref(task.id, sha),
-                "source_ref": files.final_ref(task.id),
-                "bundle": ""}
+        return {"sha": sha, "ref": files.artifact_ref(task.id, sha),
+                "source_ref": files.final_ref(task.id)}
     raise NotFound("files not ready")
 
 
@@ -142,7 +140,7 @@ def _base(cache, task, sha: str) -> str:
     p = files._git(cache, ["merge-base", sha, task.base], check=False)
     if p.returncode == 0 and p.stdout.strip():
         return p.stdout.strip()
-    base_ref = files.snapshot_base_ref(task.id)
+    base_ref = files.artifact_base_ref(task.id)
     p = files._git(cache, ["merge-base", sha, base_ref], check=False)
     return p.stdout.strip() if p.returncode == 0 and p.stdout.strip() else task.base
 
@@ -297,13 +295,32 @@ def _reusable_bundle(cache, path: str, task_id: str, sha: str) -> bool:
 
 
 @contextmanager
-def _bundle_lock(cache, task_id):
-    with open(cache.path + "." + task_id + ".bundle.lock", "a+") as fh:
-        fcntl.flock(fh, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fh, fcntl.LOCK_UN)
+def _bundle_lock(cache, task_id, store):
+    path = cache.path + "." + task_id + ".bundle.lock"
+    while True:
+        with open(path, "a+") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            with cache.lock():
+                try:
+                    current = os.path.samestat(os.fstat(fh.fileno()), os.stat(path))
+                except FileNotFoundError:
+                    current = False
+            if not current:
+                fcntl.flock(fh, fcntl.LOCK_UN)
+                continue
+            try:
+                yield
+            finally:
+                with cache.lock():
+                    if (store is not None and hasattr(store, "query")
+                            and not store.query("SELECT 1 FROM tasks WHERE id=?", (task_id,))):
+                        try:
+                            if os.path.samestat(os.fstat(fh.fileno()), os.stat(path)):
+                                os.unlink(path)
+                        except FileNotFoundError:
+                            pass
+                fcntl.flock(fh, fcntl.LOCK_UN)
+            return
 
 
 def _make_bundle(cache, task_id: str, out: str, ref: str, store=None, sha: str | None = None,
@@ -312,7 +329,7 @@ def _make_bundle(cache, task_id: str, out: str, ref: str, store=None, sha: str |
     bundle_dir = os.path.dirname(out)
     os.makedirs(bundle_dir, exist_ok=True)
     temp_ref = f"refs/bundle-build/{task_id}/{uuid.uuid4().hex}"
-    with cache.pin(), _bundle_lock(cache, task_id):
+    with cache.pin(), _bundle_lock(cache, task_id, store):
         with cache.lock():
             def capture():
                 if (store is not None and hasattr(store, "query")

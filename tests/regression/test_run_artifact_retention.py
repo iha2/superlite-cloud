@@ -106,7 +106,8 @@ def test_cancelled_waiting_run_uses_retained_gate_ref(monkeypatch):
     })
     task = SimpleNamespace(id="t_wait", status="cancelled", result=None)
 
-    assert web_runs._artifact(object(), task)["ref"] == files.snapshot_ref(task.id, "a" * 40)
+    assert web_runs._artifact(object(), task)["ref"] == files.artifact_ref(task.id, "a" * 40)
+    assert "bundle" not in web_runs._artifact(object(), task)
 
 
 def test_failed_after_handback_prefers_existing_final_ref(monkeypatch):
@@ -117,7 +118,7 @@ def test_failed_after_handback_prefers_existing_final_ref(monkeypatch):
     })
     monkeypatch.setattr(web_runs.files, "_has", lambda _cache, ref: ref == files.final_ref(task.id))
 
-    assert web_runs._artifact(object(), task, cache)["ref"] == files.snapshot_ref(task.id, "c" * 40)
+    assert web_runs._artifact(object(), task, cache)["ref"] == files.artifact_ref(task.id, "c" * 40)
 
 
 def test_bundle_generation_runs_off_event_loop_thread(monkeypatch, tmp_path):
@@ -152,7 +153,7 @@ def test_bundle_generation_runs_off_event_loop_thread(monkeypatch, tmp_path):
     response = asyncio.run(web_runs.run_bundle(request, "bundle"))
 
     assert thread_ids and thread_ids[0] != loop_thread
-    assert cache.lock_count == 3
+    assert cache.lock_count == 5
     assert response.media_type == "application/octet-stream"
     asyncio.run(response.background())
 
@@ -343,12 +344,12 @@ def test_gate_recorded_when_artifact_ref_fails(store_env, monkeypatch, tmp_path,
     cache, sha, _ = _seed_cached_commit(tmp_path, data_dir, task, store)
     original = files._git
 
-    def fail_snapshot_ref(cache_arg, args, **kwargs):
-        if args[:2] == ["update-ref", files.snapshot_ref(task.id, sha)]:
+    def fail_artifact_ref(cache_arg, args, **kwargs):
+        if args[:2] == ["update-ref", files.artifact_ref(task.id, sha)]:
             raise OSError("disk")
         return original(cache_arg, args, **kwargs)
 
-    monkeypatch.setattr(files, "_git", fail_snapshot_ref)
+    monkeypatch.setattr(files, "_git", fail_artifact_ref)
     deps = SimpleNamespace(settings=SimpleNamespace(data_dir=data_dir),
                            engine=SimpleNamespace(store=store, add_live_event=lambda *a: None))
     sb = SimpleNamespace(run_dir=str(tmp_path / "checkout"), sh=lambda *a: None)
@@ -372,8 +373,21 @@ def test_cache_eviction_waits_for_shared_operation_pin(tmp_path):
     with cache.pin():
         assert repocache.cleanup(str(tmp_path), set(), now) == []
         assert os.path.isdir(cache.path)
+    for suffix in (".bundle.lock", ".t_one.bundle.lock", ".t_two.bundle.lock"):
+        open(cache.path + suffix, "w").close()
     assert repocache.cleanup(str(tmp_path), set(), now) == [cache.path]
     assert not os.path.exists(cache.path)
+    assert not any(os.path.exists(cache.path + suffix)
+                   for suffix in (".bundle.lock", ".t_one.bundle.lock", ".t_two.bundle.lock"))
+
+
+def test_cleanup_removes_orphaned_legacy_bundle_lock(tmp_path):
+    cache = repocache.cache_for(str(tmp_path), "w", REPO)
+    os.makedirs(os.path.dirname(cache.path))
+    legacy = cache.path + ".bundle.lock"
+    open(legacy, "w").close()
+    assert repocache.cleanup(str(tmp_path), {cache.path}, time.time()) == []
+    assert not os.path.exists(legacy)
 
 
 def test_bundle_writer_uses_immutable_ref_and_cannot_publish_after_delete(
@@ -400,13 +414,17 @@ def test_bundle_writer_uses_immutable_ref_and_cannot_publish_after_delete(
     )
     writer.start()
     assert bundled.wait(2)
+    lock_path = cache.path + "." + task.id + ".bundle.lock"
+    assert os.path.exists(lock_path)
     runviews.delete_run(store, who, task.id, data_dir)
+    assert os.path.exists(lock_path)
     resume.set()
     writer.join(3)
 
     assert not writer.is_alive()
     assert failure and isinstance(failure[0], NotFound)
     assert not os.path.exists(out)
+    assert not os.path.exists(lock_path)
     refs = subprocess.run(["git", "-C", cache.path, "for-each-ref", "--format=%(refname)",
                            f"refs/bundle-build/{task.id}/"], capture_output=True, text=True)
     assert refs.returncode == 0 and not refs.stdout.strip()
@@ -525,12 +543,17 @@ def test_delete_run_removes_bundles_and_all_run_refs(store_env, monkeypatch, tmp
     cache = _cache_stub(tmp_path)
     monkeypatch.setattr(runviews.repocache, "cache_for", lambda *args: cache)
     _seed_run_bundles(data_dir, task.id)
+    lock_path = cache.path + "." + task.id + ".bundle.lock"
+    legacy_lock = cache.path + ".bundle.lock"
+    for path in (lock_path, legacy_lock):
+        open(path, "w").close()
 
     runviews.delete_run(store, who, task.name, data_dir)
 
     assert {files.gate_ref(task.id), files.edits_ref(task.id), files._incoming_ref(task.id),
             files.final_ref(task.id), f"refs/published/{task.id}"} <= set(cache.dropped)
     assert sorted(os.listdir(os.path.join(data_dir, "bundles"))) == ["other.bundle"]
+    assert not os.path.exists(lock_path) and not os.path.exists(legacy_lock)
 
 
 def test_delete_run_io_failure_keeps_row_for_retry(store_env, monkeypatch, tmp_path):
