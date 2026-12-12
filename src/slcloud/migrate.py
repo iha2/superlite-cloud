@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import time
@@ -44,6 +45,7 @@ COLUMNS = [
     ("webhooks", "last_at", "TEXT"),
 ]
 OLD_COLUMNS = [("tasks", "orchestrator", "TEXT"), ("tasks", "waiting_on", "TEXT")]
+PENDING_MOVES = "cache_moves.pending"  # meta key: raw-URL caches still to carry to their canonical path
 
 
 def has_column(store: Store, table: str, col: str) -> bool:
@@ -122,6 +124,9 @@ def apply(store: Store, data_dir: str, version: str, *, schema: str = "") -> lis
             moves: list[tuple[str, str, str]] = []
             if backfill_repo:
                 moves = _canonical_repos(store) if has_column(store, "tasks", "repo") else []
+                if moves:  # recorded in the same commit as the rewrite; cleared only once each move succeeds
+                    had = pending_cache_moves(store)
+                    _set_pending(store, had + [m for m in moves if m not in had])
                 db.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('backfill.repo_canonical','done')")
                 if moves:
                     done.append("backfill.repo_canonical")
@@ -131,13 +136,51 @@ def apply(store: Store, data_dir: str, version: str, *, schema: str = "") -> lis
                 if listed:
                     done.append("backfill.repos")
             db.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('version',?)", (version,))
+            retry = bool(data_dir) and bool(pending_cache_moves(store))
             db.commit()
         except BaseException:
             db.rollback()
             raise
-    if moves and data_dir:
-        _move_caches(data_dir, moves)
+    if retry:
+        retry_cache_moves(store, data_dir)  # every start, until each move has succeeded
     return done
+
+
+def pending_cache_moves(store: Store) -> list[tuple[str, str, str]]:
+    """(workspace, raw, canonical) per raw-URL cache not yet carried to its canonical path."""
+    try:
+        v = _meta(store, PENDING_MOVES)
+        return [tuple(m) for m in json.loads(v)] if v else []
+    except (ValueError, TypeError, sqlite3.Error):
+        return []
+
+
+def _set_pending(store: Store, moves: list[tuple[str, str, str]]) -> None:
+    if moves:
+        store._db.execute("INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)", (PENDING_MOVES, json.dumps(moves)))
+    else:
+        store._db.execute("DELETE FROM meta WHERE k=?", (PENDING_MOVES,))
+
+
+def retry_cache_moves(store: Store, data_dir: str) -> list[tuple[str, str, str]]:
+    """Try each pending cache move; forget the ones that succeeded. Returns the moves still pending
+    (their old caches must not be evicted)."""
+    pending = pending_cache_moves(store)
+    if not pending or not data_dir:
+        return pending
+    ok = _move_caches(data_dir, pending)
+    if ok:
+        with store._lock:
+            db = store._db
+            db.commit()
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                _set_pending(store, [m for m in pending_cache_moves(store) if m not in ok])
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+    return [m for m in pending if m not in ok]
 
 
 def _canonical_repos(store: Store) -> list[tuple[str, str, str]]:
@@ -191,26 +234,29 @@ def _list_task_repos(store: Store) -> int:
     return n
 
 
-def _move_caches(data_dir: str, moves: list[tuple[str, str, str]]) -> None:
+def _move_caches(data_dir: str, moves: list[tuple[str, str, str]]) -> list[tuple[str, str, str]]:
     """Carry each raw-URL repo cache over to its canonical path, so the runs' refs (gate, base pin,
-    final, published) stay reachable: rename it, or copy its run refs when both caches exist.
-    Best effort: the old cache is left to the idle cleanup."""
+    final, published) stay reachable: rename it, or copy its run refs when both caches exist (the
+    old cache is then left to the idle cleanup). Returns the moves that succeeded; a failed one
+    stays pending and is retried."""
     from . import repocache
-    for ws, raw, canon in moves:
+    ok = []
+    for move in moves:
+        ws, raw, canon = move
         old = repocache.RepoCache(repocache.cache_path(data_dir, ws, raw), raw)
         new = repocache.RepoCache(repocache.cache_path(data_dir, ws, canon), canon)
         try:
-            if not os.path.isdir(old.path):
-                continue
-            with old.lock(), new.lock():
-                if not os.path.isdir(old.path):
-                    continue
-                if not os.path.exists(new.path):
-                    os.rename(old.path, new.path)
-                    repocache._git(["-C", new.path, "remote", "set-url", "origin", canon], check=False)
-                    continue
-                repocache._git(["-C", new.path, "fetch", "-q", "--no-tags", old.path,
-                                *(f"+refs/{ns}/*:refs/{ns}/*" for ns in ("runs", "artifacts", "final", "published"))],
-                               check=False)
+            if os.path.isdir(old.path):
+                with old.lock(), new.lock():
+                    if os.path.isdir(old.path):
+                        if not os.path.exists(new.path):
+                            os.rename(old.path, new.path)
+                            repocache._git(["-C", new.path, "remote", "set-url", "origin", canon], check=False)
+                        else:
+                            repocache._git(["-C", new.path, "fetch", "-q", "--no-tags", old.path,
+                                            *(f"+refs/{ns}/*:refs/{ns}/*"
+                                              for ns in ("runs", "artifacts", "final", "published"))])
         except (OSError, RuntimeError):
             continue
+        ok.append(move)
+    return ok

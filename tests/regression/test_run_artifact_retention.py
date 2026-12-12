@@ -39,6 +39,8 @@ def test_worker_cleanup_retains_cache_for_existing_runs(monkeypatch, tmp_path):
     monkeypatch.setattr(repocache, "cleanup",
                         lambda data_dir, in_use, now: seen.update(data_dir=data_dir, in_use=in_use, now=now))
 
+    monkeypatch.setattr(migrate, "retry_cache_moves", lambda *a, **k: [])
+
     from slcloud import worker
     worker._cleanup(deps)
 

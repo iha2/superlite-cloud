@@ -232,7 +232,9 @@ def remove(store: Store, member_id: str, by: str) -> None:
             db.execute("DELETE FROM invites WHERE member=?", (member_id,))
             if _has_col(store, "run_shares", "member"):
                 db.execute("DELETE FROM run_shares WHERE member=?", (member_id,))
-            db.execute("UPDATE members SET password=NULL, locked=1, removed=1 WHERE id=?", (member_id,))
+            # email=NULL frees the UNIQUE address for a re-invite; the handle stays, so history still names them
+            db.execute("UPDATE members SET password=NULL, email=NULL, locked=1, removed=1 WHERE id=?",
+                       (member_id,))
             db.commit()
         except BaseException:
             db.rollback()

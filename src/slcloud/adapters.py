@@ -84,6 +84,10 @@ class AgentAdapter:
     supports_resume = False
     env: dict[str, str] = {}  # fixed, non-secret env the agent needs in its sandbox
 
+    def key_env_for(self, key: str) -> str:
+        """The env var the agent reads this key from."""
+        return self.key_env
+
     def command(self, prompt: str, resume: str | None) -> list[str]:
         if resume and not self.supports_resume:
             raise ValueError(f"{self.name} does not support resume")
@@ -101,6 +105,11 @@ class ClaudeAdapter(AgentAdapter):
     # The sandbox runs as root; Claude allows bypassPermissions as root only with IS_SANDBOX=1.
     # Headless runs cannot /compact, so superlite's compact nudge is off.
     env = {"IS_SANDBOX": "1", "SUPERLITE_NO_AUTOCOMPACT": "1"}
+
+    def key_env_for(self, key):
+        # A Claude `setup-token` (sk-ant-oat...) is an OAuth token: Claude Code refuses it as an API key.
+        from .keytest import OAUTH_PREFIX
+        return "CLAUDE_CODE_OAUTH_TOKEN" if key.startswith(OAUTH_PREFIX) else self.key_env
 
     def _command(self, prompt, resume):
         # No --bare: superlite needs its hooks and the Skill and Task tools. The cloned repo is untrusted,

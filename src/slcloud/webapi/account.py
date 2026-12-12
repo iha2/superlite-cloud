@@ -229,6 +229,7 @@ async def member_role(request: Request, member_id: str):
     who = need_admin(request)
     store = deps_of(request)["store"]
     _target(store, who, member_id)
+    _not_operator(store, who, member_id)
     role = _s(await _body(request), "role")
     if role not in members.ROLES:
         raise ApiError(400, "role must be admin or member")

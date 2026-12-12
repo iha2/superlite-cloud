@@ -129,7 +129,9 @@ def query(store: Store, who: Principal, frm: str | None, to: str | None, group_b
     rows = store.query("SELECT rowid AS rid, * FROM run_metrics WHERE " + " AND ".join(where) + " ORDER BY rowid",
                        tuple(args))
     handles = _handles(store)
+    gone = {m["id"] for m in store.query("SELECT id FROM members WHERE COALESCE(removed,0)=1")}
     for r in rows:
+        r["_removed"] = r["started_by"] in gone
         r["started_by"] = handles.get(r["started_by"], r["started_by"])
         r["owner"] = handles.get(r["owner"], r["owner"])
 
@@ -149,6 +151,8 @@ def query(store: Store, who: Principal, frm: str | None, to: str | None, group_b
                            "tokens_in": sum(r["tokens_in"] or 0 for r in b),
                            "tokens_out": sum(r["tokens_out"] or 0 for r in b),
                            "pushed": sum(1 for r in b if r["pushed"])})
+            if group_by == "person":
+                groups[-1]["removed"] = any(r["_removed"] for r in b)
         return _csv(GROUP_FIELDS, groups if csv_all else groups[:limit]) if fmt == "csv" else {"groups": groups}
 
     page = rows if csv_all else rows[:limit]

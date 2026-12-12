@@ -73,10 +73,10 @@ def test_group_by_allowlist(st):
     g = analytics.query(st, PAT, "2026-12-01", "2026-12-11", "person")["groups"]
     assert g == [{"key": "chris", "runs": 2, "done": 1, "failed": 1, "cancelled": 0, "done_rate": 0.5,
                   "total_min": 15.0, "human_wait_min": 0, "cost_usd": 0.5, "tokens_in": 150, "tokens_out": 15,
-                  "pushed": 2},
+                  "pushed": 2, "removed": False},
                  {"key": "pat", "runs": 1, "done": 1, "failed": 0, "cancelled": 0, "done_rate": 1.0,
                   "total_min": 20.0, "human_wait_min": 0, "cost_usd": 1.0, "tokens_in": 200, "tokens_out": 20,
-                  "pushed": 1}]
+                  "pushed": 1, "removed": False}]
     assert [x["key"] for x in analytics.query(st, PAT, None, None, "week")["groups"]] == ["2026-11-30", "2026-12-07"]
     assert [x["key"] for x in analytics.query(st, PAT, "2026-12-02", "2026-12-02", "day")["groups"]] == ["2026-12-02"]
 
@@ -109,3 +109,9 @@ def test_since_cursor(st):
     st.exec("INSERT INTO run_metrics(task,workspace,started_by,outcome,created,ended) VALUES('t5','w1','m_c','done','2026-12-09','2026-12-09')")
     assert ids(analytics.query(st, CHRIS, None, None, None, since="4")) == ["t5"]
     assert analytics.query(st, CHRIS, None, None, None, since="5")["rows"] == []
+
+
+def test_person_groups_flag_removed_members(st):
+    st.exec("UPDATE members SET removed=1, locked=1, email=NULL WHERE id='m_c'")
+    g = {x["key"]: x for x in analytics.query(st, PAT, None, None, "person")["groups"]}
+    assert g["chris"]["removed"] is True and g["pat"]["removed"] is False

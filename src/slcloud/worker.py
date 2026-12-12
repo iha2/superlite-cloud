@@ -383,7 +383,7 @@ def _run_task(task, deps: Deps, run_dir: str, box: dict | None = None):
         except Rejected as e:
             return _fail(task, deps, str(e))
         cache = repocache.cache_for(st.data_dir, task.ws, task.repo)
-        sb = _Sandbox(task, deps, run_dir, cache, {**adapter.env, adapter.key_env: key})
+        sb = _Sandbox(task, deps, run_dir, cache, {**adapter.env, adapter.key_env_for(key): key})
         if not task.base or task.base.startswith("-") or any(c.isspace() or ord(c) < 32 for c in task.base):
             return _fail(task, deps, "invalid base")  # never let a base act as a git option
         state = {"name": task.name}
@@ -534,6 +534,11 @@ def _cleanup(deps: Deps) -> None:
         now = deps.clock()
         in_use = {repocache.cache_for(st.data_dir, row["workspace"], row["repo"]).path
                   for row in rows}
+        # A raw-URL cache not yet carried to its canonical path still holds those runs' refs: retry the
+        # move, and never evict one that is still pending.
+        from slcloud import migrate
+        in_use |= {repocache.cache_path(st.data_dir, ws, raw)
+                   for ws, raw, _ in migrate.retry_cache_moves(eng.store, st.data_dir)}
         repocache.cleanup(st.data_dir, in_use, now)
     except Exception:  # noqa: BLE001 - housekeeping only
         pass

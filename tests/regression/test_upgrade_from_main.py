@@ -246,3 +246,60 @@ def test_worker_queued_no_email_fails_then_waiting_resumes_to_done(up, worker_en
     shown = subprocess.run(["git", "-C", worker_env.origin, "show", f"{r.result['branch']}:out.txt"],
                            capture_output=True, text=True).stdout
     assert shown.split() == ["approve"]  # the agent got the answer, not the original prompt again
+
+
+def _old_cache(path):
+    """A raw-URL cache main left behind, holding one run ref."""
+    git("init", "-q", "--bare", "-b", "main", path)
+    seed = path + ".seed"
+    git("init", "-q", "-b", "main", seed)
+    Path(seed, "a.txt").write_text("a\n")
+    git("add", "-A", cwd=seed)
+    git("commit", "-q", "-m", "init", cwd=seed)
+    git("push", "-q", path, "main:refs/runs/t1/final", cwd=seed)
+    shutil.rmtree(seed)
+
+
+def _has_ref(path, ref):
+    return subprocess.run(["git", "-C", path, "rev-parse", "-q", "--verify", ref],
+                          capture_output=True).returncode == 0
+
+
+def test_failed_cache_move_is_retried_and_never_evicted(tmp_path, monkeypatch):
+    """F-R7-2: the canonical backfill commits before the cache move; a failed move used to be dropped,
+    so the runs lost their refs and the raw-URL cache was evicted after 14 idle days."""
+    data = tmp_path / "data"
+    data.mkdir()
+    db = str(data / "slcloud.db")
+    shutil.copy(FIX / "slcloud.db", db)
+    raw, canon = "https://github.com/acme/web.git", WEB
+    old = repocache.cache_path(str(data), ACME, raw)
+    new = repocache.cache_path(str(data), ACME, canon)
+    os.makedirs(os.path.dirname(old))
+    _old_cache(old)
+
+    real_rename = os.rename
+
+    def boom(a, b, *k, **kw):
+        if str(a) == old:
+            raise OSError("disk busy")
+        return real_rename(a, b, *k, **kw)
+
+    monkeypatch.setattr(os, "rename", boom)
+    store = Store(db)
+    assert _raw(db, "SELECT v FROM meta WHERE k='backfill.repo_canonical'") == [{"v": "done"}]
+    assert os.path.isdir(old) and not os.path.exists(new)
+    assert (ACME, raw, canon) in migrate.pending_cache_moves(store)
+
+    # idle cleanup a month later keeps the un-moved cache: runs still reference its repo
+    later = time.time() + 30 * 86400
+    deps = SimpleNamespace(settings=SimpleNamespace(data_dir=str(data)), engine=SimpleNamespace(store=store),
+                           clock=lambda: later)
+    worker._cleanup(deps)
+    assert os.path.isdir(old) and _has_ref(old, "refs/runs/t1/final")
+    store._db.close()
+
+    monkeypatch.setattr(os, "rename", real_rename)
+    store = Store(db)  # restart: the move is retried
+    assert not os.path.exists(old) and _has_ref(new, "refs/runs/t1/final")
+    assert migrate.pending_cache_moves(store) == []
