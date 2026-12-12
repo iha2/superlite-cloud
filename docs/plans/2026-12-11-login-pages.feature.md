@@ -89,6 +89,19 @@ Web UI only. The backend, the API and the routes stay as they are.
   - **Narrow screens (under about 900px):** the brand panel hides and the form fills the screen.
   - **Honesty:** no customer logos, testimonials or invented numbers. The agent-name chips are the only social-proof row.
   - **SSO:** no "Sign in with Google/GitHub" buttons, because the backend has no SSO.
+- **Decided (try-out round 2):** `/register` becomes a full marketing landing page in the style of the Atlas sign-up page, top to bottom:
+  1. A top nav with the logo and a "Sign in" link.
+  2. The gradient hero. On the left: the h1 "Join your team on Superlite Cloud", the lead line and benefit checks. On the right: the sign-up form card (`#create-account`).
+  3. "How it works" in 3 steps.
+  4. A 6-feature grid, using only facts from the README.
+  5. The live-run showcase and a "Works with" agents strip.
+  6. A closing call-to-action band that links to the form, then the footer.
+- **Decided (try-out round 2):** the imagery pays homage to lightness and orchestration. A new illustration, `public/brand/orchestration.svg`, shows:
+  - A luminous feather made of neurons (the logo motif) as the conductor.
+  - Four glowing agent orbs around it, joined by fine curved threads of light that converge into a single branch line.
+  - Floating particles, and an airy, light-filled gradient.
+  - It is used in the sign-in brand panel and the register hero, and `auth-hero.svg` gets lighter.
+- **Decided (try-out round 2):** the sign-in split screen stays. Fixes: the logo is a fixed 36px, the form column is centred horizontally and vertically in its panel, and the brand panel content is centred in the aside.
 - **Ruling:** the split grid, the background image and the breakpoint need one CSS module (`AuthLayout.module.css`), which uses only `var(--*)` tokens. AppShell already sets this precedent (`AppShell.module.css`).
 - **Decided:** there is no "confirm password" field. A second label matching `/password/i` would break `getByLabelText` in the existing tests.
 - **Decided:** the register hint reads "Use 12 or more characters", not "at least 12 characters". The same text in the hint and the error would make `getByText(/at least 12 characters/)` match twice.
