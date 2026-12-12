@@ -15,8 +15,9 @@ import time
 from datetime import datetime, timezone
 
 from fastapi import FastAPI
+from starlette.concurrency import run_in_threadpool
 
-from . import accounts, auth, members, setup, webapi, webproxy
+from . import accounts, auth, files, members, setup, webapi, webproxy
 from .api import create_app
 from .config import Settings
 from .engine import Engine
@@ -86,6 +87,7 @@ def build(settings: Settings, runner=None) -> _Front:
     @contextlib.asynccontextmanager
     async def lifespan(_app):
         log.warning("master key is not in backups: store SLCLOUD_MASTER_KEY somewhere safe")
+        await run_in_threadpool(files.sweep_bundle_build_refs, settings.data_dir)
         async with mcp.session_manager.run():
             yield
 

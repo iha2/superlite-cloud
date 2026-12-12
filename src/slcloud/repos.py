@@ -25,6 +25,10 @@ _HTTPS = re.compile(r"^https://[A-Za-z0-9.-]+(:\d+)?/[^\s\x00-\x1f]+$")
 _SCP = re.compile(r"^git@[A-Za-z0-9.-]+:[^\s\x00-\x1f:][^\s\x00-\x1f]*$")
 
 
+class _InvalidProxyConfiguration(Exception):
+    pass
+
+
 def canonical(url: str) -> str:
     """The stored form: trimmed, no trailing slashes, no .git suffix. Raises Rejected (400) if not allowed."""
     if not isinstance(url, str):
@@ -147,19 +151,23 @@ def _configured_https_proxy(host: str, port: int = 443) -> tuple[str, str, int, 
     value = proxies.get("https") or proxies.get("all")
     if not value:
         return None
-    parsed = urlsplit(value if "://" in value else f"http://{value}")
     try:
-        proxy_port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        parsed = urlsplit(value if "://" in value else f"http://{value}")
+        proxy_port = parsed.port
+        proxy_host = parsed.hostname
     except ValueError:
-        raise OSError("invalid HTTPS proxy configuration") from None
-    if (parsed.scheme.lower() not in ("http", "https") or not parsed.hostname or not 1 <= proxy_port <= 65535
+        raise _InvalidProxyConfiguration from None
+    if proxy_port is None:
+        proxy_port = 443 if parsed.scheme.lower() == "https" else 80
+    if (any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in value)
+            or parsed.scheme.lower() not in ("http", "https") or not proxy_host or not 1 <= proxy_port <= 65535
             or parsed.path not in ("", "/") or parsed.query or parsed.fragment):
-        raise OSError("invalid HTTPS proxy configuration")
+        raise _InvalidProxyConfiguration
     auth = None
     if parsed.username is not None:
         credentials = f"{unquote(parsed.username)}:{unquote(parsed.password or '')}".encode()
         auth = "Basic " + base64.b64encode(credentials).decode("ascii")
-    return parsed.scheme.lower(), parsed.hostname, proxy_port, auth
+    return parsed.scheme.lower(), proxy_host, proxy_port, auth
 
 
 @contextmanager
@@ -187,30 +195,36 @@ def _https_proxy(host: str, port: int, addresses: list[tuple[int, tuple]],
                     return
                 if upstream_proxy:
                     scheme, proxy_host, proxy_port, auth = upstream_proxy
-                    upstream = socket.create_connection((proxy_host, proxy_port), timeout=10)
-                    if scheme == "https":
-                        context = ssl.create_default_context()
-                        context.minimum_version = ssl.TLSVersion.TLSv1_2
-                        upstream = context.wrap_socket(upstream, server_hostname=proxy_host)
-                    ip = addresses[0][1][0]
-                    connect_target = f"[{ip}]:{port}" if ":" in ip else f"{ip}:{port}"
-                    lines = [f"CONNECT {connect_target} HTTP/1.1", f"Host: {connect_target}"]
-                    if auth:
-                        lines.append(f"Proxy-Authorization: {auth}")
-                    upstream.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("ascii"))
-                    response = b""
-                    while b"\r\n\r\n" not in response and len(response) < 16384:
-                        chunk = upstream.recv(4096)
-                        if not chunk:
-                            return
-                        response += chunk
-                    if b"\r\n\r\n" not in response or response.index(b"\r\n\r\n") + 4 > 16384:
-                        return
-                    response_header, proxy_remainder = response.split(b"\r\n\r\n", 1)
-                    if not re.fullmatch(rb"HTTP/1\.[01] 200(?: [^\r\n]*)?",
-                                        response_header.split(b"\r\n", 1)[0]):
-                        return
-                    upstream_remainder = proxy_remainder
+                    for _, address in addresses:
+                        try:
+                            upstream = socket.create_connection((proxy_host, proxy_port), timeout=10)
+                            if scheme == "https":
+                                context = ssl.create_default_context()
+                                context.minimum_version = ssl.TLSVersion.TLSv1_2
+                                upstream = context.wrap_socket(upstream, server_hostname=proxy_host)
+                            ip = address[0]
+                            connect_target = f"[{ip}]:{port}" if ":" in ip else f"{ip}:{port}"
+                            lines = [f"CONNECT {connect_target} HTTP/1.1", f"Host: {connect_target}"]
+                            if auth:
+                                lines.append(f"Proxy-Authorization: {auth}")
+                            upstream.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("ascii"))
+                            response = b""
+                            while b"\r\n\r\n" not in response and len(response) < 16384:
+                                chunk = upstream.recv(4096)
+                                if not chunk:
+                                    break
+                                response += chunk
+                            if b"\r\n\r\n" in response and response.index(b"\r\n\r\n") + 4 <= 16384:
+                                response_header, proxy_remainder = response.split(b"\r\n\r\n", 1)
+                                if re.fullmatch(rb"HTTP/1\.[01] 200(?: [^\r\n]*)?",
+                                                response_header.split(b"\r\n", 1)[0]):
+                                    upstream_remainder = proxy_remainder
+                                    break
+                        except (OSError, ValueError):
+                            pass
+                        if upstream is not None:
+                            upstream.close()
+                            upstream = None
                 else:
                     upstream_remainder = b""
                     for family, address in addresses:
@@ -301,6 +315,9 @@ def check(url: str) -> dict:
         return out
     except socket.gaierror:
         out["error"] = "cannot resolve repository host"
+        return out
+    except _InvalidProxyConfiguration:
+        out["error"] = "invalid HTTPS proxy configuration"
         return out
     except OSError:
         out["error"] = "git is not available"

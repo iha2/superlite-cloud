@@ -3,6 +3,8 @@ import os
 import re
 import subprocess
 import tempfile
+import fcntl
+from contextlib import contextmanager
 
 from slcloud.errors import NotFound
 
@@ -47,6 +49,87 @@ def snapshot_path(data_dir: str, task_id: str, sha: str) -> str:
     return os.path.join(data_dir, "bundles", f"{task_id}.{sha}.bundle")
 
 
+def _snapshot_base_path(data_dir: str, workspace: str, sha: str) -> str:
+    if os.path.basename(workspace) != workspace or workspace in ("", ".", ".."):
+        raise ValueError("invalid workspace")
+    if not re.fullmatch(r"[0-9a-f]{40,64}", sha):
+        raise ValueError("invalid base commit")
+    return os.path.join(data_dir, "bundles", ".bases", workspace, f"{sha}.bundle")
+
+
+def _cache_workspace(cache) -> str:
+    return os.path.basename(os.path.dirname(cache.path))
+
+
+@contextmanager
+def _snapshot_base_lock(data_dir: str, workspace: str, exclusive: bool = False):
+    _snapshot_base_path(data_dir, workspace, "0" * 40)
+    locks = os.path.join(data_dir, "bundles", ".bases", ".locks")
+    os.makedirs(locks, exist_ok=True)
+    with open(os.path.join(locks, workspace + ".lock"), "a+") as fh:
+        try:
+            fcntl.flock(fh, (fcntl.LOCK_EX | fcntl.LOCK_NB) if exclusive else fcntl.LOCK_SH)
+        except BlockingIOError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def gc_snapshot_bases(data_dir: str) -> None:
+    """Remove shared bases no completed snapshot references, serialized with writers/readers."""
+    bundle_dir = os.path.join(data_dir, "bundles")
+    root = os.path.join(bundle_dir, ".bases")
+    if not os.path.isdir(root):
+        return
+    for workspace in os.listdir(root):
+        directory = os.path.join(root, workspace)
+        if workspace.startswith(".") or not os.path.isdir(directory):
+            continue
+        with _snapshot_base_lock(data_dir, workspace, exclusive=True) as acquired:
+            if not acquired:
+                continue
+            needed = set()
+            # A failed scan must leave all bases in place.
+            with os.scandir(bundle_dir) as entries:
+                for entry in entries:
+                    if not entry.name.endswith(".bundle.base"):
+                        continue
+                    if not os.path.isfile(entry.path[:-5]):
+                        continue
+                    with open(entry.path, encoding="ascii") as fh:
+                        parts = fh.read(512).split()
+                    if len(parts) == 1:  # Older sidecars did not record the workspace.
+                        needed.add(parts[0])
+                    elif len(parts) == 2:
+                        if parts[0] == workspace:
+                            needed.add(parts[1])
+                    else:
+                        raise ValueError("invalid snapshot base metadata")
+            for name in os.listdir(directory):
+                if name.endswith(".bundle") and name[:-7] not in needed:
+                    os.unlink(os.path.join(directory, name))
+            try:
+                os.rmdir(directory)
+            except OSError:
+                pass
+
+
+def _bundle_prerequisites(bundle: str) -> list[str]:
+    with open(bundle, "rb") as fh:
+        if not fh.readline().startswith(b"# v"):
+            return []
+        prerequisites = []
+        for line in fh:
+            if line == b"\n":
+                break
+            if line.startswith(b"-"):
+                prerequisites.append(line[1:].split()[0].decode("ascii"))
+        return prerequisites
+
+
 def _data_dir(cache) -> str:
     return os.path.dirname(os.path.dirname(os.path.dirname(cache.path)))
 
@@ -61,28 +144,64 @@ def save_snapshot(cache, task_id: str, sha: str, source_ref: str, data_dir: str,
     os.makedirs(bundle_dir, exist_ok=True)
     artifact_ref = snapshot_ref(task_id, sha)
     base_ref = snapshot_base_ref(task_id)
-    with cache.pin():
+    with cache.pin(), _snapshot_base_lock(data_dir, _cache_workspace(cache)):
         with cache.lock():
             _git(cache, ["update-ref", artifact_ref, sha])
             if base and not _has(cache, base_ref):
                 p = _git(cache, ["rev-parse", "--verify", "-q", f"{base}^{{commit}}"], check=False)
                 if p.returncode == 0:
                     _git(cache, ["update-ref", base_ref, p.stdout.strip()])
-            refs = [artifact_ref]
-            if _has(cache, base_ref):
-                refs.append(base_ref)
+            has_base = _has(cache, base_ref)
+            base_sha = _git(cache, ["rev-parse", base_ref]).stdout.strip() if has_base else ""
+            thin = (has_base and base_sha != sha and
+                    _git(cache, ["merge-base", "--is-ancestor", base_sha, sha],
+                         check=False).returncode == 0)
+            shared = thin or (has_base and base_sha == sha)
 
         # A pin prevents eviction, while the repo lock remains free for other workers.
         with tempfile.TemporaryDirectory(prefix=f".{task_id}.", dir=bundle_dir) as td:
+            base_out = _snapshot_base_path(data_dir, _cache_workspace(cache), base_sha) if shared else ""
+            if shared and not os.path.isfile(base_out):
+                base_tmp = os.path.join(td, "base.bundle")
+                cache.bundle(base_ref, base_tmp)
+                heads = _git(cache, ["bundle", "list-heads", base_tmp]).stdout.splitlines()
+                if not any(line.split() == [base_sha, base_ref] for line in heads):
+                    raise RuntimeError("snapshot base changed while bundling")
+                with cache.lock():
+                    if store is not None:
+                        with store._lock:
+                            if not store.query("SELECT 1 FROM tasks WHERE id=?", (task_id,)):
+                                raise FileNotFoundError("run was deleted while snapshot was being written")
+                            os.makedirs(os.path.dirname(base_out), exist_ok=True)
+                            os.replace(base_tmp, base_out)
+                    else:
+                        os.makedirs(os.path.dirname(base_out), exist_ok=True)
+                        os.replace(base_tmp, base_out)
             tmp = os.path.join(td, "snapshot.bundle")
-            cache.bundle(refs, tmp)
+            if shared and not thin:
+                os.link(base_out, tmp)
+            elif thin:
+                cache.bundle([artifact_ref, f"^{base_sha}"], tmp)
+            else:
+                refs = [artifact_ref]
+                if has_base and not thin:
+                    refs.append(base_ref)
+                cache.bundle(refs, tmp)
+            metadata = os.path.join(td, "base")
+            if shared:
+                with open(metadata, "w", encoding="ascii") as fh:
+                    fh.write(f"{_cache_workspace(cache)}\n{base_sha}\n")
             with cache.lock():
                 if store is not None:
                     with store._lock:
                         if not store.query("SELECT 1 FROM tasks WHERE id=?", (task_id,)):
                             raise FileNotFoundError("run was deleted while snapshot was being written")
+                        if shared:
+                            os.replace(metadata, out + ".base")
                         os.replace(tmp, out)
                 else:
+                    if shared:
+                        os.replace(metadata, out + ".base")
                     os.replace(tmp, out)
     return out
 
@@ -93,13 +212,38 @@ def restore_snapshot(cache, task_id: str, sha: str, target_ref: str, bundle: str
         return False
     artifact_ref = snapshot_ref(task_id, sha)
     base_ref = snapshot_base_ref(task_id)
-    with cache.lock():
+    with _snapshot_base_lock(_data_dir(cache), _cache_workspace(cache)), cache.lock():
         def restore():
             cache._ensure()
             current = _git(cache, ["rev-parse", "--verify", "-q", f"{target_ref}^{{commit}}"],
                            check=False)
             if current.returncode == 0 and current.stdout.strip() == sha:
                 return True
+            prerequisites = _bundle_prerequisites(bundle)
+            if os.path.isfile(bundle + ".base"):
+                try:
+                    with open(bundle + ".base", encoding="ascii") as fh:
+                        parts = fh.read(512).split()
+                    if len(parts) == 2 and parts[0] == _cache_workspace(cache):
+                        base_sha = parts[1]
+                    elif len(parts) == 1:
+                        base_sha = parts[0]
+                    else:
+                        return False
+                    base_bundle = _snapshot_base_path(_data_dir(cache), _cache_workspace(cache), base_sha)
+                except (OSError, UnicodeError, ValueError):
+                    return False
+                if not os.path.isfile(base_bundle):
+                    return False
+                base_heads = _git(cache, ["bundle", "list-heads", base_bundle]).stdout.splitlines()
+                base_refs = [line.split()[1] for line in base_heads if len(line.split()) >= 2
+                             and line.split()[0] == base_sha]
+                if not base_refs:
+                    return False
+                _git(cache, ["fetch", "-q", "--no-tags", base_bundle, f"+{base_refs[0]}:{base_ref}"])
+            elif any(_git(cache, ["cat-file", "-e", f"{sha}^{{commit}}"],
+                          check=False).returncode != 0 for sha in prerequisites):
+                return False
             heads = [line.split() for line in _git(cache, ["bundle", "list-heads", bundle]).stdout.splitlines()]
             refs_by_name = {parts[1]: parts[0] for parts in heads if len(parts) >= 2}
             if artifact_ref in refs_by_name:
@@ -282,9 +426,57 @@ def write_file(cache, task_id: str, gate_sha: str, path: str, text: str,
     return edited_sha, names
 
 
+def drop_bundle_build_refs(cache, task_id: str | None = None) -> bool:
+    """Drop abandoned bundle refs while holding cache.lock(); return False if pinned.
+
+    Bundle builders hold a shared pin for their entire lifetime, including while
+    the repo lock is released. An exclusive pin prevents a concurrent builder
+    in another process from losing its ref. Retry later if any pin is active.
+    """
+    import fcntl
+
+    if task_id is not None and (not task_id or "/" in task_id or task_id in (".", "..")):
+        raise ValueError("invalid task id")
+    prefix = f"refs/bundle-build/{task_id}/" if task_id is not None else "refs/bundle-build/"
+    with open(cache.path + ".pin", "a+") as pin:
+        try:
+            fcntl.flock(pin, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        try:
+            refs = _git(cache, ["for-each-ref", "--format=%(refname)", prefix],
+                        check=False).stdout.splitlines()
+            for ref in refs:
+                cache.drop_ref(ref)
+        finally:
+            fcntl.flock(pin, fcntl.LOCK_UN)
+    return True
+
+
+def sweep_bundle_build_refs(data_dir: str) -> None:
+    """Retry abandoned build-ref cleanup across all existing repo caches."""
+    import glob
+    import logging
+
+    from .repocache import RepoCache
+
+    pattern = os.path.join(data_dir, "repos", "*", "*.git")
+    for path in glob.iglob(pattern):
+        if not os.path.isdir(os.path.join(path, "objects")):
+            continue
+        cache = RepoCache(path, "")
+        try:
+            with cache.lock():
+                if os.path.isdir(os.path.join(path, "objects")):
+                    drop_bundle_build_refs(cache)
+        except (OSError, RuntimeError):
+            logging.getLogger("slcloud").exception("bundle ref cleanup failed for %s", path)
+
+
 def drop_refs(cache, task_id: str) -> None:
     for ref in (gate_ref(task_id), edits_ref(task_id), _incoming_ref(task_id)):
         cache.drop_ref(ref)
+    drop_bundle_build_refs(cache, task_id)
 
 
 def drop_artifact_refs(cache, task_id: str) -> None:
@@ -292,3 +484,4 @@ def drop_artifact_refs(cache, task_id: str) -> None:
                 check=False).stdout.splitlines()
     for ref in refs:
         cache.drop_ref(ref)
+    drop_bundle_build_refs(cache, task_id)

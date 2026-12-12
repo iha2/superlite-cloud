@@ -128,11 +128,11 @@ describe("members", () => {
     render(wrap(<Members />));
     const input = await screen.findByLabelText(/invite handle/i) as HTMLInputElement;
     fireEvent.change(input, { target: { value: "dana" } });
-    fireEvent.click(screen.getByRole("button", { name: "Create invite" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Create invite" }));
     expect(await screen.findByText("handle taken")).toBeTruthy();
     expect(input.value).toBe("dana");
     expect(screen.queryByText(/undefined/)).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Create invite" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Create invite" }));
     expect(await screen.findByText(`${window.location.origin}/register?code=ok`)).toBeTruthy();
     expect(input.value).toBe("");
     expect(screen.queryByText("handle taken")).toBeNull();
@@ -143,11 +143,10 @@ describe("members", () => {
     m.lockMember.mockResolvedValue({});
     m.createInvite.mockResolvedValue({ code: "c0de", url: "/register?code=c0de" });
     render(wrap(<Members />));
-    await screen.findByText("pat@example.com");
-    fireEvent.click(screen.getByRole("button", { name: /^lock/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /^lock/i }));
     await waitFor(() => expect(m.lockMember).toHaveBeenCalledWith("m_1"));
-    fireEvent.change(screen.getByLabelText(/invite handle/i), { target: { value: "dana" } });
-    fireEvent.click(screen.getByRole("button", { name: /create invite/i }));
+    fireEvent.change(await screen.findByLabelText(/invite handle/i), { target: { value: "dana" } });
+    fireEvent.click(await screen.findByRole("button", { name: /create invite/i }));
     expect(
       await screen.findByText(`${window.location.origin}/register?code=c0de`),
     ).toBeTruthy();

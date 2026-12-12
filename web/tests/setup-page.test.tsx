@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
-import { render, screen, fireEvent, waitFor, cleanup } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor, cleanup } from "@testing-library/react";
 import { Theme } from "@astryxdesign/core/theme";
 import { themes } from "../astryx-themes";
 
@@ -64,6 +64,7 @@ describe("setup page", () => {
   });
 
   it("retries_pending_inventory_until_worker_report_is_available", async () => {
+    vi.useFakeTimers();
     a.me.mockResolvedValue(admin);
     f.tokens
       .mockResolvedValueOnce(rows.map((row) => ({
@@ -73,9 +74,19 @@ describe("setup page", () => {
         hint: "worker inventory unavailable",
       })))
       .mockResolvedValueOnce(rows);
-    render(wrap(<Setup />));
-    expect(await screen.findByText("✓ ready")).toBeTruthy();
-    expect(f.tokens).toHaveBeenCalledTimes(2);
+    try {
+      await act(async () => { render(wrap(<Setup />)); });
+      expect(screen.getAllByText("Checking worker sandbox…")).toHaveLength(rows.length);
+      expect(f.tokens).toHaveBeenCalledTimes(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(499); });
+      expect(f.tokens).toHaveBeenCalledTimes(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(screen.getByText("✓ ready")).toBeTruthy();
+      expect(f.tokens).toHaveBeenCalledTimes(2);
+    } finally {
+      cleanup();
+      vi.useRealTimers();
+    }
   });
 
   it("saving_clears_input", async () => {

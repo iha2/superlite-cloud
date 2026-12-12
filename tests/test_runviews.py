@@ -19,6 +19,7 @@ KEY = "sk-" + "a1b2c3d4e5f6g7h8i9j0"
 def env(tmp_path):
     st = Store(str(tmp_path / "s.db"))
     migrate.apply(st, str(tmp_path), "t")
+    st.exec("INSERT INTO workspaces(id,name,created) VALUES(?,?,?)", (WS, "test", "now"))
     eng = Engine(st)
     ids = {h: members.create_member(st, WS, h, f"{h}@example.com", "admin" if h == "root" else "member")
            for h in ("chris", "pat", "root", "sam")}

@@ -303,6 +303,175 @@ def test_legacy_finished_artifact_is_snapshotted_before_cache_eviction(
         {"path": plan_path, "added": 1, "removed": 0}]
 
 
+def test_snapshots_share_base_and_restore_after_eviction(store_env, tmp_path):
+    store, task, _, data_dir = store_env
+    cache, sha, _ = _seed_cached_commit(tmp_path, data_dir, task, store)
+    with cache.lock():
+        tree = files._git(cache, ["rev-parse", f"{sha}^{{tree}}"]).stdout.strip()
+        newer = files._git(cache, ["commit-tree", tree, "-p", sha, "-m", "edit"]).stdout.strip()
+        files._git(cache, ["update-ref", files.edits_ref(task.id), newer])
+    first = files.save_snapshot(cache, task.id, sha, files.final_ref(task.id), data_dir, "main", store)
+    second = files.save_snapshot(cache, task.id, newer, files.edits_ref(task.id), data_dir, "main", store)
+    base = files._git(cache, ["rev-parse", "main"]).stdout.strip()
+    assert os.path.isfile(files._snapshot_base_path(data_dir, task.ws, base))
+    assert files._bundle_prerequisites(first) == [base]
+    assert files._bundle_prerequisites(second) == [base]
+
+    import shutil
+    shutil.rmtree(cache.path)
+    assert files.restore_snapshot(cache, task.id, newer, files.edits_ref(task.id), second, store)
+    assert files._git(cache, ["rev-parse", files.edits_ref(task.id)]).stdout.strip() == newer
+    assert files._has(cache, files.snapshot_base_ref(task.id))
+    assert files.restore_snapshot(cache, task.id, sha, files.final_ref(task.id), first, store)
+
+
+def test_base_only_snapshot_uses_shared_bundle(store_env, tmp_path):
+    store, task, _, data_dir = store_env
+    cache, _, _ = _seed_cached_commit(tmp_path, data_dir, task, store)
+    base = files._git(cache, ["rev-parse", "main"]).stdout.strip()
+    snapshot = files.save_snapshot(cache, task.id, base, files.final_ref(task.id), data_dir, "main", store)
+    shared = files._snapshot_base_path(data_dir, task.ws, base)
+    assert os.path.samefile(snapshot, shared)
+    import shutil
+    shutil.rmtree(cache.path)
+    assert files.restore_snapshot(cache, task.id, base, files.final_ref(task.id), snapshot, store)
+    assert files._has(cache, files.snapshot_base_ref(task.id))
+
+
+def test_shared_base_survives_other_run_deletion_and_is_collected(store_env, monkeypatch, tmp_path):
+    store, task, who, data_dir = store_env
+    cache, sha, _ = _seed_cached_commit(tmp_path, data_dir, task, store)
+    other = Engine(store).submit(task.ws, REPO, "other", "claude", "main",
+                                 owner=who.member, name="other_run")
+    store.exec("UPDATE tasks SET status='done' WHERE id=?", (other.id,))
+    monkeypatch.setattr(runviews.repocache, "cache_for", lambda *args: cache)
+    first = files.save_snapshot(cache, task.id, sha, files.final_ref(task.id), data_dir, "main", store)
+    second = files.save_snapshot(cache, other.id, sha, files.final_ref(other.id), data_dir, "main", store)
+    base = files._git(cache, ["rev-parse", "main"]).stdout.strip()
+    base_path = files._snapshot_base_path(data_dir, task.ws, base)
+    assert len(os.listdir(os.path.dirname(base_path))) == 1
+    runviews.delete_run(store, who, task.id, data_dir)
+    files.gc_snapshot_bases(data_dir)
+    assert not os.path.exists(first) and os.path.exists(base_path)
+    import shutil
+    shutil.rmtree(cache.path)
+    assert files.restore_snapshot(cache, other.id, sha, files.final_ref(other.id), second, store)
+    runviews.delete_run(store, who, other.id, data_dir)
+    files.gc_snapshot_bases(data_dir)
+    assert not os.path.exists(base_path)
+
+
+def test_base_gc_skips_inflight_snapshot(store_env, monkeypatch, tmp_path):
+    store, task, _, data_dir = store_env
+    cache, sha, _ = _seed_cached_commit(tmp_path, data_dir, task, store)
+    original = cache.bundle
+    started, resume = threading.Event(), threading.Event()
+
+    def blocked(ref, out):
+        result = original(ref, out)
+        if isinstance(ref, list):
+            started.set()
+            assert resume.wait(5)
+        return result
+
+    monkeypatch.setattr(cache, "bundle", blocked)
+    failures = []
+    writer = threading.Thread(target=_save_snapshot_capturing_error,
+                              args=(files, cache, task.id, sha, data_dir, store, failures))
+    writer.start()
+    assert started.wait(5)
+    gc = threading.Thread(target=files.gc_snapshot_bases, args=(data_dir,))
+    gc.start()
+    gc.join(5)
+    assert not gc.is_alive()
+    resume.set()
+    writer.join(5)
+    gc.join(5)
+    assert not writer.is_alive() and not gc.is_alive() and not failures
+    base = files._git(cache, ["rev-parse", "main"]).stdout.strip()
+    assert os.path.isfile(files._snapshot_base_path(data_dir, task.ws, base))
+
+
+def test_cleanup_retries_failed_snapshots_and_skips_missing_refs(store_env, monkeypatch, tmp_path):
+    from slcloud import worker
+    store, task, _, data_dir = store_env
+    cache, sha, _ = _seed_cached_commit(tmp_path, data_dir, task, store)
+    monkeypatch.setattr(repocache, "cache_for", lambda *args: cache)
+    old = time.time() - 20 * 86400
+    os.utime(cache.path, (old, old))
+    now = time.time()
+    deps = SimpleNamespace(settings=SimpleNamespace(data_dir=data_dir),
+                           engine=SimpleNamespace(store=store), clock=lambda: now)
+    original = files.save_snapshot
+    monkeypatch.setattr(files, "save_snapshot", lambda *a, **k: (_ for _ in ()).throw(OSError("disk")))
+    worker._cleanup(deps)
+    assert os.path.isdir(cache.path)
+    monkeypatch.setattr(files, "save_snapshot", original)
+    worker._cleanup(deps)
+    assert not os.path.exists(cache.path)
+    assert os.path.isfile(files.snapshot_path(data_dir, task.id, sha))
+
+    # A stale database SHA with no remaining ref cannot be recovered; it must not pin forever.
+    cache._ensure()
+    os.utime(cache.path, (old, old))
+    os.unlink(files.snapshot_path(data_dir, task.id, sha))
+    worker._cleanup(deps)
+    assert not os.path.exists(cache.path)
+
+
+def test_cleanup_timer_runs_idle_and_skips_recent_cache(store_env, monkeypatch, tmp_path):
+    from slcloud import worker
+    store, task, _, data_dir = store_env
+    cache, _, _ = _seed_cached_commit(tmp_path, data_dir, task, store)
+    monkeypatch.setattr(repocache, "cache_for", lambda *args: cache)
+    monkeypatch.setattr(files, "save_snapshot", lambda *a, **k: pytest.fail("recent cache snapshotted"))
+    now = [time.time()]
+    deps = worker.Deps(engine=SimpleNamespace(store=store, claim=lambda: None), vault=None,
+                       runner=None, settings=SimpleNamespace(data_dir=data_dir),
+                       clock=lambda: now[0], last_purge=now[0])
+    calls = []
+    cleanup = worker._cleanup
+    monkeypatch.setattr(worker, "_cleanup", lambda d: (calls.append(now[0]), cleanup(d)))
+    worker.loop_once(deps)
+    worker.loop_once(deps)
+    now[0] += deps.cleanup_every
+    worker.loop_once(deps)
+    assert len(calls) == 2
+    assert os.path.isdir(cache.path)
+
+
+def test_final_gate_recorded_when_snapshot_fails(store_env, monkeypatch, tmp_path):
+    from slcloud import filestore, worker
+    store, task, _, data_dir = store_env
+    cache, sha, _ = _seed_cached_commit(tmp_path, data_dir, task, store)
+    monkeypatch.setattr(files, "save_snapshot", lambda *a, **k: (_ for _ in ()).throw(OSError("disk")))
+    deps = SimpleNamespace(settings=SimpleNamespace(data_dir=data_dir),
+                           engine=SimpleNamespace(store=store))
+    hb = SimpleNamespace(sha=sha, branch="artifact", pushed=False, bundle="")
+    worker._keep_final(task, deps, cache, hb, {})
+    assert filestore.get(store, task.id)["sha"] == sha
+
+
+def test_gate_recorded_when_snapshot_ref_fails(store_env, monkeypatch, tmp_path, caplog):
+    from slcloud import filestore, worker
+    store, task, _, data_dir = store_env
+    cache, sha, _ = _seed_cached_commit(tmp_path, data_dir, task, store)
+    original = files._git
+
+    def fail_snapshot_ref(cache_arg, args, **kwargs):
+        if args[:2] == ["update-ref", files.snapshot_ref(task.id, sha)]:
+            raise OSError("disk")
+        return original(cache_arg, args, **kwargs)
+
+    monkeypatch.setattr(files, "_git", fail_snapshot_ref)
+    deps = SimpleNamespace(settings=SimpleNamespace(data_dir=data_dir),
+                           engine=SimpleNamespace(store=store, add_live_event=lambda *a: None))
+    sb = SimpleNamespace(run_dir=str(tmp_path / "checkout"), sh=lambda *a: None)
+    worker._gate(task, deps, cache, sb, "artifact")
+    assert filestore.get(store, task.id)["sha"] == sha
+    assert "Unable to retain gate snapshot" in caplog.text
+
+
 def runs_task(store, who, task_id):
     from slcloud import runs
     return runs.get_run(store, who, task_id, need="view")

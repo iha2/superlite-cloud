@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -24,6 +25,7 @@ from slcloud.sandbox import Job, Mount, remove_state
 from slcloud.vault import mask
 
 PLAN_MARK = PLAN_MARKER
+_log = logging.getLogger(__name__)
 _TERMINAL = ("done", "failed", "cancelled")
 # The factory identity: it commits every run, but never authors one (the starter does).
 _GIT_ENV = {"GIT_TERMINAL_PROMPT": "0", "GIT_AUTHOR_NAME": "superlite",
@@ -45,6 +47,8 @@ class Deps:
     poll: float = 0.5
     purge_every: float = 900.0  # seconds between purges of workspaces past their undo window
     last_purge: float | None = None
+    cleanup_every: float = 900.0
+    last_cleanup: float | None = None
     cli: list[str] = field(default_factory=lambda: [
         "bash", "/opt/superlite/skills/swarm/scripts/superlite-cli"])
 
@@ -90,8 +94,17 @@ def _gate(task, deps: Deps, cache, sb, branch: str, who: dict | None = None) -> 
         sha = cache.fetch_from(sb.run_dir, branch, into=files.gate_ref(task.id))
         base = _base_sha(cache, task.base, sha)
         names_ = files.changed(cache, base, sha) if base else []
-    files.save_snapshot(cache, task.id, sha, files.gate_ref(task.id), deps.settings.data_dir,
-                        task.base, deps.engine.store)
+        try:
+            # Keep each gate reachable until idle-cache cleanup can persist it.
+            files._git(cache, ["update-ref", files.snapshot_ref(task.id, sha), sha])
+            base_ref = files.snapshot_base_ref(task.id)
+            if not files._has(cache, base_ref):
+                resolved = files._git(cache, ["rev-parse", "--verify", "-q",
+                                              f"{task.base}^{{commit}}"], check=False)
+                if resolved.returncode == 0:
+                    files._git(cache, ["update-ref", base_ref, resolved.stdout.strip()])
+        except Exception:  # noqa: BLE001 - publishing the gate must not depend on snapshotting
+            _log.warning("Unable to retain gate snapshot ref for task %s", task.id, exc_info=True)
     plans = [p for p in names_ if _is_plan(p)]
     filestore.set_gate_sha(deps.engine.store, task.id, sha, plans)
     deps.engine.add_live_event(task.id, "plan", {"plans": plans})
@@ -176,14 +189,18 @@ def _keep_final(task, deps: Deps, cache, hb, box: dict) -> None:
                            capture_output=True, timeout=60, check=True)
             base = _base_sha(cache, task.base, hb.sha)
             names_ = files.changed(cache, base, hb.sha) if base else None
-        files.save_snapshot(cache, task.id, hb.sha, files.final_ref(task.id),
-                            deps.settings.data_dir, task.base, deps.engine.store)
         if names_ is not None:
             box["changed"] = len(names_)
         plans = [p for p in names_ or [] if _is_plan(p)]
         filestore.set_gate(deps.engine.store, task.id, hb.branch, hb.sha, hb.pushed, plans, hb.bundle or "")
     except Exception:  # noqa: BLE001 - the run is handed back; this is bookkeeping
         pass
+    else:
+        try:
+            files.save_snapshot(cache, task.id, hb.sha, files.final_ref(task.id),
+                                deps.settings.data_dir, task.base, deps.engine.store)
+        except Exception:  # noqa: BLE001 - cleanup will retry before eviction
+            _log.warning("Unable to snapshot final artifact for task %s", task.id, exc_info=True)
 
 
 def run_task(task, deps: Deps):
@@ -488,13 +505,19 @@ def _cleanup(deps: Deps) -> None:
             "SELECT t.id, t.workspace, t.repo, t.status, t.base, t.result, f.sha, f.edits_sha "
             "FROM tasks t LEFT JOIN task_files f ON f.task_id=t.id "
             "WHERE t.repo IS NOT NULL AND t.repo!=''")
-        in_use = set()
+        now = deps.clock()
+        in_use = {repocache.cache_for(st.data_dir, row["workspace"], row["repo"]).path
+                  for row in rows if row["status"] not in _TERMINAL}
         for row in rows:
             cache = repocache.cache_for(st.data_dir, row["workspace"], row["repo"])
-            if row["status"] not in _TERMINAL:
-                in_use.add(cache.path)
+            if cache.path in in_use:
                 continue
             if not os.path.isdir(os.path.join(cache.path, "objects")):
+                continue
+            try:
+                if os.path.getmtime(cache.path) >= now - 14 * 86400:
+                    continue
+            except OSError:
                 continue
 
             candidates = []
@@ -537,18 +560,21 @@ def _cleanup(deps: Deps) -> None:
                     if os.path.isfile(snapshot):
                         continue
                     with cache.lock():
-                        present = files._has(cache, ref)
+                        resolved = files._git(cache, ["rev-parse", "--verify", "-q",
+                                                      f"{ref}^{{commit}}"], check=False)
+                        if resolved.returncode not in (0, 1):
+                            raise RuntimeError("could not inspect artifact ref")
+                        present = resolved.returncode == 0 and resolved.stdout.strip() == sha
                     if present:
                         files.save_snapshot(cache, row["id"], sha, ref, st.data_dir,
                                             row["base"], eng.store)
-                    elif not os.path.isfile(snapshot):
-                        missing_snapshot = True
-                except (OSError, RuntimeError, ValueError):
+                except Exception:  # noqa: BLE001 - preserve the cache for a later retry
+                    _log.warning("Unable to snapshot artifact for task %s", row["id"], exc_info=True)
                     if eng.store.query("SELECT 1 FROM tasks WHERE id=?", (row["id"],)):
                         missing_snapshot = True
             if missing_snapshot and eng.store.query("SELECT 1 FROM tasks WHERE id=?", (row["id"],)):
                 in_use.add(cache.path)
-        repocache.cleanup(st.data_dir, in_use, deps.clock())
+        repocache.cleanup(st.data_dir, in_use, now)
     except Exception:  # noqa: BLE001 - housekeeping only
         pass
 
@@ -569,6 +595,18 @@ def _purge(deps: Deps) -> None:
 
 def loop_once(deps: Deps) -> bool:
     _purge(deps)
+    now = deps.clock()
+    if deps.last_cleanup is None or now - deps.last_cleanup >= deps.cleanup_every:
+        deps.last_cleanup = now
+        try:
+            files.sweep_bundle_build_refs(deps.settings.data_dir)
+        except Exception:  # noqa: BLE001 - retry abandoned builds on the next sweep
+            _log.warning("Unable to sweep abandoned bundle refs", exc_info=True)
+        _cleanup(deps)
+        try:
+            files.gc_snapshot_bases(deps.settings.data_dir)
+        except Exception:  # noqa: BLE001 - retain bases when cleanup cannot safely scan
+            _log.warning("Unable to collect unused snapshot bases", exc_info=True)
     try:
         if publish_pending(deps):
             return True
@@ -581,5 +619,4 @@ def loop_once(deps: Deps) -> bool:
         run_task(task, deps)
     except Exception:  # noqa: BLE001 - e.g. task cancelled mid-run; never kill the loop
         pass
-    _cleanup(deps)
     return True

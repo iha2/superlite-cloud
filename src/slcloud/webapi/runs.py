@@ -275,7 +275,15 @@ async def run_bundle(request: Request, ref: str):
     cache = repocache.cache_for(d["settings"].data_dir, task.ws, task.repo)
     art = await run_in_threadpool(_artifact, d["store"], task, cache)
     if art["bundle"] and os.path.isfile(art["bundle"]):
-        out = art["bundle"]
+        prerequisites = await run_in_threadpool(files._bundle_prerequisites, art["bundle"])
+        if prerequisites:
+            snapshot = files.snapshot_path(d["settings"].data_dir, task.id, art["sha"])
+            out = snapshot[:-len(".bundle")] + ".download.bundle"
+            out = await run_in_threadpool(
+                _make_bundle, cache, task.id, out, art["ref"], d["store"], art["sha"],
+                art.get("source_ref"), (task, art))
+        else:
+            out = art["bundle"]
     elif art["ref"]:  # compatibility for pre-snapshot runs
         out = await run_in_threadpool(
             _make_bundle, cache, task.id,
@@ -287,12 +295,14 @@ async def run_bundle(request: Request, ref: str):
 
 
 def _make_bundle(cache, task_id: str, out: str, ref: str, store=None, sha: str | None = None,
-                 source_ref: str | None = None) -> str:
+                 source_ref: str | None = None, restore_artifact=None) -> str:
     """Create outside the cache lock, then publish only if deletion has not won the race."""
     bundle_dir = os.path.dirname(out)
     os.makedirs(bundle_dir, exist_ok=True)
     temp_ref = f"refs/bundle-build/{task_id}/{uuid.uuid4().hex}"
     with cache.pin():
+        if restore_artifact is not None:
+            _restore_artifact(cache, restore_artifact[0], restore_artifact[1], store)
         with cache.lock():
             def capture():
                 if (store is not None and hasattr(store, "query")

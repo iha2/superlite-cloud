@@ -153,22 +153,23 @@ def plan_docs(store: Store, data_dir: str, who: Principal, ref: str) -> list[dic
         # The gate row is deleted when the run resumes: read the handed-back commit instead.
         res = task.result if isinstance(task.result, dict) else {}
         sha = res.get("sha") if task.status == "done" and isinstance(res.get("sha"), str) else ""
-        plans, ref = [], files.final_ref(task.id)
+        plans, ref = None, files.final_ref(task.id)
         bundle = ""
         if sha:
             bundle = files.snapshot_path(data_dir, task.id, sha)
             if not os.path.isfile(bundle):
                 bundle = res.get("bundle") if isinstance(res.get("bundle"), str) else ""
-    if not sha or not plans:
-        if not sha:
-            return []
+    if not sha or plans == []:
+        return []
+    if not os.path.isdir(os.path.join(cache.path, "objects")) and not os.path.isfile(bundle):
+        return []
     with cache.pin():
         if ref and bundle:
             files.restore_snapshot(cache, task.id, sha, files.snapshot_ref(task.id, sha), bundle, store)
         with cache.lock():
             if not store.query("SELECT 1 FROM tasks WHERE id=?", (task.id,)):
                 raise NotFound("not found")
-            if not plans:
+            if plans is None:
                 try:
                     plans = _plans_of(cache, task, sha)
                 except (RuntimeError, OSError):
@@ -212,7 +213,7 @@ def delete_run(store: Store, who: Principal, ref: str, data_dir: str | None = No
                 # the cache lock. Rebuild the principal from current membership before resolving.
                 member = store.query(
                     "SELECT m.workspace, m.role, m.handle, m.locked, COALESCE(m.removed,0) AS removed, "
-                    "source.deleted_at AS source_deleted, target.deleted_at AS target_deleted, "
+                    "source.id AS source_id, source.deleted_at AS source_deleted, target.deleted_at AS target_deleted, "
                     "EXISTS(SELECT 1 FROM operators o WHERE o.member=m.id) AS is_operator "
                     "FROM members m LEFT JOIN workspaces source ON source.id=m.workspace "
                     "LEFT JOIN workspaces target ON target.id=? WHERE m.id=?",
@@ -220,7 +221,7 @@ def delete_run(store: Store, who: Principal, ref: str, data_dir: str | None = No
                 if not member:
                     raise NotFound("not found")
                 m = member[0]
-                if m["locked"] or m["removed"] or m["source_deleted"] or m["target_deleted"]:
+                if not m["source_id"] or m["locked"] or m["removed"] or m["source_deleted"] or m["target_deleted"]:
                     raise NotFound("not found")
                 projected_operator = m["workspace"] != who.workspace
                 if projected_operator and not m["is_operator"]:

@@ -133,6 +133,91 @@ def test_configured_https_proxy_connects_to_pinned_ip(monkeypatch):
         proxy.server_close()
 
 
+@pytest.mark.parametrize("value", [
+    "http://proxy.example:bad", "http://proxy.example:0", "http://[::1",
+    "socks5://proxy.example:1080", "http://proxy.example/path",
+])
+def test_invalid_proxy_configuration_is_reported_without_secrets(monkeypatch, value):
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: addresses("93.184.216.34"))
+    monkeypatch.setenv("https_proxy", value)
+    monkeypatch.setenv("no_proxy", "")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("git should not run"))
+
+    assert repos.check("https://repo.example.com/a/b")["error"] == "invalid HTTPS proxy configuration"
+
+
+def test_missing_git_is_still_reported(monkeypatch):
+    monkeypatch.setattr(repos, "_run", lambda *a: (_ for _ in ()).throw(FileNotFoundError()))
+    assert repos.check("https://repo.example.com/a/b")["error"] == "git is not available"
+
+
+@pytest.mark.parametrize("first_response", [
+    b"HTTP/1.1 502 Bad Gateway\r\n\r\n", b"", b"invalid\r\n\r\n",
+])
+def test_configured_proxy_falls_back_to_next_verified_ip(monkeypatch, first_response):
+    requests = []
+    resolve = socket.getaddrinfo
+
+    def getaddrinfo(host, *args, **kwargs):
+        if host == "repo.example.com":
+            return addresses("2606:2800:220:1:248:1893:25c8:1946", "93.184.216.34")
+        return resolve(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+
+    class Proxy(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    class Handler(socketserver.BaseRequestHandler):
+        def handle(self):
+            self.request.settimeout(3)
+            data = b""
+            while b"\r\n\r\n" not in data:
+                data += self.request.recv(4096)
+            requests.append(data)
+            if len(requests) == 1:
+                self.request.sendall(first_response)
+            else:
+                self.request.sendall(b"HTTP/1.1 200 Connection established\r\n\r\nhello")
+                assert self.request.recv(4) == b"ping"
+
+    with Proxy(("127.0.0.1", 0), Handler) as proxy:
+        thread = threading.Thread(target=proxy.serve_forever)
+        thread.start()
+        try:
+            credentials = "user" + ":" + "pass"
+            monkeypatch.setenv("https_proxy", f"http://{credentials}@127.0.0.1:{proxy.server_address[1]}")
+            monkeypatch.setenv("no_proxy", "")
+
+            def run(args, **kwargs):
+                local_port = int(args[2].rsplit(":", 1)[1])
+                with socket.socket() as client:
+                    client.settimeout(3)
+                    client.connect(("127.0.0.1", local_port))
+                    client.sendall(b"CONNECT repo.example.com:443 HTTP/1.1\r\n\r\nping")
+                    response = b""
+                    while b"hello" not in response:
+                        chunk = client.recv(4096)
+                        if not chunk:
+                            break
+                        response += chunk
+                    assert response == b"HTTP/1.1 200 Connection established\r\n\r\nhello"
+                return subprocess.CompletedProcess(args, 0, "", "")
+
+            monkeypatch.setattr(subprocess, "run", run)
+            result = repos.check("https://repo.example.com/a/b")
+            assert result["read"] is True, result
+        finally:
+            proxy.shutdown()
+            thread.join()
+    assert [r.split(b"\r\n", 1)[0] for r in requests] == [
+        b"CONNECT [2606:2800:220:1:248:1893:25c8:1946]:443 HTTP/1.1",
+        b"CONNECT 93.184.216.34:443 HTTP/1.1",
+    ]
+    assert all(b"Proxy-Authorization: Basic dXNlcjpwYXNz\r\n" in r for r in requests)
+
+
 def test_https_proxy_and_no_proxy_selection(monkeypatch):
     monkeypatch.setenv("HTTPS_PROXY", "http://egress.example:3128")
     monkeypatch.setenv("https_proxy", "http://egress.example:3128")
