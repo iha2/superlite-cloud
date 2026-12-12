@@ -53,6 +53,16 @@ def _resolve(store: Store, who: Principal, ref: str) -> dict | None:
     return row
 
 
+def _level_of(who: Principal, row: dict, shares: dict[str, str]) -> str:
+    """The level on a loaded row, given the caller's share levels by task id (no query)."""
+    if row["workspace"] != who.workspace:
+        return "none"
+    if row["owner"] == who.member or who.role == "admin":
+        return "owner"
+    level = shares.get(row["id"])
+    return level if level in LEVELS else "none"
+
+
 def _level(store: Store, who: Principal, row: dict) -> str:
     if row["workspace"] != who.workspace:
         return "none"

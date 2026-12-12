@@ -60,7 +60,7 @@ async def runs_list(request: Request, scope: str = "team"):
     who = need_session(request)
     if scope not in runviews.SCOPES:
         raise ApiError(400, "bad scope")
-    return runviews.team_runs(deps_of(request)["store"], who, scope)
+    return await run_in_threadpool(runviews.team_runs, deps_of(request)["store"], who, scope)
 
 
 @router.post("/runs", status_code=201)
@@ -314,13 +314,21 @@ async def run_nudge(request: Request, ref: str):
     return JSONResponse(out, status_code=status, headers={"Cache-Control": "no-store"})
 
 
+def _shares_get(store, who, ref: str) -> list[dict]:
+    return runs.shares_of(store, runs.get_run(store, who, ref, need="owner").id)
+
+
+def _share_put(store, who, ref: str, handle: str, level: str) -> list[dict]:
+    runs.share(store, who, ref, handle, level)
+    return runs.shares_of(store, runs.get_run(store, who, ref, need="owner").id)
+
+
 @router.get("/runs/{ref:path}/shares")
 @mapped
 async def shares_get(request: Request, ref: str):
     who = need_session(request)
     store = deps_of(request)["store"]
-    task = runs.get_run(store, who, ref, need="owner")
-    return runs.shares_of(store, task.id)
+    return await run_in_threadpool(_shares_get, store, who, ref)
 
 
 @router.put("/runs/{ref:path}/shares/{handle}")
@@ -328,21 +336,21 @@ async def shares_get(request: Request, ref: str):
 async def share_put(request: Request, ref: str, handle: str):
     who = need_session(request)
     store = deps_of(request)["store"]
-    runs.share(store, who, ref, handle, _s(await _body(request), "level"))
-    return runs.shares_of(store, runs.get_run(store, who, ref, need="owner").id)
+    level = _s(await _body(request), "level")
+    return await run_in_threadpool(_share_put, store, who, ref, handle, level)
 
 
 @router.delete("/runs/{ref:path}/shares/{handle}")
 @mapped
 async def share_delete(request: Request, ref: str, handle: str):
-    runs.unshare(deps_of(request)["store"], need_session(request), ref, handle)
+    await run_in_threadpool(runs.unshare, deps_of(request)["store"], need_session(request), ref, handle)
     return {}
 
 
 @router.get("/runs/{ref:path}")
 @mapped
 async def run_get(request: Request, ref: str):
-    return runviews.view_run(deps_of(request)["store"], need_session(request), ref)
+    return await run_in_threadpool(runviews.view_run, deps_of(request)["store"], need_session(request), ref)
 
 
 @router.delete("/runs/{ref:path}")

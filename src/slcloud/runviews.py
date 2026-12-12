@@ -57,8 +57,8 @@ def _progress(store: Store, task_id: str) -> tuple[str, str]:
     return "", ""
 
 
-def _summary(store: Store, who: Principal, row: dict, handles: dict[str, str]) -> dict:
-    task = runs._task(row)
+def _summary(store: Store, who: Principal, row: dict, handles: dict[str, str], shares: dict[str, str] | None = None) -> dict:
+    """`shares` maps task id to the caller's explicit share level; given, access needs no extra query."""
     owner = handles.get(row["owner"], "")
     live = row["status"] not in DEAD
     step, doing = _progress(store, row["id"]) if live else ("", "")
@@ -66,7 +66,7 @@ def _summary(store: Store, who: Principal, row: dict, handles: dict[str, str]) -
             "started_by": handles.get(row.get("started_by") or row["owner"], ""),
             "repo": repos.display_url(row["repo"] or ""), "agent": row["agent"] or "", "status": row["status"],
             "step": step, "doing": doing, "created": row["created"] or "", "updated": row["updated"] or "",
-            "access": runs.access(store, who, task)}
+            "access": runs._level(store, who, row) if shares is None else runs._level_of(who, row, shares)}
 
 
 def team_runs(store: Store, who: Principal, scope: str) -> list[dict]:
@@ -75,15 +75,14 @@ def team_runs(store: Store, who: Principal, scope: str) -> list[dict]:
         raise ValueError("scope must be mine, shared or team")
     rows = store.query("SELECT * FROM tasks WHERE workspace=? ORDER BY created DESC, rowid DESC", (who.workspace,))
     handles = _handles(store, who.workspace)
+    # the caller's explicit share rows, read once: an admin's access is "owner" everywhere, so access can't tell
+    mine = {r["task"]: r["level"] for r in store.query("SELECT task, level FROM run_shares WHERE member=?", (who.member,))}
     if scope == "mine":
         rows = [r for r in rows if r["owner"] == who.member]
     elif scope == "shared":
         me = handles.get(who.member)
-        rows = [r for r in rows if r["owner"] != who.member
-                and any(s["handle"] == me for s in runs.shares_of(store, r["id"]))]
-    # explicit share rows for the caller: an admin's access is "owner" everywhere, so access can't tell
-    mine = {r["task"] for r in store.query("SELECT task FROM run_shares WHERE member=?", (who.member,))}
-    return [{**_summary(store, who, r, handles), "shared_with_me": r["id"] in mine} for r in rows]
+        rows = [r for r in rows if me is not None and r["owner"] != who.member and r["id"] in mine]
+    return [{**_summary(store, who, r, handles, mine), "shared_with_me": r["id"] in mine} for r in rows]
 
 
 def _find(store: Store, who: Principal, ref: str) -> dict:
