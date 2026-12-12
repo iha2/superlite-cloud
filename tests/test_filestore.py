@@ -68,6 +68,7 @@ def test_schema_has_task_files(tmp_path):
 
 def test_require_waiting_reads_fresh_status(tmp_path):
     import pytest
+    from repo_helpers import register_repo
     from slcloud import filestore, members
     from slcloud.engine import Engine
     from slcloud.errors import BadTransition
@@ -75,6 +76,7 @@ def test_require_waiting_reads_fresh_status(tmp_path):
     st = Store(str(tmp_path / "s.db"))
     eng = Engine(st)
     pat = members.create_member(st, "w_ab12", "pat", "pat@example.com", "member")
+    register_repo(st, "w_ab12", pat, "https://github.com/acme/app")
     t = eng.submit("w_ab12", "https://github.com/acme/app", "x", "claude", "main", owner=pat)
     eng.transition(t.id, "running")
     eng.transition(t.id, "waiting")

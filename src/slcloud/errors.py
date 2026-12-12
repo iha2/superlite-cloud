@@ -21,5 +21,13 @@ class Rejected(Exception):
     """A request was refused on its content."""
 
 
+class BadRequest(Rejected):
+    """A request with malformed input (HTTP 400)."""
+
+
+class Conflict(BadTransition):
+    """The action conflicts with the current state (HTTP 409)."""
+
+
 class Forbidden(Exception):
     """The caller's role does not allow the action."""

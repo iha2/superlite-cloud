@@ -36,6 +36,15 @@ def test_free_name():
     assert names.free_name("auth", {"auth", "auth_2"}) == "auth_3"
 
 
+@pytest.mark.parametrize("word", ["plan", "files", "diff", "bundle", "shares"])
+def test_route_words_are_reserved(word):
+    with pytest.raises(ValueError, match="reserved"):
+        names.check_name(word)
+    assert names.make_name(word) == f"{word}_2"
+    assert names.free_name(word, set()) == f"{word}_2"
+    assert names.free_name(word, {f"{word}_2"}) == f"{word}_3"
+
+
 @pytest.mark.parametrize("base,taken", [
     ("a_b_c", {"a_b_c"}),
     ("login_fix", {"login_fix", "login_fix_2"}),

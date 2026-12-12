@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from repo_helpers import register_repo, serve_remote
 from slcloud import members, worker
 from slcloud.engine import Engine
 from slcloud.sandbox import ProcessRunner
@@ -105,12 +106,14 @@ def env(tmp_path, monkeypatch):
     deps = worker.Deps(eng, vault, ProcessRunner(), settings, poll=0.1,
                        cli=[sys.executable, str(cli)])
     chris = members.create_member(store, "w1", "chris", "chris@example.com", "member")
-    return SimpleNamespace(eng=eng, deps=deps, origin=str(origin), tmp=tmp_path, chris=chris,
+    remote = register_repo(store, "w1", chris)
+    serve_remote(monkeypatch, origin)
+    return SimpleNamespace(eng=eng, deps=deps, origin=str(origin), remote=remote, tmp=tmp_path, chris=chris,
                            store=store)
 
 
 def submit(env, prompt, name=None):
-    env.eng.submit("w1", env.origin, prompt, "claude", "main", owner=env.chris, name=name)
+    env.eng.submit("w1", env.remote, prompt, "claude", "main", owner=env.chris, name=name)
     return env.eng.claim()
 
 
@@ -158,6 +161,110 @@ def test_waiting_keeps_checkout(env):
     calls = [json.loads(x) for x in open(env.tmp / "claude.log")]
     assert "--resume" not in calls[0] and calls[1][calls[1].index("--resume") + 1] == "s_abc"
     assert not os.path.exists(run_dir)
+
+
+@pytest.mark.parametrize(("prompt", "orchestrator"), [("plan the thing", "ai"), ("ask the thing", "human")])
+@pytest.mark.parametrize("action", ["resume", "cancel"])
+def test_pause_saves_usage_before_notification(env, prompt, orchestrator, action):
+    claude = env.tmp / "bin" / "claude"
+    code = claude.read_text().replace(
+        '"result": text, "is_error": False',
+        '"result": text, "is_error": False, "total_cost_usd": 0.2 if prompt == "approve" else 0.1, '
+        '"usage": {"input_tokens": 100, "output_tokens": 10}')
+    claude.write_text(code)
+    task = submit_as(env, prompt, orchestrator)
+    observed = []
+    other_engine = Engine(Store(str(env.tmp / "t.db")))
+
+    def notify(current):
+        if current.status != "waiting":
+            return
+        from slcloud import metrics
+        observed.append(metrics._prior_usage(env.store, task.id))
+        if action == "cancel":
+            other_engine.cancel("w1", task.id)
+        else:
+            env.eng.respond("w1", task.id, "approve")
+            resumed = worker.run_task(env.eng.claim(), env.deps)
+            assert resumed.status == "done", resumed.error
+
+    env.eng.notify = notify
+    result = worker.run_task(task, env.deps)
+    assert result.status == "waiting"
+    assert len(observed) == 1 and observed[0][0]["process_cost"] == 0.1
+    row = env.store.query("SELECT outcome, tokens_in, tokens_out, cost_usd FROM run_metrics WHERE task=?",
+                          (task.id,))[0]
+    if action == "cancel":
+        assert row == {"outcome": "cancelled", "tokens_in": 100, "tokens_out": 10, "cost_usd": 0.1}
+    else:
+        assert row == {"outcome": "done", "tokens_in": 200, "tokens_out": 20, "cost_usd": 0.2}
+    assert len(env.store.query("SELECT id FROM run_usage WHERE task=?", (task.id,))) == 1
+
+
+def test_cancel_before_pause_records_usage_once(env, monkeypatch):
+    claude = env.tmp / "bin" / "claude"
+    claude.write_text(claude.read_text().replace(
+        '"result": text, "is_error": False',
+        '"result": text, "is_error": False, "total_cost_usd": 0.1, '
+        '"usage": {"input_tokens": 100, "output_tokens": 10}'))
+    task = submit(env, "plan the thing")
+    gate = worker._gate
+    other_engine = Engine(Store(str(env.tmp / "t.db")))
+
+    def cancel_at_gate(*args):
+        gate(*args)
+        other_engine.cancel("w1", task.id)
+
+    monkeypatch.setattr(worker, "_gate", cancel_at_gate)
+    assert worker.run_task(task, env.deps).status == "cancelled"
+    row = env.store.query("SELECT outcome, tokens_in, tokens_out, cost_usd FROM run_metrics WHERE task=?",
+                          (task.id,))[0]
+    assert row == {"outcome": "cancelled", "tokens_in": 100, "tokens_out": 10, "cost_usd": 0.1}
+    assert not env.store.query("SELECT id FROM run_usage WHERE task=?", (task.id,))
+
+
+def test_cancel_during_pause_waits_for_usage(env, monkeypatch):
+    from slcloud import metrics
+
+    claude = env.tmp / "bin" / "claude"
+    claude.write_text(claude.read_text().replace(
+        '"result": text, "is_error": False',
+        '"result": text, "is_error": False, "total_cost_usd": 0.1, '
+        '"usage": {"input_tokens": 100, "output_tokens": 10}'))
+    task = submit(env, "plan the thing")
+    saving, release, cancelling, cancelled = (threading.Event() for _ in range(4))
+    save_usage = metrics.save_usage
+
+    def blocked_save(*args, **kwargs):
+        saving.set()
+        assert release.wait(10)
+        save_usage(*args, **kwargs)
+
+    def cancel():
+        cancelling.set()
+        other_engine.cancel("w1", task.id)
+        cancelled.set()
+
+    monkeypatch.setattr(metrics, "save_usage", blocked_save)
+    other_store = Store(str(env.tmp / "t.db"))
+    other_engine = Engine(other_store)
+    thread = threading.Thread(target=worker.run_task, args=(task, env.deps))
+    thread.start()
+    try:
+        assert saving.wait(10)
+        cancel_thread = threading.Thread(target=cancel)
+        cancel_thread.start()
+        assert cancelling.wait(10)
+        assert not cancelled.wait(0.1)
+    finally:
+        release.set()
+        thread.join(20)
+    cancel_thread.join(20)
+    assert not thread.is_alive() and not cancel_thread.is_alive() and cancelled.is_set()
+    row = env.store.query("SELECT outcome, tokens_in, tokens_out, cost_usd FROM run_metrics WHERE task=?",
+                          (task.id,))[0]
+    assert row == {"outcome": "cancelled", "tokens_in": 100, "tokens_out": 10, "cost_usd": 0.1}
+    assert len(env.store.query("SELECT id FROM run_usage WHERE task=?", (task.id,))) == 1
 
 
 def test_two_runs_one_repo(env):
@@ -238,7 +345,7 @@ def test_no_key_fails(env):
     store.exec("DELETE FROM keys")
     t = submit(env, "Fix the login redirect")
     r = worker.run_task(t, env.deps)
-    assert r.status == "failed" and r.error == "no anthropic key"
+    assert r.status == "failed" and r.error == "no key for anthropic"
 
 
 def test_turn_end_shapes():
@@ -251,12 +358,12 @@ def test_turn_end_shapes():
 
 def test_loop_once(env):
     assert worker.loop_once(env.deps) is False
-    env.eng.submit("w1", env.origin, "Fix the login redirect", "claude", "main", owner=env.chris)
+    env.eng.submit("w1", env.remote, "Fix the login redirect", "claude", "main", owner=env.chris)
     assert worker.loop_once(env.deps) is True
 
 
 def test_bad_base_fails_before_git(env):
-    env.eng.submit("w1", env.origin, "Fix the login redirect", "claude", "--upload-pack=x", owner=env.chris)
+    env.eng.submit("w1", env.remote, "Fix the login redirect", "claude", "--upload-pack=x", owner=env.chris)
     t = env.eng.claim()
     r = worker.run_task(t, env.deps)
     assert r.status == "failed" and r.error == "invalid base"
@@ -376,35 +483,57 @@ class _TurnProc:
         self.killed = True
 
 
-def test_cursor_queued_nudge_resumes_through_worker(env, monkeypatch):
+def _cursor_nudge_run(env, monkeypatch, stale_snapshot=False):
+    """Run a cursor task whose turn 1 gets one nudge queued; a 3rd turn fails the run, loudly."""
     from slcloud.drivers.cursor import CursorDriver
 
     t = submit(env, "go cursor", name="cur_run")
-    box = {"argvs": [], "seen": []}
+    box = {"argvs": [], "seen": [], "polls": 0}
     driver = []
+    snap_taken, stale = threading.Event(), threading.Event()
 
     def status(nid):
         return env.store.query("SELECT status FROM nudges WHERE id=?", (nid,))[0]["status"]
 
+    real_pending = env.eng.pending_nudges
+
+    def pending(task_id):
+        rows = real_pending(task_id)
+        box["polls"] += 1
+        if stale_snapshot and rows and stale.is_set() and not snap_taken.is_set():
+            # The pump read its snapshot before the resumed turn marked the nudge delivered.
+            snap_taken.set()
+            _wait_for(lambda: status(box["nid"]) == "delivered")
+        return rows
+
+    monkeypatch.setattr(env.eng, "pending_nudges", pending)
+
     def turn1():
         yield '{"type":"system","session_id":"c_1"}'
         box["nid"] = env.eng.add_nudge(t.id, env.chris, "use v2")
-        deadline = time.time() + 10
-        while time.time() < deadline and not driver[0].queue:
-            time.sleep(0.02)
-        time.sleep(0.4)  # several pump polls: queued stays pending, is not re-queued
+        assert _wait_for(lambda: driver[0].queue)
+        base = box["polls"]
+        assert _wait_for(lambda: box["polls"] >= base + 3)  # several pump polls while queued
+        if stale_snapshot:
+            stale.set()
+            assert _wait_for(snap_taken.is_set)
         box["seen"].append((status(box["nid"]), list(driver[0].queue)))
         yield '{"type":"result","result":"one","session_id":"c_1"}'
 
     def turn2():
         box["seen"].append((status(box["nid"]), list(driver[0].queue)))
+        if stale_snapshot:  # give the pump's stale poll the chance to land before this turn ends
+            base = box["polls"]
+            _wait_for(lambda: driver[0].queue or box["polls"] >= base + 3, secs=5)
         yield '{"type":"result","result":"two","session_id":"c_1"}'
 
-    turns = iter([turn1, turn2])
+    turns = [turn1, turn2]
 
     def start(argv):
         box["argvs"].append(argv)
-        return _TurnProc(next(turns))
+        if len(box["argvs"]) > len(turns):
+            raise AssertionError(f"unexpected turn {len(box['argvs'])}: nudge re-queued: {argv[-1]!r}")
+        return _TurnProc(turns[len(box["argvs"]) - 1])
 
     def fake_get_driver(agent, _start, session=None, slug=None, workdir="/work"):
         driver.append(CursorDriver(start, session))
@@ -412,6 +541,11 @@ def test_cursor_queued_nudge_resumes_through_worker(env, monkeypatch):
 
     monkeypatch.setattr(worker, "get_driver", fake_get_driver)
     r = worker.run_task(t, env.deps)
+    return t, r, box, status
+
+
+def test_cursor_queued_nudge_resumes_through_worker(env, monkeypatch):
+    t, r, box, status = _cursor_nudge_run(env, monkeypatch)
     assert r.status == "done", r.error
     assert len(box["argvs"]) == 2 and box["argvs"][1][-1] == "use v2"
     assert box["argvs"][1][box["argvs"][1].index("--resume") + 1] == "c_1"
@@ -421,6 +555,13 @@ def test_cursor_queued_nudge_resumes_through_worker(env, monkeypatch):
     assert ("notice", "nudges are off") not in texts(env, t.id)
     assert ("nudge", "use v2") in texts(env, t.id)
     assert ("result", "two") in texts(env, t.id)
+
+
+def test_cursor_nudge_not_requeued_after_stale_poll(env, monkeypatch):
+    """A pump poll that read the nudge as pending before the resume delivered it must not queue it again."""
+    t, r, box, status = _cursor_nudge_run(env, monkeypatch, stale_snapshot=True)
+    assert r.status == "done", r.error
+    assert len(box["argvs"]) == 2
 
 
 def test_failed_handshake_kills_sandbox(env, monkeypatch):
@@ -470,7 +611,7 @@ Q = "Which login page: web or mobile?"
 
 
 def submit_as(env, prompt, orchestrator, name="login_fix"):
-    env.eng.submit("w1", env.origin, prompt, "claude", "main", owner=env.chris, name=name,
+    env.eng.submit("w1", env.remote, prompt, "claude", "main", owner=env.chris, name=name,
                    orchestrator=orchestrator)
     return env.eng.claim()
 

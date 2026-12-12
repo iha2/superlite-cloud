@@ -12,3 +12,7 @@ __pycache__
 work
 docs
 tests
+web/node_modules
+web/.next
+docs-site
+Dockerfile.web

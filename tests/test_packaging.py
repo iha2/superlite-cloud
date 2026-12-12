@@ -4,7 +4,7 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
-TEXT_FILES = ["Dockerfile", "Dockerfile.worker", "compose.yaml", ".dockerignore", ".env.example"]
+TEXT_FILES = ["Dockerfile", "Dockerfile.web", "Dockerfile.worker", "compose.yaml", ".dockerignore", ".env.example"]
 
 
 def _compose() -> dict:
@@ -44,3 +44,32 @@ def test_sandbox_image_no_sock():
     ]
     assert mounting == ["worker"]
     assert "docker.sock" not in (ROOT / "Dockerfile.worker").read_text()
+
+
+def test_web_service_shape():
+    compose = _compose()
+    web = compose["services"]["web"]
+    assert web["build"]["dockerfile"].endswith("Dockerfile.web")
+    for key in ("ports", "volumes", "env_file"):
+        assert key not in web, key
+    assert web["environment"]["SLCLOUD_INTERNAL_URL"] == "http://server:8787"
+    assert compose["services"]["server"]["environment"]["SLCLOUD_WEB_URL"] == "http://web:3000"
+
+
+def test_web_image_pinned_nonroot():
+    text = (ROOT / "Dockerfile.web").read_text()
+    match = re.search(r"^ARG NODE_VERSION=(\d+\.\d+\.\d+)$", text, re.MULTILINE)
+    assert match is not None
+    assert text.count("FROM ") >= 2
+    copies = re.findall(r"^COPY --from=\S+ (?:--chown=\S+ )?(\S+)", text, re.MULTILINE)
+    assert sorted(copies) == ["/app/.next/standalone", "/app/.next/static", "/app/public"]
+    assert re.search(r"^USER node$", text, re.MULTILINE)
+    assert text.index("USER node") > text.rindex("COPY --from")
+    assert "apt-get" not in text and "docker.sock" not in text
+
+
+def test_python_image_node_free_and_ignore():
+    assert "node" not in (ROOT / "Dockerfile").read_text().lower()
+    ignore = (ROOT / ".dockerignore").read_text().split()
+    for name in ("web/node_modules", "web/.next", "docs-site"):
+        assert name in ignore

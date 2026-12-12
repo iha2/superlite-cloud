@@ -12,10 +12,12 @@ import socket
 import tempfile
 import threading
 import time
+from datetime import datetime, timezone
 
 from fastapi import FastAPI
+from starlette.concurrency import run_in_threadpool
 
-from . import accounts, auth, members, setup, tokens_page, webauth
+from . import accounts, auth, files, members, operator, setup, webapi, webproxy
 from .api import create_app
 from .config import Settings
 from .engine import Engine
@@ -39,16 +41,22 @@ def _parts(settings: Settings, runner=None):
     return store, vault, engine, deps
 
 
-WEB_EXACT = frozenset({"/signin", "/register", "/signout", "/setup", "/members", "/invites"})
-WEB_TREES = ("/tokens", "/members")  # the path itself or anything below it; "/tokensX" is not one of these
+PAGE_EXACT = frozenset({"/", "/favicon.ico"})
+PAGE_TREES = ("/signin", "/register", "/runs", "/repos", "/insights", "/tokens", "/members",
+              "/operator", "/settings", "/setup", "/_next")  # the path itself or anything below it
+WEB_API = "/web/api"
 log = logging.getLogger("slcloud")
 
 
-class _Front:
-    """Sends cookie-session pages to the web app and everything else to the bearer-guarded app."""
+def _under(path: str, tree: str) -> bool:
+    return path == tree or path.startswith(tree + "/")
 
-    def __init__(self, api: FastAPI, web: FastAPI):
-        self.api, self.web = api, web
+
+class _Front:
+    """Routes /web/api to the cookie JSON app, pages and /_next to the web proxy, the rest to the bearer app."""
+
+    def __init__(self, api: FastAPI, web: FastAPI, proxy=None):
+        self.api, self.web, self.proxy = api, web, proxy
 
     def __getattr__(self, name):
         return getattr(self.api, name)
@@ -56,8 +64,10 @@ class _Front:
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http":
             path = scope["path"]
-            if path in WEB_EXACT or any(path == t or path.startswith(t + "/") for t in WEB_TREES):
+            if _under(path, WEB_API):
                 return await self.web(scope, receive, send)
+            if self.proxy is not None and (path in PAGE_EXACT or any(_under(path, t) for t in PAGE_TREES)):
+                return await self.proxy(scope, receive, send)
         await self.api(scope, receive, send)
 
 
@@ -74,22 +84,32 @@ def build(settings: Settings, runner=None) -> _Front:
     mcp_app = mcp.streamable_http_app()  # serves /mcp
     app.mount("/", mcp_app)
 
+    proxy = webproxy.make_proxy(settings.web_url)
+
     @contextlib.asynccontextmanager
     async def lifespan(_app):
         log.warning("master key is not in backups: store SLCLOUD_MASTER_KEY somewhere safe")
-        async with mcp.session_manager.run():
-            yield
+        await run_in_threadpool(files.sweep_bundle_build_refs, settings.data_dir)
+        try:
+            async with mcp.session_manager.run():
+                yield
+        finally:
+            close = getattr(proxy, "aclose", None)  # the proxy's pooled client
+            if close is not None:
+                await close()
 
     app.router.lifespan_context = lifespan
     app.add_middleware(auth.BearerMiddleware, store=store)
     app.state.store, app.state.engine, app.state.worker_deps = store, engine, deps
 
-    who = webauth.session_principal(store, settings)
     web = FastAPI(title="slcloud web")
-    web.include_router(webauth.make_router(store, settings))
-    web.include_router(tokens_page.make_router(store, settings, who))
-    web.include_router(setup.page_router(who))
-    return _Front(app, web)
+    web.include_router(webapi.make_router(
+        {"store": store, "settings": settings, "engine": engine, "vault": vault}))
+    return _Front(app, web, proxy)
+
+
+class BadWorkspaceName(ValueError):
+    """A workspace name `slcloud init` may not use (it contains "/")."""
 
 
 def init_workspace(settings: Settings, name: str, member: str | None = None) -> tuple[str, str]:
@@ -107,13 +127,35 @@ def init_workspace(settings: Settings, name: str, member: str | None = None) -> 
         raise HandleTaken(member)
     ws = None
     try:
-        ws = auth.create_workspace(store, name)
+        with store._lock:  # the web's rule: unique (any case) and no "/"; checked with the insert
+            try:
+                operator.check_new_workspace_name(store, name)  # Conflict (409) when taken
+            except ValueError as e:
+                raise BadWorkspaceName(str(e)) from None
+            ws = auth.create_workspace(store, name)
         mid = members.create_member(store, ws, member, None, "admin")
+        # Only the first workspace gets an automatic operator. Existing installations must
+        # explicitly bootstrap an enrolled admin, even if they have no operators yet.
+        with store._lock:
+            db = store._db
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                first = db.execute("SELECT COUNT(*) FROM workspaces").fetchone()[0] == 1
+                if first and not db.execute("SELECT 1 FROM operators LIMIT 1").fetchone():
+                    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    db.execute("INSERT INTO operators(member,granted_by,at) VALUES(?,?,?)", (mid, mid, now))
+                    db.execute("INSERT INTO audit(at,actor,workspace,action,target,detail) VALUES(?,?,?,?,?,?)",
+                               (now, mid, None, "operator.bootstrap", mid, ""))
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
         token = auth.create_token(store, ws, "admin", mid, "setup")
         return token, accounts.create_invite(store, mid, time.time())
     except BaseException:
         if ws is not None:  # leave no half-made workspace behind
             with store._lock:
+                store.exec("DELETE FROM operators WHERE member IN (SELECT id FROM members WHERE workspace=?)", (ws,))
                 for table in ("invites", "tokens", "members"):
                     store.exec(f"DELETE FROM {table} WHERE workspace=?", (ws,))
                 store.exec("DELETE FROM workspaces WHERE id=?", (ws,))
@@ -122,13 +164,21 @@ def init_workspace(settings: Settings, name: str, member: str | None = None) -> 
 
 def run_worker(settings: Settings, runner=None, poll: float = 2.0, stop=lambda: False) -> None:
     """Claim and run tasks until `stop()` is true or the process is interrupted."""
+    from . import inventory
+
     *_, deps = _parts(settings, runner)
+    inventory_stop = threading.Event()
+    inventory_thread = threading.Thread(target=inventory.maintain, args=(settings, deps.runner, inventory_stop),
+                                        daemon=True)
+    inventory_thread.start()
     try:
         while not stop():
             if not loop_once(deps):
                 time.sleep(poll)
     except KeyboardInterrupt:
         pass
+    finally:
+        inventory_stop.set()
 
 
 class _ProbeServer:

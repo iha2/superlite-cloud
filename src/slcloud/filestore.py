@@ -87,13 +87,14 @@ def get(store, task_id: str) -> dict | None:
             "plans": json.loads(r["plans"] or "[]"), "edits": edits}
 
 
-def set_edits(store, task_id: str, sha: str, files: list[str]) -> None:
+def set_edits(store, task_id: str, sha: str, files: list[str]):
     with store._lock:
         if _row(store, task_id) is None:
             store.exec("INSERT INTO task_files(task_id, state, pushed, bundle, plans, updated) "
                        "VALUES(?,?,0,'','[]',?)", (task_id, "gated", _now()))
         store.exec("UPDATE task_files SET edits_sha=?, edits_files=?, updated=? WHERE task_id=?",
                    (sha, json.dumps(files), _now(), task_id))
+    return store
 
 
 def clear(store, task_id: str) -> None:

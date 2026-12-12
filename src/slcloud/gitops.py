@@ -13,8 +13,6 @@ from slcloud.errors import Rejected
 _ENV = {
     "GIT_TERMINAL_PROMPT": "0",
     "GIT_ALLOW_PROTOCOL": "file:git:http:https:ssh",
-    "GIT_AUTHOR_NAME": "superlite",
-    "GIT_AUTHOR_EMAIL": "superlite@localhost",
     "GIT_COMMITTER_NAME": "superlite",
     "GIT_COMMITTER_EMAIL": "superlite@localhost",
 }
@@ -30,8 +28,18 @@ class HandBack:
     fetch: str
 
 
-def _git(args: list[str], cwd: str | None = None) -> subprocess.CompletedProcess:
-    env = {**os.environ, **_ENV}
+def author_env(name: str, email: str) -> dict[str, str]:
+    """GIT_AUTHOR_* for one person. Newlines and NULs are rejected."""
+    for what, v in (("name", name), ("email", email)):
+        if not isinstance(v, str) or not v.strip() or any(c in v for c in "\n\r\x00"):
+            raise Rejected(f"invalid author {what}")
+    return {"GIT_AUTHOR_NAME": name.strip(), "GIT_AUTHOR_EMAIL": email.strip()}
+
+
+def _git(args: list[str], cwd: str | None = None, author: dict | None = None) -> subprocess.CompletedProcess:
+    # Without an author (standalone hand-back) git falls back to the factory identity.
+    env = {**os.environ, "GIT_AUTHOR_NAME": _ENV["GIT_COMMITTER_NAME"],
+           "GIT_AUTHOR_EMAIL": _ENV["GIT_COMMITTER_EMAIL"], **_ENV, **(author or {})}
     return subprocess.run(["git", *args], cwd=cwd, env=env,
                           capture_output=True, text=True, timeout=600)
 
@@ -57,7 +65,8 @@ def clone_at(repo: str, base: str, dest: str) -> str:
     return _git(["rev-parse", "HEAD"], cwd=dest).stdout.strip()
 
 
-def hand_back(workdir: str, branch: str, out_dir: str, push: bool = True) -> HandBack:
+def hand_back(workdir: str, branch: str, out_dir: str, push: bool = True,
+              author: dict | None = None) -> HandBack:
     _check_arg(branch, "branch")
     if _git(["check-ref-format", "--branch", branch]).returncode != 0:
         raise Rejected("invalid branch")
@@ -66,7 +75,7 @@ def hand_back(workdir: str, branch: str, out_dir: str, push: bool = True) -> Han
     _git(["add", "-A", "--", ".", ":(exclude,glob)**/.env", ":(exclude,glob)**/.env.*"],
          cwd=workdir)
     if _git(["status", "--porcelain"], cwd=workdir).stdout.strip():
-        r = _git(["commit", "--quiet", "-m", f"superlite: {branch}"], cwd=workdir)
+        r = _git(["commit", "--quiet", "-m", f"superlite: {branch}"], cwd=workdir, author=author)
         if r.returncode != 0:
             raise Rejected("commit failed")
     sha = _git(["rev-parse", "HEAD"], cwd=workdir).stdout.strip()

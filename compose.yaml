@@ -7,6 +7,7 @@ services:
     environment:
       SLCLOUD_URL: ${SLCLOUD_URL:-http://localhost:8787}
       SLCLOUD_DATA: ${SLCLOUD_DATA:-/srv/slcloud/data}
+      SLCLOUD_WEB_URL: http://web:3000
     command: ["slcloud", "serve"]
     ports:
       # Loopback only. Public traffic reaches the server through the caddy service.
@@ -16,6 +17,18 @@ services:
       # SLCLOUD_DATA to the host docker daemon as sandbox mount sources, so the path must
       # be identical on the host, the server and the worker.
       - ${SLCLOUD_DATA:-/srv/slcloud/data}:${SLCLOUD_DATA:-/srv/slcloud/data}
+    restart: unless-stopped
+
+  # The web app. Stateless: no published port, no volume, no env_file, no secret. Only the
+  # server reaches it (http://web:3000) and the browser only talks to the server.
+  # Podman with SELinux: add `security_opt: ["label=disable"]` to this service in a local
+  # override file if the container cannot read its own files.
+  web:
+    build:
+      context: ./web
+      dockerfile: ../Dockerfile.web
+    environment:
+      SLCLOUD_INTERNAL_URL: http://server:8787
     restart: unless-stopped
 
   # Optional HTTPS front door. Start it with `docker compose --profile https up`.

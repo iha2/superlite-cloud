@@ -91,7 +91,7 @@ def test_publish_bundle_fallback(penv):
 
 def test_publish_before_claim(penv):
     t = gated(penv)
-    penv.eng.submit("w1", penv.origin, "other", "claude", "main", owner=penv.chris)
+    penv.eng.submit("w1", penv.remote, "other", "claude", "main", owner=penv.chris)
     filestore.request_publish(penv.store, t.id)
     assert worker.loop_once(penv.deps) is True
     assert filestore.get(penv.store, t.id)["state"] == "ready"
@@ -117,7 +117,8 @@ def test_resume_fast_forwards_edits(penv):
     assert origin_show(penv, f"{r.result['branch']}:README.md") == "edited text\n"
     out = origin_show(penv, f"{r.result['branch']}:out.txt")
     assert worker.answer_for("approve", edited) in out
-    assert filestore.get(penv.store, t.id) is None
+    final = filestore.get(penv.store, t.id)  # the gate row is gone; the handed-back commit replaces it
+    assert final["sha"] == r.result["sha"] and final["edits"] is None
     cache = cache_of(penv, t)
     p = subprocess.run(["git", "-C", cache.path, "rev-parse", "-q", "--verify",
                         files.edits_ref(t.id)], capture_output=True)
@@ -131,7 +132,8 @@ def test_resume_without_edits_unchanged(penv):
     assert r.status == "done", r.error
     out = origin_show(penv, f"{r.result['branch']}:out.txt")
     assert out.splitlines()[-1] == "approve"
-    assert filestore.get(penv.store, t.id) is None
+    final = filestore.get(penv.store, t.id)
+    assert final["sha"] == r.result["sha"] and final["edits"] is None
 
 
 def test_handback_after_publish_keeps_name(penv):

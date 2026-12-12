@@ -1,0 +1,24 @@
+{
+ "workspaces": {
+  "acme": "w_2fb1905d"
+ },
+ "tasks": {
+  "running": "t_c17b861313a9",
+  "plan": "t_783c6b9772a1",
+  "question": "t_7f4dbea7bcd9",
+  "pushed": "t_0f6e88b37fb0",
+  "bundle": "t_702ec217bd41",
+  "failed": "t_da98fbb5dccd",
+  "cancelled": "t_63503f9cf572",
+  "beta_done": "t_59bc0333d931",
+  "queued": "t_a34dd480c81f"
+ },
+ "creds": {
+  "ada_token": "slc_6d5f29196be49ad78a7d7a3451b9fc2f",
+  "cara_token": "slc_2b570adfe9d4401726a788b7d3e3a8d6",
+  "bob_token": "slc_4ff7d6a6b6783a0302bc1a78af612897",
+  "bob_invite": "WjLx59knbwpkIhm4u8ndhVcpULebwp-I",
+  "dan_token": "slc_0f565f1531c65cc46b4f206262e1913b"
+ },
+ "password": "correct horse battery"
+}

@@ -5,7 +5,7 @@ from __future__ import annotations
 import functools
 import json
 
-from slcloud import auth, files, filestore, learning, repocache, runs
+from slcloud import auth, files, filestore, learning, members, repocache, runs
 from slcloud.errors import BadTransition, NotFound, Rejected
 
 try:  # mcp 1.x
@@ -45,14 +45,17 @@ def tools(engine, store, settings, whoami) -> dict:
         """Queue a task: the agent plans first and waits for approval.
 
         orchestrator "human" makes the run stop on questions and the plan until you reply."""
-        t = engine.submit(ws(), repo, prompt, agent, base, owner=whoami().member,
+        p = whoami()
+        members.require_email(store, p.workspace, p.member)
+        t = engine.submit(p.workspace, repo, prompt, agent, base, owner=p.member,
                           orchestrator=orchestrator).public()
         return {"task_id": t["id"], "status": t["status"]}
 
     @guard
     def get_task(task_id: str):
         """Return one task."""
-        return runs.get_run(store, whoami(), task_id).public()
+        p = whoami()
+        return runs.get_run(store, p, task_id, need="view").public()
 
     @guard
     def list_tasks():
@@ -62,29 +65,34 @@ def tools(engine, store, settings, whoami) -> dict:
     @guard
     def get_question(task_id: str):
         """Return the current masked question for a task waiting for an answer."""
-        t = runs.get_run(store, whoami(), task_id)
+        p = whoami()
+        t = runs.get_run(store, p, task_id, need="view")
         rows = store.query(
             "SELECT e.data FROM events e JOIN tasks t ON t.id=e.task "
             "WHERE t.id=? AND t.status='waiting' AND t.waiting_on='question' AND e.kind='question' "
             "ORDER BY e.id DESC LIMIT 1", (t.id,))
-        return {"question": json.loads(rows[0]["data"]).get("text") if rows else None}
+        question = json.loads(rows[0]["data"]).get("text") if rows else None
+        return {"question": question}
 
     @guard
     def respond(task_id: str, answer: str):
         """Answer a waiting task, for example approve."""
-        t = runs.get_run(store, whoami(), task_id)
-        return engine.respond(ws(), t.id, answer).public()
+        p = whoami()
+        t = runs.get_run(store, p, task_id, need="edit")
+        return engine.respond(p.workspace, t.id, answer).public()
 
     @guard
     def cancel_task(task_id: str):
         """Cancel a task."""
-        t = runs.get_run(store, whoami(), task_id)
-        return engine.cancel(ws(), t.id).public()
+        p = whoami()
+        t = runs.get_run(store, p, task_id, need="edit")
+        return engine.cancel(p.workspace, t.id).public()
 
     @guard
     def fetch_command(task_id: str):
         """Return the git command that fetches a finished task's branch."""
-        t = runs.get_run(store, whoami(), task_id).public()
+        p = whoami()
+        t = runs.get_run(store, p, task_id, need="view").public()
         if t["status"] != "done":
             return {"error": "task is not done"}
         res = t.get("result") or {}
@@ -119,9 +127,9 @@ def tools(engine, store, settings, whoami) -> dict:
         """Approved lessons the team has agreed on."""
         return learning.lessons(store, ws())
 
-    def load(ref):
+    def load(ref, need="view"):
         """The waiting run and its published row, or an error dict."""
-        task = runs.get_run(store, whoami(), ref)
+        task = runs.get_run(store, whoami(), ref, need=need)
         if task.status != "waiting":
             return None, None, {"error": f"run is {task.status}, not waiting"}
         if task.waiting_on == "question":
@@ -155,7 +163,7 @@ def tools(engine, store, settings, whoami) -> dict:
     @guard
     def write_file(ref: str, path: str, text: str):
         """Write one file of a waiting run as a new commit on top of the edits."""
-        task, row, err = load(ref)
+        task, row, err = load(ref, "edit")
         if err:
             return err
         sha, changed = files.write_file(

@@ -3,7 +3,7 @@ import subprocess
 
 import pytest
 
-from slcloud import files
+from slcloud import files, repocache
 from slcloud.errors import NotFound
 from slcloud.repocache import RepoCache
 
@@ -42,7 +42,15 @@ def origin(tmp_path):
 
 
 @pytest.fixture
-def setup(tmp_path, origin, git_env):
+def setup(tmp_path, origin, git_env, monkeypatch):
+    real_git = repocache._git
+
+    def git_with_local_origin(args, *a, **kw):
+        if kw.get("protocols") == "https:ssh":
+            kw["protocols"] = "file"
+        return real_git(args, *a, **kw)
+
+    monkeypatch.setattr(repocache, "_git", git_with_local_origin)
     env = {**os.environ, **git_env}
     cache = RepoCache(str(tmp_path / "c.git"), origin)
     cache.fetch()

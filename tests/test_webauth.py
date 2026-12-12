@@ -1,47 +1,18 @@
+"""Sign-in, register and sign-out through /web/api JSON, plus the session principal."""
+import threading
+import time
+
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
-from slcloud import webauth
+from slcloud import accounts, auth, members, webapi, webauth
 from slcloud.config import Settings
 from slcloud.store import Store
+from slcloud.webapi import account as account_routes
 
 OK = "https://cloud.example.com"
-
-
-class FakeAccounts:
-    def __init__(self):
-        self.calls, self.signed_out = [], []
-        self.fail_redeem = False
-
-    def origin_ok(self, origin, public_url):
-        self.calls.append("origin_ok")
-        return origin == public_url
-
-    def sign_in(self, store, handle, password, now):
-        self.calls.append("sign_in")
-        return "SID123" if (handle, password) == ("pat", "correct horse battery") else None
-
-    def session_member(self, store, sid, now):
-        self.calls.append("session_member")
-        return "m_1a2b3c4d" if sid == "SID123" else None
-
-    def invite_info(self, store, code, now):
-        self.calls.append("invite_info")
-        if code == "X":
-            return {"handle": "pat", "email": "pat@example.com"}
-        if code == "XSS":
-            return {"handle": "<b>pat</b>", "email": "a&b@example.com"}
-        return None
-
-    def redeem(self, store, code, password, now):
-        self.calls.append("redeem")
-        if len(password) < 12:
-            raise ValueError("short")
-        return "m_1a2b3c4d"
-
-    def sign_out(self, store, sid):
-        self.signed_out.append(sid)
+PW = "correct horse battery"
 
 
 def settings(url=OK, tmp="/tmp"):
@@ -51,72 +22,107 @@ def settings(url=OK, tmp="/tmp"):
 @pytest.fixture
 def env(tmp_path):
     store = Store(str(tmp_path / "s.db"))
-    store.exec("INSERT INTO members(id,workspace,handle,email,role,locked) VALUES('m_1a2b3c4d','w_ab12','pat','pat@example.com','member',0)")
-    return store
+    ws = auth.create_workspace(store, "acme")
+    pat = members.create_member(store, ws, "pat", "pat@example.com", "member")
+    store.exec("UPDATE members SET password=? WHERE id=?", (accounts.hash_password(PW), pat))
+    return store, ws, pat
 
 
-def client(store, url=OK, fake=None):
-    fake = fake or FakeAccounts()
+def client(store, url=OK):
+    s = settings(url)
     app = FastAPI()
-    app.include_router(webauth.make_router(store, settings(url), accounts=fake))
-    return TestClient(app, base_url=url, follow_redirects=False), fake
+    app.include_router(webapi.make_router({"store": store, "settings": s}))
+    return TestClient(app, base_url=url, follow_redirects=False), s
 
 
-FORM = {"handle": "pat", "password": "correct horse battery"}
+def post(c, path, body, origin=OK):
+    return c.post(f"/web/api{path}", json=body, headers={"Origin": origin} if origin else {})
 
 
 def test_cookie_flags(env):
-    c, _ = client(env)
-    r = c.post("/signin", data=FORM, headers={"Origin": OK})
-    assert r.status_code == 303 and r.headers["location"] == "/tokens"
+    c, _ = client(env[0])
+    r = post(c, "/signin", {"handle": "pat", "password": PW})
+    assert r.status_code == 200
     sc = r.headers["set-cookie"]
-    assert "sid=SID123" in sc and "HttpOnly" in sc and "SameSite=strict" in sc.replace("Strict", "strict")
-    assert "Max-Age=43200" in sc and "Secure" in sc
-    c2, _ = client(env, url="http://localhost:8787")
-    sc2 = c2.post("/signin", data=FORM, headers={"Origin": "http://localhost:8787"}).headers["set-cookie"]
+    assert "sid=" in sc and "HttpOnly" in sc and "samesite=strict" in sc.lower()
+    assert "Max-Age=43200" in sc and "Secure" in sc and "Path=/" in sc
+    assert r.headers["cache-control"] == "no-store"
+    c2, _ = client(env[0], url="http://localhost:8787")
+    sc2 = post(c2, "/signin", {"handle": "pat", "password": PW}, "http://localhost:8787").headers["set-cookie"]
     assert "Secure" not in sc2 and "HttpOnly" in sc2
 
 
-def test_origin_mismatch(env):
-    c, fake = client(env)
-    assert c.post("/signin", data=FORM, headers={"Origin": "https://evil.example"}).status_code == 403
-    assert c.post("/signin", data=FORM).status_code == 403
-    assert "sign_in" not in fake.calls
+def test_origin_mismatch(env, monkeypatch):
+    calls = []
+    monkeypatch.setattr(account_routes.accounts, "sign_in", lambda *a: calls.append(a))
+    c, _ = client(env[0])
+    for origin in ("https://evil.example", None):
+        r = post(c, "/signin", {"handle": "pat", "password": PW}, origin)
+        assert r.status_code == 403 and "error" in r.json() and "set-cookie" not in r.headers
+    assert post(c, "/register", {"code": "x", "password": PW}, "https://evil.example").status_code == 403
+    assert post(c, "/signout", {}, None).status_code == 403
+    assert calls == []
 
 
 def test_same_error_bad_handle_and_password(env):
-    c, _ = client(env)
-    a = c.post("/signin", data={"handle": "ghost", "password": "x"}, headers={"Origin": OK})
-    b = c.post("/signin", data={"handle": "pat", "password": "x"}, headers={"Origin": OK})
+    c, _ = client(env[0])
+    a = post(c, "/signin", {"handle": "ghost", "password": "x"})
+    b = post(c, "/signin", {"handle": "pat", "password": "x"})
     assert a.status_code == b.status_code == 401 and a.text == b.text
-    assert "set-cookie" not in a.headers
+    assert "set-cookie" not in a.headers and "set-cookie" not in b.headers
 
 
-def test_register_shows_handle_email(env):
-    c, _ = client(env)
-    t = c.get("/register?code=X").text
-    assert "pat" in t and "pat@example.com" in t
-    x = c.get("/register?code=XSS").text
-    assert "<b>pat</b>" not in x and "&lt;b&gt;pat&lt;/b&gt;" in x
-    assert c.get("/register?code=nope").status_code == 404
+def test_lockout_after_five_misses(env):
+    c, _ = client(env[0])
+    for _ in range(5):
+        assert post(c, "/signin", {"handle": "pat", "password": "wrong password!!"}).status_code == 401
+    r = post(c, "/signin", {"handle": "pat", "password": PW})
+    assert r.status_code == 401 and "set-cookie" not in r.headers
+
+
+def test_invite_info_is_json_not_html(env):
+    store, ws, pat = env
+    code = accounts.create_invite(store, pat, time.time())
+    c, _ = client(store)
+    r = c.get(f"/web/api/invites/{code}")
+    assert r.status_code == 200 and r.json() == {"handle": "pat", "email": "pat@example.com"}
+    assert r.headers["content-type"].startswith("application/json")
+    xss = members.create_member(store, ws, "x-ss", "a&b@example.com", "member")
+    body = c.get(f"/web/api/invites/{accounts.create_invite(store, xss, time.time())}").json()
+    assert body["email"] == "a&b@example.com"  # data is returned verbatim: the web app escapes on render
+    assert c.get("/web/api/invites/nope").status_code == 404
 
 
 def test_register_post(env):
-    c, fake = client(env)
-    r = c.post("/register", data={"code": "X", "password": "correct horse battery"}, headers={"Origin": OK})
-    assert r.status_code == 303 and "sid=SID123" in r.headers["set-cookie"]
-    short = c.post("/register", data={"code": "X", "password": "short"}, headers={"Origin": OK})
-    assert short.status_code == 400 and "12 characters" in short.text
-    assert c.post("/register", data={"code": "X", "password": "p" * 12}).status_code == 403
+    store, ws, pat = env
+    code = accounts.create_invite(store, pat, time.time())
+    c, _ = client(store)
+    r = post(c, "/register", {"code": code, "password": PW})
+    assert r.status_code == 200 and "sid=" in r.headers["set-cookie"]
+    code = accounts.create_invite(store, pat, time.time())
+    short = post(c, "/register", {"code": code, "password": "short"})
+    assert short.status_code == 400 and "12 characters" in short.json()["error"]
+    assert post(c, "/register", {"code": code, "password": "p" * 12}, None).status_code == 403
 
 
 def test_no_cookie_none(env):
-    fake = FakeAccounts()
-    who = webauth.session_principal(env, settings(), accounts=fake)
+    store, *_ = env
+
+    class Fake:
+        calls = []
+
+        def session_member(self, store, sid, now):
+            self.calls.append(sid)
+            return "m_found" if sid == "SID123" else None
+
+    store.exec("INSERT INTO members(id,workspace,handle,email,role,locked) "
+               "VALUES('m_found','w_ab12','pat2','p@example.com','member',0)")
+    fake = Fake()
+    who = webauth.session_principal(store, settings(), accounts=fake)
     app = FastAPI()
 
     @app.get("/me")
-    def me(request: __import__("fastapi").Request):
+    def me(request: Request):
         p = who(request)
         return None if p is None else {"w": p.workspace, "role": p.role, "m": p.member, "h": p.handle}
 
@@ -126,37 +132,44 @@ def test_no_cookie_none(env):
     c.cookies.set("sid", "bad")
     assert c.get("/me").json() is None
     c.cookies.set("sid", "SID123")
-    assert c.get("/me").json() == {"w": "w_ab12", "role": "member", "m": "m_1a2b3c4d", "h": "pat"}
-    env.exec("UPDATE members SET locked=1")
+    assert c.get("/me").json() == {"w": "w_ab12", "role": "member", "m": "m_found", "h": "pat2"}
+    store.exec("UPDATE members SET locked=1")
     assert c.get("/me").json() is None
 
 
 def test_signout_clears(env):
-    c, fake = client(env)
-    c.cookies.set("sid", "SID123")
-    r = c.post("/signout", headers={"Origin": OK})
-    assert fake.signed_out == ["SID123"]
-    assert r.status_code == 303
+    store, *_ = env
+    c, _ = client(store)
+    assert post(c, "/signin", {"handle": "pat", "password": PW}).status_code == 200
+    assert c.get("/web/api/me").status_code == 200
+    sid = c.cookies.get("sid")
+    r = post(c, "/signout", {})
+    assert r.status_code == 200
     sc = r.headers["set-cookie"]
     assert "sid=" in sc and ("Max-Age=0" in sc or "expires" in sc.lower())
-    assert c.post("/signout").status_code == 403
+    c.cookies.clear()
+    c.cookies.set("sid", sid)  # replaying the old cookie: the server side session is gone
+    assert c.get("/web/api/me").status_code == 401
+    assert post(c, "/signout", {}, None).status_code == 403
 
 
-def test_scrypt_work_runs_off_the_event_loop(env):
-    import threading
+def test_scrypt_work_runs_off_the_event_loop(env, monkeypatch):
+    store, ws, pat = env
+    seen = {}
+    real_in, real_redeem = accounts.sign_in, accounts.redeem
 
-    class Slow(FakeAccounts):
-        def sign_in(self, store, handle, password, now):
-            self.thread = threading.current_thread()
-            return super().sign_in(store, handle, password, now)
+    def sign_in(*a):
+        seen["in"] = threading.current_thread()
+        return real_in(*a)
 
-        def redeem(self, store, code, password, now):
-            self.rthread = threading.current_thread()
-            return super().redeem(store, code, password, now)
+    def redeem(*a):
+        seen["redeem"] = threading.current_thread()
+        return real_redeem(*a)
 
-    fake = Slow()
-    c, _ = client(env, fake=fake)
-    assert c.post("/signin", data=FORM, headers={"Origin": OK}).status_code == 303
-    assert fake.thread is not threading.main_thread()
-    c.post("/register", data={"code": "X", "password": "correct horse battery"}, headers={"Origin": OK})
-    assert fake.rthread is not threading.main_thread() and fake.thread is not threading.main_thread()
+    monkeypatch.setattr(account_routes.accounts, "sign_in", sign_in)
+    monkeypatch.setattr(account_routes.accounts, "redeem", redeem)
+    c, _ = client(store)
+    assert post(c, "/signin", {"handle": "pat", "password": PW}).status_code == 200
+    code = accounts.create_invite(store, pat, time.time())
+    assert post(c, "/register", {"code": code, "password": PW}).status_code == 200
+    assert seen["in"] is not threading.main_thread() and seen["redeem"] is not threading.main_thread()

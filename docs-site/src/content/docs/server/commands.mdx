@@ -22,11 +22,12 @@ flowchart LR
 
 ## How it works
 
-`slcloud` is one program with two kinds of commands. Admin commands (`init`, `token`, `member`, `invite`, `backup`, `restore`) open the database in the data folder, so you run them where that folder is, for example `docker compose exec server slcloud init`. Client commands (`key set`, `connect`, `sync`) call the server over REST, so they need `SLCLOUD_URL` and `SLCLOUD_TOKEN`. Without both, they stop with `set SLCLOUD_URL and SLCLOUD_TOKEN`.
+`slcloud` is one program with two kinds of commands. Admin commands (`init`, `operator add`, `token`, `member`, `invite`, `backup`, `restore`) open the database in the data folder, so you run them where that folder is, for example `docker compose exec server slcloud init`. Client commands (`key set`, `connect`, `sync`) call the server over REST, so they need `SLCLOUD_URL` and `SLCLOUD_TOKEN`. Without both, they stop with `set SLCLOUD_URL and SLCLOUD_TOKEN`.
 
 | Command | What it does |
 |---|---|
 | `slcloud init [name] [--member <handle>]` | Creates a workspace (default name `team`) and its admin member. Prints `token:` and `invite:`. Without `--member` the handle is `<name>-admin`. |
+| `slcloud operator add <handle>` | Promotes an active, enrolled admin when no operator exists. |
 | `slcloud token create <workspace> <role> --member <handle> [--email <email>]` | Prints a new token. The role is `admin` or `member`. A new handle needs `--email`. |
 | `slcloud member list` | Prints handle, email and role for each member. |
 | `slcloud member rename`, `email`, `role` | Changes one member. Add `--workspace` when more than one workspace exists. |
@@ -38,6 +39,8 @@ flowchart LR
 | `slcloud serve`, `slcloud worker` | Run the server on port 8787, or the worker loop. |
 
 The full table with every flag lives in [the CLI reference](/superlite-cloud/reference/cli/).
+
+For an existing installation with no operator, run `docker compose exec server slcloud operator add <handle>`. This privileged local command invalidates the chosen admin's outstanding invites and refuses if any operator exists. Restrict access to the server and its data directory.
 
 ## Example: set up a team
 

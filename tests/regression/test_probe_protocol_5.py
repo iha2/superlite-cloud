@@ -10,7 +10,7 @@ import threading
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 ADAPTER = ROOT / 'tests/regression/probe_adapter.py'
 ENTRY = 'request'
-INPUT = ('POST', '/', '{')
+INPUT = ('POST', '/web/api/nope', '{')  # was '/': pages now proxy to Next.js (502 when it is down)
 EXPECT = {'status': [200, 201, 202, 204, 400, 404, 405, 411, 413, 414, 415, 422, 431]}
 TIMEOUT = 10.0
 TRACE = "Traceback (most recent call last)"

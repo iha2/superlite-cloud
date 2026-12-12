@@ -33,6 +33,7 @@ class RpcDriver(Driver):
         self._waiters: dict[int, tuple[threading.Event, list]] = {}
         self._lock = threading.Lock()
         self._id = 0
+        self._model: str | None = None
 
     # -- plumbing
     def _send(self, method: str, params: dict | None = None, *, notify: bool = False,
@@ -74,6 +75,7 @@ class RpcDriver(Driver):
                     box.append(msg)
                     ev.set()
                     continue
+                self._note_usage(msg)
                 self._q.put(line)
                 if self._finished(msg):
                     break
@@ -86,6 +88,9 @@ class RpcDriver(Driver):
 
     def _finished(self, msg) -> bool:
         return False
+
+    def _note_usage(self, msg) -> None:
+        """Hook: read token usage off one message from the agent. Never raises."""
 
     def _launch(self) -> None:
         self.proc = self._start(list(self.cmd))
@@ -116,8 +121,18 @@ def _parse(line: str):
     return msg if isinstance(msg, dict) else None
 
 
+def _token_count(value) -> int:
+    """Convert untrusted protocol token counts into a safe non-negative integer."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+
 class CodexDriver(RpcDriver):
     cmd = ["codex", "app-server"]
+
+    def __init__(self, start: Callable[[list[str]], Proc], session: str | None = None,
+                 slug: str | None = None, workdir: str = "/work") -> None:
+        super().__init__(start, session, slug, workdir)
+        self._turn_usage: dict[str, dict] = {}
 
     def start(self, prompt: str) -> None:
         self._launch()
@@ -129,6 +144,8 @@ class CodexDriver(RpcDriver):
             else:
                 res = self._call("thread/start", {})
             self.session = (res.get("thread") or {}).get("id") or self.session
+            if isinstance(res.get("model"), str):
+                self._model = res["model"]
             self._send("turn/start", {"threadId": self.session,
                                       "input": [{"type": "text", "text": prompt}]}, track=False)
         except BaseException:
@@ -149,6 +166,48 @@ class CodexDriver(RpcDriver):
 
     def _finished(self, msg) -> bool:
         return bool(msg) and msg.get("method") == "turn/completed"
+
+    def _note_usage(self, msg) -> None:
+        if not isinstance(msg, dict):
+            return
+        method = msg.get("method")
+        p = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+        if method == "turn/started":
+            turn = p.get("turn") if isinstance(p.get("turn"), dict) else {}
+            turn_id = turn.get("id")
+            if isinstance(turn_id, str) and turn_id:
+                self._turn_usage.setdefault(turn_id, {
+                    "input": 0, "output": 0, "total_input": None, "total_output": None, "seen_totals": set()})
+            return
+        if method != "thread/tokenUsage/updated":
+            return
+        turn_id = p.get("turnId")
+        if not isinstance(turn_id, str) or turn_id not in self._turn_usage:
+            return
+        tu = p.get("tokenUsage") if isinstance(p.get("tokenUsage"), dict) else {}
+        last = tu.get("last")
+        total = tu.get("total")
+        if not isinstance(last, dict) or not isinstance(total, dict):
+            return
+        model = p.get("model") or tu.get("model") or self._model
+        # total is cumulative for the thread, while last is the latest increment. Use last
+        # for the first active-turn event, then total deltas so duplicate snapshots add zero.
+        usage = self._turn_usage[turn_id]
+        total_in, total_out = _token_count(total.get("inputTokens")), _token_count(total.get("outputTokens"))
+        snapshot = (total_in, total_out)
+        if snapshot in usage["seen_totals"]:
+            return
+        usage["seen_totals"].add(snapshot)
+        for key, current, previous, increment in (
+                ("input", total_in, usage["total_input"], _token_count(last.get("inputTokens"))),
+                ("output", total_out, usage["total_output"], _token_count(last.get("outputTokens")))):
+            if previous is not None and current >= previous:
+                increment = current - previous
+            usage[key] += increment
+            usage[f"total_{key}"] = current
+        inp = sum(turn_usage["input"] for turn_usage in self._turn_usage.values())
+        out = sum(turn_usage["output"] for turn_usage in self._turn_usage.values())
+        self._add_usage(model, inp, out, replace=True)
 
     def events(self, line: str) -> list[dict]:
         msg = _parse(line)

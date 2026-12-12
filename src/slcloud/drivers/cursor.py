@@ -63,6 +63,7 @@ class CursorDriver(Driver):
         e = _json(line)
         if not e:
             return
+        self._stream_usage(e)
         if isinstance(e.get("session_id"), str):
             self.session = e["session_id"]
         if e.get("type") == "result" and isinstance(e.get("result"), str):

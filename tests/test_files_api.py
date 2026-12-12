@@ -1,7 +1,9 @@
+import os
+
 import pytest
 from fastapi.testclient import TestClient
 
-from slcloud import files, filestore, members
+from slcloud import bundles, files, filestore, members, repos
 from slcloud.api import create_app
 from slcloud.auth import Principal
 from slcloud.config import Settings
@@ -20,17 +22,23 @@ def world(tmp_path, monkeypatch):
     eng = Engine(st)
     pat = members.create_member(st, "w_ab12", "pat", "pat@example.com", "member")
     chris = members.create_member(st, "w_ab12", "chris", "chris@example.com", "member")
+    repos.add_repo(st, "w_ab12", "https://github.com/acme/app", pat)
     who = {"p": Principal("w_ab12", "member", pat, "pat"), "c": Principal("w_ab12", "member", chris, "chris")}
     cur = {"who": who["p"]}
     calls = {}
 
     monkeypatch.setattr(files, "list_files", lambda cache, sha: ALL)
 
-    def make_bundle(cache, tid, out):
+    def make_bundle(cache, tid, out, ref=None):
         with open(out, "wb") as f:
             f.write(b"BUNDLE")
         return out
     monkeypatch.setattr(files, "make_bundle", make_bundle)
+
+    def shared_bundle(cache, tid, out, ref, store=None, sha=None, source_ref=None):
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        return make_bundle(cache, tid, out, ref)  # no git cache here: stand in for the shared build
+    monkeypatch.setattr(bundles, "make_bundle", shared_bundle)
 
     def accept_remote(cache, tid, gate, sha, precheck=None, record=None):
         calls["remote"] = sha

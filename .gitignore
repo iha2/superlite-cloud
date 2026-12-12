@@ -28,3 +28,10 @@ docs-site/node_modules/
 docs-site/dist/
 docs-site/.astro/
 docs-site/_main/
+
+# superlite: dependency, build and cache folders
+*.tsbuildinfo
+.next/
+web/node_modules/
+web/next-env.d.ts
+!tests/fixtures/main_db/slcloud.db

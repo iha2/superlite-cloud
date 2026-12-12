@@ -15,7 +15,19 @@ def git(*a, cwd=None):
 
 
 @pytest.fixture
-def origin(tmp_path):
+def local_origin_transport(monkeypatch):
+    real_git = repocache._git
+
+    def git_with_local_origin(args, *a, **kw):
+        if kw.get("protocols") == "https:ssh":
+            kw["protocols"] = "file"
+        return real_git(args, *a, **kw)
+
+    monkeypatch.setattr(repocache, "_git", git_with_local_origin)
+
+
+@pytest.fixture
+def origin(tmp_path, local_origin_transport):
     o = tmp_path / "origin"
     git("init", "-q", "-b", "main", str(o))
     (o / "a.txt").write_text("1")
@@ -156,7 +168,7 @@ def test_git_timeout_is_bounded(monkeypatch):
     assert seen["timeout"] and seen["timeout"] > 0
 
 
-def test_head_follows_origin_default_branch(tmp_path):
+def test_head_follows_origin_default_branch(tmp_path, local_origin_transport):
     o = tmp_path / "o"
     git("init", "-q", "-b", "trunk", str(o))
     (o / "a.txt").write_text("1")

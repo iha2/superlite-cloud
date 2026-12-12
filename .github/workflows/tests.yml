@@ -41,16 +41,46 @@ jobs:
       - name: Run tests
         run: python -m pytest -q -m "not slow"
 
-  # Builds only, nothing is pushed. Both images install from public sources.
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install
+        run: npm ci
+      - name: Typecheck
+        run: npx tsc --noEmit
+      - name: Test
+        run: npx vitest run
+      - name: Build
+        run: npx next build
+
+  # Builds only, nothing is pushed. All images install from public sources.
   docker-build:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        dockerfile: [Dockerfile, Dockerfile.worker]
+        include:
+          - dockerfile: Dockerfile
+            context: .
+          - dockerfile: Dockerfile.worker
+            context: .
+          # Same as compose.yaml: Dockerfile.web copies package.json from the context root, which is web/.
+          - dockerfile: Dockerfile.web
+            context: web
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Build ${{ matrix.dockerfile }}
-        run: docker build --file ${{ matrix.dockerfile }} --tag slcloud-ci:${{ matrix.dockerfile }} .
+        run: docker build --file ${{ matrix.dockerfile }} --tag slcloud-ci:${{ matrix.dockerfile }} ${{ matrix.context }}

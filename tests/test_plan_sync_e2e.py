@@ -34,7 +34,7 @@ def rig(penv):
         old, 'os.path.exists("' + PLAN + '") or open("' + PLAN + '", "w").write("# plan\\n"); '))
     pat = members.create_member(e.store, "w1", "pat", "pat@example.com", "member")
     who = {"cur": Principal("w1", "member", pat, "pat")}
-    e.eng.submit("w1", e.origin, "plan the login fix", "claude", "main", owner=pat, name=REF)
+    e.eng.submit("w1", e.remote, "plan the login fix", "claude", "main", owner=pat, name=REF)
     task_id = e.store.query("SELECT id FROM tasks")[0]["id"]
     app = create_app(e.deps.settings, e.store, e.eng, lambda: who["cur"])
     mcp = mcp_server.tools(e.eng, e.store, e.deps.settings, lambda: who["cur"])
@@ -125,7 +125,8 @@ def test_check4_resume_names_files(rig):
     assert "a.txt" in out and PLAN in out and "Reread them" in out
     assert origin_show(rig, f"{t.result['branch']}:a.txt").endswith("edited\n")
     assert "T2 more" in origin_show(rig, f"{t.result['branch']}:{PLAN}")
-    assert filestore.get(rig.e.store, rig.id) is None
+    final = filestore.get(rig.e.store, rig.id)  # the gate row is replaced by the handed-back commit
+    assert final["sha"] == t.result["sha"] and final["edits"] is None
 
 
 def test_check5_branch_only_after_publish(rig):
@@ -165,6 +166,8 @@ def test_check7_bundle_fallback(rig):
         f.write(dl.content)
     d = str(rig.tmp / "viabundle")
     sh("init", "-q", "-b", "main", d)
+    head = sh("bundle", "list-heads", bpath).split()
+    assert head == [body["sha"], f"refs/runs/{rig.id}/gate"]  # the stable head name
     sh("fetch", "-q", bpath, f"+refs/runs/{rig.id}/gate:refs/heads/gate", cwd=d)
     sh("checkout", "-q", "gate", cwd=d)
     assert sh("rev-parse", "HEAD", cwd=d) == body["sha"] and os.path.isfile(os.path.join(d, PLAN))

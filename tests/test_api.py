@@ -64,7 +64,7 @@ class FakeRuns:
         self.seen = []
         self.noted = [{"id": 1, "task": "t_1", "text": "given by chris to pat (pat@example.com)", "seen": 0}]
 
-    def get_run(self, store, who, ref):
+    def get_run(self, store, who, ref, need="owner"):
         if ref not in ("login_fix", "chris/login_fix", PUB["id"]) or (who.role != "admin" and who.member != "m1"):
             raise NotFound(ref)
         return FakeTask()
@@ -89,15 +89,18 @@ def fake_runs(monkeypatch):
     return f
 
 
-def client(role="admin", store=None, member="m1", engine=None):
+def client(role="admin", store=None, member="m1", engine=None, submitter=False):
     store = store or Store(":memory:")
+    if submitter:
+        store.exec("INSERT INTO members(id,workspace,handle,email,role) VALUES(?,?,?,?,?)",
+                   (member, "w1", member, f"{member}@example.com", role))
     s = Settings("/d", "/d/x.db", "/d/work", "k")
     who = lambda: SimpleNamespace(workspace="w1", role=role, member=member)
     return TestClient(create_app(s, store, engine or FakeEngine(), who)), store
 
 
 def test_health_and_task_routes():
-    c, _ = client()
+    c, _ = client(submitter=True)
     assert c.get("/api/health").json() == {"ok": True}
     r = c.post("/api/tasks", json={"repo": "r", "prompt": "p"})
     assert r.status_code == 200 and r.json()["status"] == "queued"
@@ -111,7 +114,7 @@ def test_health_and_task_routes():
 
 def test_submit_orchestrator_human():
     eng = FakeEngine()
-    c, _ = client(engine=eng)
+    c, _ = client(engine=eng, submitter=True)
     r = c.post("/api/tasks", json={"repo": "r", "prompt": "fix the login bug", "orchestrator": "human"})
     assert r.status_code == 200 and r.json()["orchestrator"] == "human"
     assert eng.submitted[-1]["orchestrator"] == "human"
@@ -121,7 +124,7 @@ def test_submit_orchestrator_human():
 
 def test_submit_orchestrator_rejected():
     eng = FakeEngine()
-    c, _ = client(engine=eng)
+    c, _ = client(engine=eng, submitter=True)
     r = c.post("/api/tasks", json={"repo": "r", "prompt": "p", "orchestrator": "robot"})
     assert r.status_code == 400 and eng.submitted == []
 
@@ -195,7 +198,7 @@ def test_give_unknown_member_404(monkeypatch):
 
 def test_body_owner_ignored():
     eng = FakeEngine()
-    c, _ = client("member", engine=eng)
+    c, _ = client("member", engine=eng, submitter=True)
     r = c.post("/api/tasks", json={"repo": "r", "prompt": "p", "owner": "m_other"})
     assert r.json()["owner"] == "m1" and eng.submitted[0]["owner"] == "m1"
 
@@ -262,13 +265,17 @@ def test_sign():
     assert sign("s", b"{}") == "sha256=" + hmac.new(b"s", b"{}", hashlib.sha256).hexdigest()
 
 
+def _PUBLIC(host, port, **kw):
+    return [(2, 1, 6, "", ("93.184.216.34", port))]
+
+
 def test_notifier_signature():
     store = Store(":memory:")
     store.exec("INSERT INTO webhooks(id,workspace,url,secret) VALUES(?,?,?,?)", ("h", "w1", "http://x/h", "s"))
     calls = []
-    Notifier(store, post=lambda url, **kw: calls.append((url, kw)))(FakeTask())
+    Notifier(store, post=lambda url, **kw: calls.append((url, kw)), resolve=_PUBLIC)(FakeTask())
     url, kw = calls[0]
-    assert url == "http://x/h"
+    assert url == "http://93.184.216.34/h" and kw["headers"]["Host"] == "x"  # pinned to the checked address
     assert kw["headers"]["X-Slcloud-Signature"] == sign("s", kw["content"])
     assert json.loads(kw["content"])["task"]["id"] == PUB["id"]
 
@@ -282,7 +289,7 @@ def test_notifier_post_failure_swallowed():
     def post(url, **kw):
         n.append(url)
         raise RuntimeError("down")
-    Notifier(store, post=post)(FakeTask())
+    Notifier(store, post=post, resolve=_PUBLIC)(FakeTask())
     assert len(n) == 2
 
 
@@ -295,10 +302,12 @@ def test_me_route():
 
 
 def test_status_has_runs_and_keeps_notices(fake_runs):
+    from repo_helpers import REPO, register_repo
     from slcloud.engine import Engine
     c, st = client("member", member="m1")
     eng = Engine(st)
-    t = eng.submit("w1", "r", "Fix the login redirect", "claude", "main", owner="m1")
+    register_repo(st, "w1", "m1")
+    t = eng.submit("w1", REPO, "Fix the login redirect", "claude", "main", owner="m1")
     eng.claim()
     eng.add_event(t.id, "tool", {"step": 14, "tool": "Edit", "target": "api.py"})
     body = c.get("/api/status").json()
@@ -324,6 +333,6 @@ def test_submit_value_error_is_400():
         def submit(self, *a, **k):
             raise ValueError("name must be 1-3 words of a-z0-9 joined by _")
 
-    c, _ = client(engine=Bad())
+    c, _ = client(engine=Bad(), submitter=True)
     r = c.post("/api/tasks", json={"repo": "r", "prompt": "p", "name": "Login Fix"})
     assert r.status_code == 400 and "name must be" in r.json()["error"]

@@ -52,6 +52,23 @@ class GeminiDriver(RpcDriver):
     def _finished(self, msg) -> bool:
         return self._is_end(msg)
 
+    def _note_usage(self, msg) -> None:
+        # The session/prompt response carries _meta.quota.token_count (or usage) for the turn.
+        if not isinstance(msg, dict) or "method" in msg or not isinstance(msg.get("result"), dict):
+            return
+        res = msg["result"]
+        meta = res.get("_meta") if isinstance(res.get("_meta"), dict) else {}
+        quota = meta.get("quota") if isinstance(meta.get("quota"), dict) else {}
+        tc = quota.get("token_count") if isinstance(quota.get("token_count"), dict) else None
+        if tc is None:
+            tc = res.get("usage") if isinstance(res.get("usage"), dict) else None
+        if tc is None:
+            return
+        mu = quota.get("model_usage")
+        model = mu[0].get("model") if isinstance(mu, list) and mu and isinstance(mu[0], dict) else self._model
+        self._add_usage(model, tc.get("input_tokens", tc.get("inputTokens")),
+                        tc.get("output_tokens", tc.get("outputTokens")))
+
     def events(self, line: str) -> list[dict]:
         msg = _parse(line)
         if not msg:
