@@ -60,8 +60,8 @@ def create_app(settings: Settings, store: Store, engine, whoami) -> FastAPI:
     def health():
         return {"ok": True}
 
-    def run_of(ref: str):
-        return runs.get_run(store, whoami(), ref)
+    def run_of(ref: str, need: str = "view"):
+        return runs.get_run(store, whoami(), ref, need=need)
 
     @app.post("/api/tasks")
     def submit(body: dict = Body(...)):
@@ -70,6 +70,7 @@ def create_app(settings: Settings, store: Store, engine, whoami) -> FastAPI:
             repo, prompt = body["repo"], body["prompt"]
         except KeyError as e:
             raise Rejected(f"missing field: {e.args[0]}") from None
+        members.require_email(store, p.workspace, p.member)
         # the owner is always the caller; a body "owner" is ignored
         try:
             t = engine.submit(p.workspace, repo, prompt, body.get("agent", "claude"), body.get("base", "HEAD"),
@@ -89,6 +90,27 @@ def create_app(settings: Settings, store: Store, engine, whoami) -> FastAPI:
             out = [t.public() for t in engine.list(p.workspace, owner=p.member)]
         runs.mark_seen(store, p.member)
         return out
+
+    @app.get("/api/analytics")
+    def analytics(request: Request, format: str = "json", group_by: str | None = None, since: str | None = None):
+        """Run metrics for the bearer principal: members see their own runs, admins their workspace."""
+        from .analytics import query
+        from .webapi.product import analytics_response
+        if format not in ("json", "csv"):
+            raise Rejected("format must be json or csv")
+        q = request.query_params
+        limit = q.get("limit") or None
+        if limit is not None:
+            try:
+                limit = int(limit)
+            except ValueError:
+                raise Rejected("limit must be a positive integer") from None
+        try:
+            out = query(store, whoami(), q.get("from") or None, q.get("to") or None, group_by or None,
+                        format, since or None, workspace=q.get("workspace") or None, limit=limit)
+        except ValueError as e:
+            raise Rejected(str(e)) from None
+        return analytics_response(out, format)
 
     @app.get("/api/me")
     def me():
@@ -112,25 +134,28 @@ def create_app(settings: Settings, store: Store, engine, whoami) -> FastAPI:
 
     @app.get("/api/runs/{ref:path}/attach")
     def attach(ref: str):
-        t = run_of(ref)
+        t = run_of(ref, "edit")  # attaching marks notices seen
         runs.mark_seen_run(store, whoami().member, t.id)
         return {"run": t.name, "id": t.id, "status": t.status}
 
     @app.post("/api/tasks/{ref:path}/respond")
     def respond(ref: str, body: dict = Body(...)):
-        t = run_of(ref)
+        t = run_of(ref, "edit")
+        p = whoami()
         if "answer" not in body:
             raise Rejected("missing field: answer")
-        return engine.respond(whoami().workspace, t.id, body["answer"]).public()
+        return engine.respond(p.workspace, t.id, body["answer"]).public()
 
     @app.post("/api/tasks/{ref:path}/cancel")
     def cancel(ref: str):
-        t = run_of(ref)
-        return engine.cancel(whoami().workspace, t.id).public()
+        t = run_of(ref, "edit")
+        p = whoami()
+        return engine.cancel(p.workspace, t.id).public()
 
     @app.get("/api/tasks/{ref:path}/events")
     def events(ref: str):
-        return engine.events(run_of(ref).id)
+        t = run_of(ref, "view")
+        return engine.events(t.id)
 
     @app.get("/api/tasks/{ref:path}/bundle")
     def bundle(ref: str):
@@ -142,7 +167,7 @@ def create_app(settings: Settings, store: Store, engine, whoami) -> FastAPI:
 
     @app.get("/api/tasks/{ref:path}")
     def get_task(ref: str):
-        return run_of(ref).public()
+        return run_of(ref, "view").public()
 
     @app.post("/api/learn/rows")
     def learn_rows(body: dict = Body(...)):

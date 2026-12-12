@@ -13,6 +13,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from repo_helpers import register_repo, serve_remote
 from slcloud import app as slapp
 from slcloud import auth, members
 from slcloud.config import load_settings
@@ -95,12 +96,16 @@ def _setup(tmp_path, monkeypatch):
     tok, _ = slapp.init_workspace(st, "team", member="chris")
     tok2, _ = slapp.init_workspace(st, "other", member="otto")
     store = app.state.store
-    ws = store.query("SELECT workspace FROM members WHERE handle='chris'")[0]["workspace"]
+    chris = store.query("SELECT id, workspace FROM members WHERE handle='chris'")[0]
+    members.set_email(store, chris["id"], "chris@example.com")  # the worker refuses a starter with no email
+    ws = chris["workspace"]
+    url = register_repo(store, ws, chris["id"])
+    serve_remote(monkeypatch, remote)
     Vault(store, "k").set(ws, "anthropic", "sk-dummy-1234")
     pat = members.create_member(store, ws, "pat", "pat@example.com", "member")
     tok3 = auth.create_token(store, ws, "member", pat, "pat")
     hdr = lambda t: {"Authorization": f"Bearer {t}"}  # noqa: E731
-    return app, st, str(remote), hdr(tok), hdr(tok2), hdr(tok3)
+    return app, st, url, hdr(tok), hdr(tok2), hdr(tok3)
 
 
 @pytest.fixture
@@ -135,7 +140,7 @@ def submit(client, h, remote, prompt="add x"):
     return r.json()["id"]
 
 
-def test_flow_approve(env):
+def test_flow_approve(env, tmp_path):
     client, app, remote, h, *_ = env
     tid = submit(client, h, remote, "plan add x")
     assert loop_once(app.state.worker_deps)
@@ -146,7 +151,8 @@ def test_flow_approve(env):
     t = client.get(f"/api/tasks/{tid}", headers=h).json()
     assert t["status"] == "done", t
     assert t["result"]["pushed"] is True
-    assert t["result"]["branch"] in git("branch", cwd=remote)
+    assert t["result"]["branch"] in git("branch", cwd=tmp_path / "remote.git")
+    assert git("log", "-1", "--format=%ae", t["result"]["branch"], cwd=tmp_path / "remote.git").strip() == "chris@example.com"
     assert not loop_once(app.state.worker_deps)
 
 
@@ -191,7 +197,7 @@ def test_changes_revised_plan(env):
     assert t["status"] == "waiting" and t["plan"].startswith("Plan ready")
 
 
-def test_e2e_watch_and_nudge(live):
+def test_e2e_watch_and_nudge(live, tmp_path):
     base, app, remote, h = live
     r = httpx.post(base + "/api/tasks", headers=h, timeout=10,
                    json={"repo": remote, "prompt": "wait for it", "base": "main"})
@@ -216,7 +222,7 @@ def test_e2e_watch_and_nudge(live):
     worker.join(40)
     t = httpx.get(f"{base}/api/tasks/{tid}", headers=h).json()
     assert t["status"] == "done", t
-    assert t["result"]["branch"] in git("branch", cwd=remote)
+    assert t["result"]["branch"] in git("branch", cwd=tmp_path / "remote.git")
 
 
 def test_e2e_non_owner_404(env):

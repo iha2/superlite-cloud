@@ -34,8 +34,11 @@ def _pick(store: Store, ws: str, owner: str, name: str) -> dict | None:
     return rows[0] if rows else None
 
 
-def get_run(store: Store, who: Principal, ref: str) -> Task:
-    """Resolve "name", "handle/name" or a task id; anything the caller may not see is NotFound."""
+RANK = {"none": 0, "view": 1, "edit": 2, "owner": 3}
+LEVELS = ("view", "edit")
+
+
+def _resolve(store: Store, who: Principal, ref: str) -> dict | None:
     row = None
     if isinstance(ref, str) and ref.startswith("t_"):
         rows = store.query("SELECT * FROM tasks WHERE id=? AND workspace=?", (ref, who.workspace))
@@ -47,9 +50,60 @@ def get_run(store: Store, who: Principal, ref: str) -> Task:
             row = _pick(store, who.workspace, m["id"], name) if m else None
         else:
             row = _pick(store, who.workspace, who.member, ref)
-    if row is None or (row["owner"] != who.member and who.role != "admin"):
+    return row
+
+
+def _level(store: Store, who: Principal, row: dict) -> str:
+    if row["workspace"] != who.workspace:
+        return "none"
+    if row["owner"] == who.member or who.role == "admin":
+        return "owner"
+    rows = store.query("SELECT level FROM run_shares WHERE task=? AND member=?", (row["id"], who.member))
+    return rows[0]["level"] if rows and rows[0]["level"] in LEVELS else "none"
+
+
+def access(store: Store, who: Principal, task: Task) -> str:
+    """The caller's level on a run: none, view, edit or owner (admin is owner-level in its workspace)."""
+    rows = store.query("SELECT * FROM tasks WHERE id=?", (task.id,))
+    return _level(store, who, rows[0]) if rows else "none"
+
+
+def get_run(store: Store, who: Principal, ref: str, need: str = "owner") -> Task:
+    """Resolve "name", "handle/name" or a task id; a run the caller lacks the `need` level on is NotFound."""
+    if need not in RANK or need == "none":
+        raise ValueError("need must be view, edit or owner")
+    row = _resolve(store, who, ref)
+    if row is None or RANK[_level(store, who, row)] < RANK[need]:
         raise NotFound("not found")
     return _task(row)
+
+
+def share(store: Store, who: Principal, ref: str, handle: str, level: str) -> dict:
+    """Owner or admin grants a workspace member view or edit on a run (replaces any earlier level)."""
+    task = get_run(store, who, ref)
+    if level not in LEVELS:
+        raise ValueError("level must be view or edit")
+    m = members.member_by_handle(store, task.ws, handle) if isinstance(handle, str) else None
+    if not m or m["locked"]:
+        raise NoSuchMember("no such member")
+    if m["id"] == task.owner:
+        raise ValueError("the owner already has full access")
+    now = datetime.now(timezone.utc).isoformat()
+    store.exec("INSERT INTO run_shares(task,member,level,at) VALUES(?,?,?,?) "
+               "ON CONFLICT(task,member) DO UPDATE SET level=excluded.level", (task.id, m["id"], level, now))
+    return {"handle": m["handle"], "level": level}
+
+
+def unshare(store: Store, who: Principal, ref: str, handle: str) -> None:
+    task = get_run(store, who, ref)
+    m = members.member_by_handle(store, task.ws, handle) if isinstance(handle, str) else None
+    if m:
+        store.exec("DELETE FROM run_shares WHERE task=? AND member=?", (task.id, m["id"]))
+
+
+def shares_of(store: Store, task_id: str) -> list[dict]:
+    return store.query("SELECT m.handle AS handle, s.level AS level FROM run_shares s "
+                       "JOIN members m ON m.id=s.member WHERE s.task=? ORDER BY m.handle", (task_id,))
 
 
 def _handle_of(store: Store, member_id: str) -> str:
@@ -79,6 +133,7 @@ def give(store: Store, engine: Engine, who: Principal, ref: str, email: str) -> 
             if moved != 1:  # a concurrent give already moved it: this caller no longer owns the run
                 db.rollback()
                 raise NotFound("not found")
+            db.execute("DELETE FROM run_shares WHERE task=?", (task.id,))
             db.execute("INSERT INTO events(task,kind,data,at) VALUES(?,?,?,?)",
                        (task.id, "given", json.dumps({"from": task.owner, "to": target["handle"],
                                                "to_email": target["email"], "name": name}), now))

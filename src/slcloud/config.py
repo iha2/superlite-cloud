@@ -15,6 +15,8 @@ class Settings:
     sandbox: str = "docker"
     worker_image: str = "slcloud-worker:0.1.0"
     gvisor: bool = False
+    web_url: str = "http://web:3000"
+    internal_url: str = "http://server:8787"
 
 
 def load_settings(env: dict[str, str]) -> Settings:
@@ -34,4 +36,6 @@ def load_settings(env: dict[str, str]) -> Settings:
         sandbox=sandbox,
         worker_image=env.get("SLCLOUD_WORKER_IMAGE", "slcloud-worker:0.1.0"),
         gvisor=env.get("SLCLOUD_GVISOR", "") in ("1", "true", "yes"),
+        web_url=env.get("SLCLOUD_WEB_URL") or "http://web:3000",
+        internal_url=env.get("SLCLOUD_INTERNAL_URL") or "http://server:8787",
     )

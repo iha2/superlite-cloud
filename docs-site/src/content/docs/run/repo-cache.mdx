@@ -25,6 +25,8 @@ A bare repo is a git repository with no checked-out files, only history. The cac
 
 Before a run starts, the worker takes the cache lock and fetches from origin. It fetches every branch (`+refs/heads/*:refs/heads/*`, with `--prune`), so only commits it does not have travel. It then points the cache's `HEAD` at origin's default branch, so the base `HEAD` resolves.
 
+New runs must use an HTTPS or `git@host:path` repository explicitly added to their workspace. Repositories shown only in run history must be added before they can be used again. Origin fetches allow only HTTPS and SSH, including after Git URL rewrites.
+
 The run folder is a light clone: `git clone --shared --no-checkout` of the cache, then a checkout of the base you asked for. A shared clone borrows objects from the cache instead of copying them. This is why the sandbox mounts the cache read-only at its own path.
 
 ### Where it lives

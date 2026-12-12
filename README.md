@@ -49,6 +49,7 @@ The settings are `SUPERLITE_CLOUD_URL` and `SUPERLITE_CLOUD_TOKEN`. The token is
 MCP callers can submit a Claude run with `orchestrator="human"`. When `get_task` reports
 `waiting_on="question"`, use `get_question(task_id)` to read the masked question and `respond` to answer it.
 Files are available for publication and editing at plan waits, not question waits.
+An admin must add a repository to the workspace before anyone can start a run against it.
 
 ### Or use a command
 
@@ -149,6 +150,7 @@ Requirements: Docker with Compose, and a git repository your tasks can clone.
 | Command | What it does |
 |---|---|
 | `slcloud init [name] [--member <handle>]` | Create a workspace and print its admin token and invite |
+| `slcloud operator add <handle>` | Make an existing enrolled admin the first operator (alias: `bootstrap`) |
 | `slcloud token create <workspace> <role> --member <handle>` | Make a token for a member. The role is `admin` or `member` |
 | `slcloud member ...`, `slcloud invite <handle>` | Manage members: lock them, rename them, invite them |
 | `slcloud key set <provider>` | Store a provider key, read from stdin |
@@ -156,6 +158,43 @@ Requirements: Docker with Compose, and a git repository your tasks can clone.
 | `slcloud sync` | Send new learning rows |
 | `slcloud backup`, `slcloud restore` | Copy the database out, or put a copy back. Restore needs the server and worker stopped |
 | `slcloud serve`, `slcloud worker` | Run the server or the worker (Compose does this for you) |
+
+## Web app
+
+The browser front end is a Next.js 15 service in `web/`, built to run in standalone server mode. The browser only talks to the server, on the same origin under `/web/api/*`. The server sends page requests to the web app, and the web app reaches the Python server to read and change data.
+
+Compose runs it as the `web` service. It publishes no port, mounts no volume and holds no secret. Only the server reaches it. Two settings join the pieces:
+
+| Setting | Read by | What it does |
+|---|---|---|
+| `SLCLOUD_WEB_URL` | the server | Where the server sends page requests. Compose sets `http://web:3000`, the default |
+| `SLCLOUD_INTERNAL_URL` | the web app | Where the web app reaches the Python server. Compose sets `http://server:8787`, the default |
+
+To work on the web app, run both halves on your machine. The web app serves on port 3000, and the server is pointed at it:
+
+```sh
+# terminal 1: the web app on http://localhost:3000
+cd web
+npm ci
+SLCLOUD_INTERNAL_URL=http://localhost:8787 npm run dev
+
+# terminal 2: the server, pointed at the web app
+SLCLOUD_WEB_URL=http://localhost:3000 SLCLOUD_DATA=./data slcloud serve
+```
+
+Then open http://localhost:8787. Without `SLCLOUD_DATA` the server looks for its data in `/data`, so point it at a folder you own.
+
+### Where data lives
+
+Everything the server keeps lives under `SLCLOUD_DATA`: the database `slcloud.db` and a `backups/` folder. In Compose it is a host bind mount (`/srv/slcloud/data` by default), not a container volume, so it survives restarts, rebuilds and redeploys. The database is migrated on start. Before a version change or pending schema changes or backfills, even on the same package version, an existing database is copied to `backups/`. A no-op migration creates no backup.
+
+### Operators
+
+The first admin created by setup becomes an operator. For an existing installation with no operators, run `docker compose exec server slcloud operator add <handle>` locally against its data directory. Choose an active, enrolled workspace admin; the command invalidates that member's outstanding invites and refuses if any operator already exists. Access to the server and its data directory is privileged; do not expose this command to untrusted users. An operator can act on any workspace, through the operator routes, and an admin acts only on their own workspace. Deleting a workspace is a soft delete: it can be undone for 30 days, after which the purge removes it.
+
+### Run credit
+
+Commits from a run are authored with the login name and email of the person who started it. Add your email in Settings before you start a run. A run is refused until its starter has one, and it never falls back to a shared identity. For example, `chris` with `chris@example.com` shows up as the author of the commit.
 
 ## Configuration
 
@@ -171,6 +210,23 @@ Set these in `.env`. Provider keys are never set here: store them with `slcloud 
 | `SLCLOUD_GVISOR` | `0` | `1` runs sandboxes under gVisor (`runsc`) if it is installed |
 | `SLCLOUD_DOCKER_BIN` | `docker` | The container CLI for sandboxes: `docker` or `podman` |
 | `SLCLOUD_WORKER_IMAGE` | `slcloud-worker:0.1.0` | The sandbox image |
+
+The worker periodically probes the configured sandbox image (or the worker host in process
+mode) and publishes its agent versions in the shared data directory. The operator token page
+reports inventory as unavailable when no recent worker report is available. If workers use
+different sandbox images, the page reflects the most recent report, not a guarantee about
+every worker.
+
+Repository access checks ignore global Git and SSH configuration to prevent URL rewrites and
+other Git settings from bypassing network safeguards. HTTPS checks honor the process
+`HTTPS_PROXY`/`NO_PROXY` environment: when a proxy is selected, the check asks it to tunnel to
+the already-resolved, globally routable IP while Git keeps the repository hostname for TLS
+certificate verification. A proxy that disallows CONNECT to IP literals cannot be used for
+these checks. `NO_PROXY` routes directly, still to the verified IP. Internal repositories can
+be added, but verification fails and records the SSRF-policy reason until the destination
+resolves only to publicly routable addresses. HTTPS proxy TLS certificates must chain to the
+system trust store. Credential helpers, custom SSH identities, and custom CA settings configured
+in global Git/SSH configuration are unavailable to these checks.
 
 ### Using Podman
 

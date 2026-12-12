@@ -4,30 +4,36 @@ and hands the branch back through the shared repo cache."""
 from __future__ import annotations
 
 import dataclasses
+import logging
 import os
 import shutil
 import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Callable
 
-from slcloud import files, filestore, gitops, names, repocache
+from slcloud import files, filestore, gitops, names, repocache, repos
 from slcloud.adapters import PLAN_MARKER, get_adapter, is_question, redact
 from slcloud.capture import Capture
 from slcloud.drivers import get_driver
+from slcloud.drivers.base import usage_of
+from slcloud.errors import Rejected
 from slcloud.sandbox import Job, Mount, remove_state
 from slcloud.vault import mask
 
 PLAN_MARK = PLAN_MARKER
+_log = logging.getLogger(__name__)
 _TERMINAL = ("done", "failed", "cancelled")
+# The factory identity: it commits every run, but never authors one (the starter does).
 _GIT_ENV = {"GIT_TERMINAL_PROMPT": "0", "GIT_AUTHOR_NAME": "superlite",
             "GIT_AUTHOR_EMAIL": "superlite@localhost", "GIT_COMMITTER_NAME": "superlite",
             "GIT_COMMITTER_EMAIL": "superlite@localhost"}
 _SECRET_GLOBS = (".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ed25519*",
                  ".npmrc", ".netrc", ".pypirc", "credentials*.json")
 _COMMIT = ("git add -A -- . " + " ".join(f"':(exclude,glob)**/{g}'" for g in _SECRET_GLOBS) + " && "
-           "(git diff --cached --quiet || git commit --quiet -m \"$SL_MSG\")")
+           "(git diff --cached --quiet || git commit --quiet -m \"$SL_MSG\" -m \"Started-by: $SL_STARTER\")")
 
 
 @dataclass
@@ -38,6 +44,10 @@ class Deps:
     settings: Any
     clock: Callable[[], float] = time.time
     poll: float = 0.5
+    purge_every: float = 900.0  # seconds between purges of workspaces past their undo window
+    last_purge: float | None = None
+    cleanup_every: float = 900.0
+    last_cleanup: float | None = None
     cli: list[str] = field(default_factory=lambda: [
         "bash", "/opt/superlite/skills/swarm/scripts/superlite-cli"])
 
@@ -51,12 +61,6 @@ def answer_for(answer: str, edited: list[str]) -> str:
 
 def _is_plan(path: str) -> bool:
     return path.startswith("docs/plans/") and path.endswith(".md")
-
-
-def _base_sha(cache, base: str, gate: str) -> str:
-    p = subprocess.run(["git", "-C", cache.path, "merge-base", base, gate],
-                       capture_output=True, text=True, timeout=60)
-    return p.stdout.strip() if p.returncode == 0 else ""
 
 
 def _pub_ref(task_id: str) -> str:
@@ -76,16 +80,31 @@ def _has_run_refs(cache, task_id: str) -> bool:
     return p.returncode == 0 and bool(p.stdout.strip())
 
 
-def _gate(task, deps: Deps, cache, sb, branch: str) -> None:
+def _gate(task, deps: Deps, cache, sb, branch: str, who: dict | None = None) -> None:
     """Commit the checkout, copy it into the cache as the gate ref and record the plans."""
-    sb.sh(["sh", "-c", _COMMIT], {**_GIT_ENV, "SL_MSG": "superlite: plan gate"})
+    sb.sh(["sh", "-c", _COMMIT], {**(who or _GIT_ENV), "SL_MSG": "superlite: plan gate"})
     with cache.lock():
         sha = cache.fetch_from(sb.run_dir, branch, into=files.gate_ref(task.id))
-        base = _base_sha(cache, task.base, sha)
+        base = files.artifact_merge_base(cache, task.id, task.base, sha)
         names_ = files.changed(cache, base, sha) if base else []
+        try:
+            # Keep each gate reachable even after the run resumes.
+            files._git(cache, ["update-ref", files.artifact_ref(task.id, sha), sha])
+        except Exception:  # noqa: BLE001 - publishing the gate must not depend on extra refs
+            _log.warning("Unable to retain gate artifact ref for task %s", task.id, exc_info=True)
     plans = [p for p in names_ if _is_plan(p)]
     filestore.set_gate_sha(deps.engine.store, task.id, sha, plans)
     deps.engine.add_live_event(task.id, "plan", {"plans": plans})
+
+
+def _check_repo(deps: Deps, task) -> None:
+    """Raise Rejected unless the run's repo is a valid URL. The repo list is not an allow-list."""
+    try:
+        repos.canonical(task.repo)
+    except Rejected:
+        if repos.has_https_userinfo(task.repo):
+            raise Rejected(repos.CREDENTIALS_MSG) from None
+        raise Rejected("repo url is not valid: it must be https://... or git@host:path") from None
 
 
 def publish_pending(deps: Deps) -> bool:
@@ -104,6 +123,13 @@ def publish_pending(deps: Deps) -> bool:
                         filestore.clear(eng.store, tid)
                 else:
                     filestore.mark_gated(eng.store, tid)
+                continue
+            try:
+                _check_repo(deps, task)
+            except Rejected as e:
+                # Never push a gate to an invalid repo URL; the waiting run fails on resume.
+                filestore.mark_gated(eng.store, tid)
+                eng.add_live_event(tid, "notice", {"text": f"not published: {e}"})
                 continue
             row = filestore.get(eng.store, tid) or {}
             branch = "superlite/sessions/" + names.slug(task.name)
@@ -145,14 +171,64 @@ def _fail(task, deps: Deps, message: str, secrets: list[str] | None = None):
     return deps.engine.transition(task.id, "failed", error=text[-2000:])
 
 
+def _record_metrics(task, deps: Deps, status: str | None, box: dict) -> None:
+    """One run_metrics row per run, when it ends (done, failed or cancelled). When the run only
+    pauses (plan gate, question) its usage is kept, so the final row counts every attempt."""
+    try:
+        from slcloud import metrics
+        if status == "waiting":
+            usage, total = usage_of(box.get("driver")), getattr(box.get("driver"), "process_cost", None)
+            if usage is not None and total is not None:
+                usage["process_cost"] = total  # what a --resume of this session may restore as its start
+            metrics.save_usage(deps.engine.store, task.id, usage)
+        elif status in _TERMINAL:
+            metrics.record_run(deps.engine.store, task.id, usage_of(box.get("driver")), box.get("changed"))
+    except Exception:  # noqa: BLE001 - bookkeeping must not fail the run
+        pass
+
+
+def _resume_cost(deps: Deps, task) -> float | None:
+    """The previous attempt's raw process cost total, which a resumed agent may report as its start."""
+    try:
+        from slcloud import metrics
+        prior = metrics._prior_usage(deps.engine.store, task.id)
+        return prior[-1].get("process_cost") if prior else None
+    except Exception:  # noqa: BLE001 - bookkeeping only
+        return None
+
+
+def _keep_final(task, deps: Deps, cache, hb, box: dict) -> None:
+    """Keep the handed-back commit reachable and record it, so Files, Diff, Bundle and the plan
+    documents of a finished run do not depend on the temporary gate row that resuming deletes."""
+    try:
+        with cache.lock():
+            subprocess.run(["git", "-C", cache.path, "update-ref", files.final_ref(task.id), hb.sha],
+                           capture_output=True, timeout=60, check=True)
+            base = files.artifact_merge_base(cache, task.id, task.base, hb.sha)
+            names_ = files.changed(cache, base, hb.sha) if base else None
+        if names_ is not None:
+            box["changed"] = len(names_)
+        plans = [p for p in names_ or [] if _is_plan(p)]
+        filestore.set_gate(deps.engine.store, task.id, hb.branch, hb.sha, hb.pushed, plans, hb.bundle or "")
+    except Exception:  # noqa: BLE001 - the run is handed back; this is bookkeeping
+        pass
+
+
 def run_task(task, deps: Deps):
     run_dir = os.path.join(deps.settings.work_dir, task.id)
-    keep = False
+    keep, box, status = False, {}, None
     try:
-        res = _run_task(task, deps, run_dir)
-        keep = getattr(res, "status", None) == "waiting"
+        res = _run_task(task, deps, run_dir, box)
+        status = getattr(res, "status", None)
+        keep = status == "waiting"
         return res
     finally:
+        if status is None:  # an exception got out: use whatever status the row holds
+            try:
+                status = deps.engine._load(task.id).status
+            except Exception:  # noqa: BLE001
+                status = None
+        _record_metrics(task, deps, status, box)
         if not keep:
             shutil.rmtree(run_dir, ignore_errors=True)
             remove_state(run_dir)
@@ -202,6 +278,27 @@ def _handle(deps: Deps, member: str) -> str:
     return rows[0]["handle"] if rows else member
 
 
+def starter_env(deps: Deps, task) -> dict[str, str]:
+    """Git env for one run: authored by the starter, committed by the factory, plus the trailer.
+    A starter without an email is refused: the run never falls back to the factory identity.
+    A removed starter is still credited with the address they had (removed_email)."""
+    rows = deps.engine.store.query(
+        "SELECT m.handle, COALESCE(m.email, CASE WHEN m.removed=1 THEN m.removed_email END) AS email "
+        "FROM tasks t JOIN members m ON m.id=COALESCE(t.started_by, t.owner) WHERE t.id=?", (task.id,))
+    if not rows or not (rows[0]["email"] or "").strip():
+        raise Rejected("the person who started this run has no email: add one in Settings first")
+    return {**_GIT_ENV, **gitops.author_env(rows[0]["handle"], rows[0]["email"]),
+            "SL_STARTER": f"{rows[0]['handle']} {rows[0]['email']}"}
+
+
+def _resolve_key(deps: Deps, task, provider: str) -> str | None:
+    try:
+        from slcloud import keys
+    except ImportError:  # keys.py not there: the workspace vault is the only source
+        return deps.vault.get(task.ws, provider)
+    return keys.resolve_key(deps.engine.store, deps.vault, task.ws, provider)
+
+
 def _kill(driver) -> None:
     """Stop the agent now: end its input, then kill the sandbox job (container removed too)."""
     try:
@@ -217,7 +314,9 @@ def _pump_nudges(task, deps: Deps, driver, stop: threading.Event, secrets: list[
     eng, off = deps.engine, False
     cancel = cancel if cancel is not None else threading.Event()
     # Nudges a driver has queued for its next turn: still pending in the inbox until that turn starts.
-    lock, accepted = threading.Lock(), []
+    # Ids handed to the driver this run: a poll snapshot read before resumed() marked one delivered
+    # must not hand it over again (F-R8-5).
+    lock, accepted, handed = threading.Lock(), [], set()
 
     def resumed(count: int) -> None:
         with lock:
@@ -243,12 +342,14 @@ def _pump_nudges(task, deps: Deps, driver, stop: threading.Event, secrets: list[
                     eng.mark_nudge(n["id"], "unsupported")
                     continue
                 with lock:
-                    if any(a["id"] == n["id"] for a in accepted):
-                        continue  # already queued in the driver; waits for the resumed turn
+                    if n["id"] in handed:
+                        continue  # queued in the driver or already delivered: stale snapshot
                     try:
                         res = driver.nudge(n["text"])
                     except Exception:  # noqa: BLE001 - a broken driver means watch-only
                         res = "unsupported"
+                    if res in ("queued", "delivered"):
+                        handed.add(n["id"])
                     if res == "queued":
                         accepted.append(n)
                         continue
@@ -266,17 +367,30 @@ def _pump_nudges(task, deps: Deps, driver, stop: threading.Event, secrets: list[
         stop.wait(deps.poll)
 
 
-def _run_task(task, deps: Deps, run_dir: str):
+def _run_task(task, deps: Deps, run_dir: str, box: dict | None = None):
     eng, st = deps.engine, deps.settings
     secrets: list[str] = []
+    box = box if box is not None else {}
     try:
+        try:
+            who = starter_env(deps, task)  # before anything is cloned or started
+        except Rejected as e:
+            return _fail(task, deps, str(e))
         adapter = get_adapter(task.agent)
-        key = deps.vault.get(task.ws, adapter.provider)
+        key = _resolve_key(deps, task, adapter.provider)
         if not key:
-            return _fail(task, deps, f"no {adapter.provider} key")
+            try:
+                from slcloud import keys  # noqa: F401
+                return _fail(task, deps, f"no key for {adapter.provider}")
+            except ImportError:
+                return _fail(task, deps, f"no {adapter.provider} key")
         secrets = [key]
+        try:
+            _check_repo(deps, task)  # every attempt, resume included: before any fetch or push
+        except Rejected as e:
+            return _fail(task, deps, str(e))
         cache = repocache.cache_for(st.data_dir, task.ws, task.repo)
-        sb = _Sandbox(task, deps, run_dir, cache, {**adapter.env, adapter.key_env: key})
+        sb = _Sandbox(task, deps, run_dir, cache, {**adapter.env, adapter.key_env_for(key): key})
         if not task.base or task.base.startswith("-") or any(c.isspace() or ord(c) < 32 for c in task.base):
             return _fail(task, deps, "invalid base")  # never let a base act as a git option
         state = {"name": task.name}
@@ -311,15 +425,32 @@ def _run_task(task, deps: Deps, run_dir: str):
                         eng.add_live_event(task.id, "notice", {
                             "text": "the checkout was gone, so the edits you pushed were not applied"})
                 cache.fetch()
-                cache.light_clone(task.base, run_dir)
+                base_ref = files.artifact_base_ref(task.id)
+                pinned = files._git(cache, ["rev-parse", "--verify", "-q", base_ref],
+                                    check=False).stdout.strip()
+                # A run that already pinned its base (the checkout was lost) restarts on that commit,
+                # never on the branch's current tip: upstream commits would look like the run's own.
+                if pinned and not files._has(cache, pinned) and not cache.fetch_commit(pinned):
+                    return _fail(task, deps, f"the checkout was gone and its base commit {pinned[:12]} "
+                                             "is no longer available, so the run cannot restart on it")
+                start = pinned or task.base
+                cache.light_clone(start, run_dir)
+                if not pinned:
+                    base_sha = subprocess.run(
+                        ["git", "-C", run_dir, "rev-parse", "--verify", "HEAD^{commit}"],
+                        capture_output=True, text=True, timeout=60, check=True).stdout.strip()
+                    files._git(cache, ["update-ref", base_ref, base_sha])
             sb.sh([*deps.cli, "session", "create", "--slug", names.slug(task.name),
-                   "--base", task.base, "--branch-name", "superlite"])
+                   "--base", start, "--branch-name", "superlite"])
 
         if _cancelled(task, deps):
             return _gone(task, deps)
         cap = Capture(task.id, eng.add_live_event, secrets, deps.clock)
         driver = get_driver(task.agent, sb.start, session, slug=names.slug(task.name),
                             workdir=sb.workdir)
+        box["driver"] = driver
+        if session:
+            driver.resume_cost = _resume_cost(deps, task)
         driver.orchestrator = getattr(task, "orchestrator", None) or "ai"
         try:
             driver.start(prompt)
@@ -363,7 +494,7 @@ def _run_task(task, deps: Deps, run_dir: str):
         final = mask(res.text or res.plan or "", secrets)
         if res.plan or PLAN_MARK in (res.text or ""):
             eng.add_live_event(task.id, "result", {"text": final})
-            _gate(task, deps, cache, sb, "superlite/sessions/" + names.slug(state["name"]))
+            _gate(task, deps, cache, sb, "superlite/sessions/" + names.slug(state["name"]), who)
             return eng.transition(task.id, "waiting", session=driver.session or res.session,
                                   plan=mask(res.plan or res.text, secrets), waiting_on="plan")
         if driver.orchestrator == "human" and is_question(res.text or ""):
@@ -382,7 +513,7 @@ def _run_task(task, deps: Deps, run_dir: str):
             return new
 
         def commit() -> None:
-            sb.sh(["sh", "-c", _COMMIT], {**_GIT_ENV, "SL_MSG": f"superlite: {state['name']}"})
+            sb.sh(["sh", "-c", _COMMIT], {**who, "SL_MSG": f"superlite: {state['name']}"})
 
         def log(msg: str) -> None:
             eng.add_live_event(task.id, "notice", {"text": msg})
@@ -397,6 +528,7 @@ def _run_task(task, deps: Deps, run_dir: str):
         eng.add_live_event(task.id, "result", {"text": final})
         result = {k: mask(v, secrets) if isinstance(v, str) else v
                   for k, v in dataclasses.asdict(hb).items()}
+        _keep_final(task, deps, cache, hb, box)
         return eng.transition(task.id, "done", result=result)
     except Exception as exc:  # noqa: BLE001 - any failure fails the task, masked
         return _fail(task, deps, f"{type(exc).__name__}: {exc}", secrets)
@@ -405,15 +537,44 @@ def _run_task(task, deps: Deps, run_dir: str):
 def _cleanup(deps: Deps) -> None:
     try:
         st, eng = deps.settings, deps.engine
-        rows = eng.store.query(
-            "SELECT workspace, repo FROM tasks WHERE status NOT IN ('done','failed','cancelled')")
-        in_use = {repocache.cache_for(st.data_dir, r["workspace"], r["repo"]).path for r in rows}
-        repocache.cleanup(st.data_dir, in_use, deps.clock())
+        rows = eng.store.query("SELECT DISTINCT workspace, repo FROM tasks WHERE repo IS NOT NULL AND repo!=''")
+        now = deps.clock()
+        in_use = {repocache.cache_for(st.data_dir, row["workspace"], row["repo"]).path
+                  for row in rows}
+        # A raw-URL cache not yet carried to its canonical path still holds those runs' refs: retry the
+        # move, and never evict one that is still pending.
+        from slcloud import migrate
+        in_use |= {repocache.cache_path(st.data_dir, ws, raw)
+                   for ws, raw, _ in migrate.retry_cache_moves(eng.store, st.data_dir)}
+        repocache.cleanup(st.data_dir, in_use, now)
     except Exception:  # noqa: BLE001 - housekeeping only
         pass
 
 
+def _purge(deps: Deps) -> None:
+    """Purge workspaces whose undo window has passed; at most once per `purge_every`, idle or busy."""
+    now = deps.clock()
+    if deps.last_purge is not None and now - deps.last_purge < deps.purge_every:
+        return
+    deps.last_purge = now
+    try:
+        from slcloud import operator
+        stamp = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        operator.purge_due(deps.engine.store, stamp)
+    except Exception:  # noqa: BLE001 - housekeeping must never stop the worker
+        pass
+
+
 def loop_once(deps: Deps) -> bool:
+    _purge(deps)
+    now = deps.clock()
+    if deps.last_cleanup is None or now - deps.last_cleanup >= deps.cleanup_every:
+        deps.last_cleanup = now
+        try:
+            files.sweep_bundle_build_refs(deps.settings.data_dir)
+        except Exception:  # noqa: BLE001 - retry abandoned builds on the next sweep
+            _log.warning("Unable to sweep abandoned bundle refs", exc_info=True)
+        _cleanup(deps)
     try:
         if publish_pending(deps):
             return True
@@ -426,5 +587,4 @@ def loop_once(deps: Deps) -> bool:
         run_task(task, deps)
     except Exception:  # noqa: BLE001 - e.g. task cancelled mid-run; never kill the loop
         pass
-    _cleanup(deps)
     return True

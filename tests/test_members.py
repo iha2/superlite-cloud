@@ -17,7 +17,7 @@ def test_create_and_lookup(st):
     want = {"id": mid, "workspace": "w_ab12", "handle": "pat", "email": "pat@example.com",
             "role": "member", "locked": 0}
     assert members.member_by_email(st, "PAT@Example.com") == want
-    assert members.member_by_handle(st, "w_ab12", "pat") == want
+    assert members.member_by_handle(st, "w_ab12", "pat") == {**want, "removed": 0}
     assert members.member_by_handle(st, "w_other", "pat") is None
     assert members.member_by_email(st, "nobody@example.com") is None
 

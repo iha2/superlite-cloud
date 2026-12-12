@@ -1,0 +1,297 @@
+"""Run views and delete for the web API: summaries for the team, detail by level, plan docs."""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from contextlib import nullcontext
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING
+
+from .auth import Principal
+from . import files, filestore, migrate, repocache, runs
+from .adapters import redact
+from .errors import BadTransition, NotFound
+
+if TYPE_CHECKING:
+    from .engine import Task
+    from .store import Store
+
+PLAN_CAP = 256 * 1024
+DEAD = ("done", "failed", "cancelled")
+SCOPES = ("mine", "shared", "team")
+
+
+class Conflict(BadTransition):
+    """The run cannot be deleted while it is live (HTTP 409)."""
+
+
+def plan_kind(path: str) -> str:
+    name = path.rsplit("/", 1)[-1]
+    if name.endswith(".review.md"):
+        return "review"
+    if name.endswith(".feature.md"):
+        return "feature"
+    if name.endswith(".proto.md"):
+        return "other"
+    return "machine"
+
+
+def _handles(store: Store, ws: str) -> dict[str, str]:
+    return {r["id"]: r["handle"] for r in store.query("SELECT id, handle FROM members WHERE workspace=?", (ws,))}
+
+
+def _progress(store: Store, task_id: str) -> tuple[str, str]:
+    """Step and doing text from the newest captured event that carries a step."""
+    for ev in store.query("SELECT kind, data FROM events WHERE task=? ORDER BY id DESC LIMIT 30", (task_id,)):
+        try:
+            data = json.loads(ev["data"]) if ev["data"] else None
+        except ValueError:
+            continue
+        if isinstance(data, dict) and isinstance(data.get("step"), int):
+            doing = runs._doing(ev["kind"], data)
+            if ev["kind"] == "agent" and doing is None:
+                continue
+            return str(data["step"]), redact(doing or "")
+    return "", ""
+
+
+def _summary(store: Store, who: Principal, row: dict, handles: dict[str, str]) -> dict:
+    task = runs._task(row)
+    owner = handles.get(row["owner"], "")
+    live = row["status"] not in DEAD
+    step, doing = _progress(store, row["id"]) if live else ("", "")
+    return {"id": row["id"], "name": row["name"], "ref": f"{owner}/{row['name']}", "owner_handle": owner,
+            "started_by": handles.get(row.get("started_by") or row["owner"], ""),
+            "repo": row["repo"] or "", "agent": row["agent"] or "", "status": row["status"],
+            "step": step, "doing": doing, "created": row["created"] or "", "updated": row["updated"] or "",
+            "access": runs.access(store, who, task)}
+
+
+def team_runs(store: Store, who: Principal, scope: str) -> list[dict]:
+    """Summaries of runs: mine (owner is me), shared (shared with me) or team (the workspace)."""
+    if scope not in SCOPES:
+        raise ValueError("scope must be mine, shared or team")
+    rows = store.query("SELECT * FROM tasks WHERE workspace=? ORDER BY created DESC, rowid DESC", (who.workspace,))
+    handles = _handles(store, who.workspace)
+    if scope == "mine":
+        rows = [r for r in rows if r["owner"] == who.member]
+    elif scope == "shared":
+        me = handles.get(who.member)
+        rows = [r for r in rows if r["owner"] != who.member
+                and any(s["handle"] == me for s in runs.shares_of(store, r["id"]))]
+    # explicit share rows for the caller: an admin's access is "owner" everywhere, so access can't tell
+    mine = {r["task"] for r in store.query("SELECT task FROM run_shares WHERE member=?", (who.member,))}
+    return [{**_summary(store, who, r, handles), "shared_with_me": r["id"] in mine} for r in rows]
+
+
+def _find(store: Store, who: Principal, ref: str) -> dict:
+    """The run in the caller's workspace, whatever the caller's level (summary-only for none)."""
+    row = runs._resolve(store, who, ref)
+    if row is None or row["workspace"] != who.workspace:
+        raise NotFound("not found")
+    return row
+
+
+def _question(store: Store, row: dict) -> str | None:
+    if row["status"] != "waiting" or row.get("waiting_on") != "question":
+        return None
+    ev = store.query("SELECT data FROM events WHERE task=? AND kind='question' ORDER BY id DESC LIMIT 1", (row["id"],))
+    try:
+        text = json.loads(ev[0]["data"]).get("text") if ev else None
+    except (ValueError, AttributeError):
+        text = None
+    return redact(text) if isinstance(text, str) else None
+
+
+def _clean_result(res: object) -> dict | None:
+    if not isinstance(res, dict):
+        return None
+    return {k: redact(str(res[k])) for k in ("fetch", "author", "committer", "pr_note") if res.get(k) is not None}
+
+
+def view_run(store: Store, who: Principal, ref: str) -> dict:
+    """Summary for anyone in the workspace; prompt, plan, events-derived fields and shares need view or more."""
+    row = _find(store, who, ref)
+    out = _summary(store, who, row, _handles(store, who.workspace))
+    if out["access"] == "none":
+        return out
+    task = runs._task(row)
+    out.update(prompt=redact(row["prompt"] or ""), plan=redact(row["plan"]) if row["plan"] else None,
+               result=_clean_result(task.result), error=redact(row["error"]) if row["error"] else None,
+               orchestrator=row.get("orchestrator") or "ai", waiting_on=row.get("waiting_on"),
+               question=_question(store, row))
+    if out["access"] == "owner":
+        out["shares"] = runs.shares_of(store, row["id"])
+    return out
+
+
+def _plans_of(cache, task: Task, sha: str) -> list[str]:
+    """Plan documents the commit adds on top of the run's base."""
+    base = files.artifact_merge_base(cache, task.id, task.base, sha)
+    if not base:
+        return []
+    return [n for n in files.changed(cache, base, sha) if n.startswith("docs/plans/") and n.endswith(".md")]
+
+
+def plan_docs(store: Store, data_dir: str, who: Principal, ref: str) -> list[dict]:
+    """Plan files at the edits-else-gate commit (else the handed-back one): secrets masked, each capped at 256 KB."""
+    task: Task = runs.get_run(store, who, ref, need="view")
+    row = filestore.get(store, task.id)
+    cache = repocache.cache_for(data_dir, task.ws, task.repo)
+    if row and row["sha"]:
+        sha, plans = (row["edits"]["sha"] if row["edits"] else row["sha"]), row["plans"]
+    else:
+        # The gate row is deleted when the run resumes: read the handed-back commit instead.
+        res = task.result if isinstance(task.result, dict) else {}
+        sha = res.get("sha") if task.status == "done" and isinstance(res.get("sha"), str) else ""
+        plans = None
+    if not sha or plans == []:
+        return []
+    if not os.path.isdir(os.path.join(cache.path, "objects")):
+        return []
+    with cache.pin():
+        with cache.lock():
+            if not store.query("SELECT 1 FROM tasks WHERE id=?", (task.id,)):
+                raise NotFound("not found")
+            if plans is None:
+                try:
+                    plans = _plans_of(cache, task, sha)
+                except (RuntimeError, OSError):
+                    plans = []
+            if not sha or not plans:
+                return []
+            out = []
+            for path in plans:
+                if not isinstance(path, str):
+                    continue
+                try:
+                    text = redact(files.read_file(cache, sha, path))
+                except NotFound:
+                    continue
+                raw = text.encode("utf-8")
+                if len(raw) > PLAN_CAP:
+                    text = raw[:PLAN_CAP].decode("utf-8", errors="ignore")
+                out.append({"path": path, "markdown": text, "kind": plan_kind(path)})
+    return out
+
+
+def delete_run(store: Store, who: Principal, ref: str, data_dir: str | None = None) -> None:
+    """Owner or admin deletes a finished run; its run_metrics row stays so stats survive.
+
+    Its bundles and refs are removed before the row is committed deleted, so an I/O failure leaves
+    the run available for a retry (`data_dir` defaults to the database folder)."""
+    task = runs.get_run(store, who, ref, need="owner")
+    if task.status not in DEAD:
+        raise Conflict("run is still live")
+    share_col = "task" if migrate.has_column(store, "run_shares", "task") else "task_id"
+    if data_dir is None:
+        data_dir = "" if store.path == ":memory:" else os.path.dirname(store.path)
+    cache = _artifact_cache(data_dir, task.ws, task.repo)
+    lock = cache.lock() if cache is not None else nullcontext()
+    with lock:
+        # Keep lock ordering consistent with worker publish paths: repo cache before store.
+        with store._lock:
+            db = store._db
+            try:
+                # The caller may have lost run access or operator privileges while waiting for
+                # the cache lock. Rebuild the principal from current membership before resolving.
+                member = store.query(
+                    "SELECT m.workspace, m.role, m.handle, m.locked, COALESCE(m.removed,0) AS removed, "
+                    "source.id AS source_id, source.deleted_at AS source_deleted, target.deleted_at AS target_deleted, "
+                    "EXISTS(SELECT 1 FROM operators o WHERE o.member=m.id) AS is_operator "
+                    "FROM members m LEFT JOIN workspaces source ON source.id=m.workspace "
+                    "LEFT JOIN workspaces target ON target.id=? WHERE m.id=?",
+                    (who.workspace, who.member))
+                if not member:
+                    raise NotFound("not found")
+                m = member[0]
+                if not m["source_id"] or m["locked"] or m["removed"] or m["source_deleted"] or m["target_deleted"]:
+                    raise NotFound("not found")
+                projected_operator = m["workspace"] != who.workspace
+                if projected_operator and not m["is_operator"]:
+                    raise NotFound("not found")
+                if who.role == "admin" and m["is_operator"]:
+                    projected_operator = True
+                current_who = Principal(
+                    who.workspace if projected_operator else m["workspace"],
+                    "admin" if projected_operator else m["role"],
+                    who.member, m["handle"])
+                current = runs.get_run(store, current_who, ref, need="owner")
+                if current.id != task.id:
+                    raise NotFound("not found")
+                if current.status not in DEAD:
+                    raise Conflict("run is still live")
+                if current.ws != task.ws or current.repo != task.repo:
+                    raise Conflict("run changed while waiting; retry")
+                _drop_run_artifacts_locked(data_dir, current.ws, current.repo, current.id, cache)
+                gone = db.execute(f"DELETE FROM tasks WHERE id=? AND status IN {DEAD!r}",
+                                  (current.id,)).rowcount
+                if gone != 1:
+                    db.rollback()
+                    raise Conflict("run is still live")
+                for sql in ("DELETE FROM events WHERE task=?", f"DELETE FROM run_shares WHERE {share_col}=?",
+                            "DELETE FROM task_files WHERE task_id=?", "DELETE FROM nudges WHERE task=?",
+                            "DELETE FROM notices WHERE task=?", "DELETE FROM run_usage WHERE task=?"):
+                    db.execute(sql, (task.id,))
+                db.execute("INSERT INTO audit(at,actor,workspace,action,target,detail) VALUES(?,?,?,?,?,?)",
+                           (datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), who.member, current.ws,
+                            "run.delete", current.id, ""))
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise
+
+
+def _artifact_cache(data_dir: str | None, workspace: str, repo: str):
+    if not data_dir:
+        return None
+    cache = repocache.cache_for(data_dir, workspace, repo or "")
+    return cache if os.path.isdir(os.path.join(cache.path, "objects")) else None
+
+
+def _drop_run_artifacts_locked(data_dir: str | None, workspace: str, repo: str, task_id: str,
+                               cache=None) -> None:
+    """Drop bundles and refs while the caller holds the repo-cache lock, if one exists."""
+    if os.path.basename(task_id) != task_id or task_id in ("", ".", ".."):
+        raise ValueError("invalid task id")
+    if data_dir:
+        _remove_run_bundles(os.path.join(data_dir, "bundles"), task_id)
+    if cache is not None:
+        repocache.remove_bundle_lock(cache.path + "." + task_id + ".bundle.lock")
+        repocache.remove_bundle_lock(cache.path + ".bundle.lock")
+        files.drop_refs(cache, task_id)
+        cache.drop_ref(files.final_ref(task_id))
+        cache.drop_ref(f"refs/published/{task_id}")
+        files.drop_artifact_refs(cache, task_id)
+
+
+def _drop_run_artifacts(data_dir: str | None, workspace: str, repo: str, task_id: str) -> None:
+    """Remove artifacts and surface persistent errors so callers can retain rows and retry."""
+    cache = _artifact_cache(data_dir, workspace, repo)
+    lock = cache.lock() if cache is not None else nullcontext()
+    with lock:
+        _drop_run_artifacts_locked(data_dir, workspace, repo, task_id, cache)
+
+
+def _remove_run_bundles(bundle_dir: str, task_id: str) -> None:
+    """Idempotently remove this run's named bundle files; surface persistent I/O errors."""
+    for attempt in range(3):
+        try:
+            with os.scandir(bundle_dir) as entries:
+                paths = [entry.path for entry in entries
+                         if entry.name.startswith(task_id + ".")
+                         and (entry.is_file(follow_symlinks=False) or entry.is_symlink())]
+            for path in paths:
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:  # another request already removed it
+                    continue
+            return
+        except FileNotFoundError:  # no bundle directory/files is already clean
+            return
+        except OSError:
+            if attempt == 2:
+                raise
+            time.sleep(0.05 * (attempt + 1))

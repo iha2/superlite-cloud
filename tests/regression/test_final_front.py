@@ -1,4 +1,4 @@
-"""The front dispatcher: cookie pages and bearer routes never stand in for each other."""
+"""The front dispatcher: the cookie API, proxied pages and bearer routes never stand in for each other."""
 import asyncio
 import time
 
@@ -20,7 +20,8 @@ BEARER_ONLY = [
 @pytest.fixture
 def env(tmp_path):
     s = Settings(data_dir=str(tmp_path / "d"), db_path=str(tmp_path / "d" / "x.db"),
-                 work_dir=str(tmp_path / "w"), master_key="k", sandbox="process")
+                 work_dir=str(tmp_path / "w"), master_key="k", sandbox="process",
+                 web_url="http://127.0.0.1:9")
     a = slapp.build(s, runner=object())
     store = a.state.store
     ws = auth.create_workspace(store, "acme")
@@ -41,60 +42,73 @@ def test_session_cookie_never_opens_bearer_routes(env, method, path):
     assert r.status_code == 401 and r.json() == UNAUTH
 
 
-@pytest.mark.parametrize("method,path", [
-    ("GET", "/tokens"), ("POST", "/tokens"), ("GET", "/members"), ("POST", "/invites"),
-    ("POST", "/members/m_1/lock"), ("POST", "/tokens/k_1/revoke"), ("GET", "/setup")])
-def test_bearer_never_opens_cookie_pages(env, method, path):
+COOKIE_API = [
+    ("GET", "/web/api/me"), ("GET", "/web/api/tokens"), ("POST", "/web/api/tokens"),
+    ("GET", "/web/api/members"), ("POST", "/web/api/invites"), ("POST", "/web/api/members/m_1/lock"),
+    ("POST", "/web/api/tokens/k_1/revoke"), ("GET", "/web/api/runs"), ("GET", "/web/api/invites")]
+
+
+@pytest.mark.parametrize("method,path", COOKIE_API)
+def test_bearer_never_opens_cookie_api(env, method, path):
     c, token, _ = env
-    r = c.request(method, path, headers={"Authorization": f"Bearer {token}"})
-    assert r.status_code in (303, 401, 403)
-    if r.status_code == 303:
-        assert r.headers["location"] == "/signin"
+    r = c.request(method, path, headers={"Authorization": f"Bearer {token}", "Origin": "http://localhost:8787"})
+    assert r.status_code in (401, 403, 404)
     assert "slc_" not in r.text
+    if path in ("/web/api/me", "/web/api/tokens", "/web/api/members"):
+        assert r.status_code == 401 and r.json() == UNAUTH
 
 
-def test_cookie_pages_work_with_session(env):
+@pytest.mark.parametrize("path", ["/tokens", "/members", "/setup", "/signin", "/runs"])
+def test_pages_are_never_served_by_python(env, path):
+    c, token, sid = env
+    for kw in ({"headers": {"Authorization": f"Bearer {token}"}}, {"cookies": {"sid": sid}}):
+        r = c.get(path, **kw)
+        assert r.status_code == 502 and r.text == "web app unavailable"  # proxied, upstream is down
+        assert "slc_" not in r.text
+
+
+def test_cookie_api_works_with_session(env):
     c, _, sid = env
-    assert c.get("/tokens", cookies={"sid": sid}).status_code == 200
-    assert c.get("/members", cookies={"sid": sid}).status_code == 200
+    assert c.get("/web/api/tokens", cookies={"sid": sid}).status_code == 200
+    assert c.get("/web/api/members", cookies={"sid": sid}).status_code == 200
+
+
+class _Stub:
+    def __init__(self, name, hits):
+        self.name, self.hits = name, hits
+
+    async def __call__(self, scope, receive, send):
+        self.hits.append((self.name, scope["path"]))
+
+
+def _route(path):
+    hits = []
+    front = slapp._Front(_Stub("api", hits), _Stub("web", hits), _Stub("proxy", hits))
+    asyncio.run(front({"type": "http", "path": path}, None, None))
+    return hits
 
 
 @pytest.mark.parametrize("path", [
-    "/tokensX", "/tokens-evil", "/members-evil", "/membersX", "/invitesX", "/invites/x", "/setupX",
-    "/setup/x", "/signinX", "/signin/x", "/registerX", "/signoutX", "/api/../tokens", "/api/../members",
-    "/api/tokens", "/x/../tokens", "//tokens", "/%2e%2e/tokens"])
+    "/tokensX", "/tokens-evil", "/membersX", "/setupX", "/setup-x", "/signinX", "/registerX", "/runsX",
+    "/_nextX", "/web/apiX", "/web/api-evil", "/web", "/signout", "/invites", "/api/../tokens",
+    "/api/tokens", "/x/../tokens", "//tokens", "/%2e%2e/tokens", "/mcp", "/api/runs", "/favicon.icoX"])
 def test_prefix_match_is_exact(path):
-    hits = []
-
-    class Stub:
-        def __init__(self, name):
-            self.name = name
-
-        async def __call__(self, scope, receive, send):
-            hits.append((self.name, scope["path"]))
-
-    front = slapp._Front(Stub("api"), Stub("web"))
-    asyncio.run(front({"type": "http", "path": path}, None, None))
-    assert hits == [("api", path)]
+    assert _route(path) == [("api", path)]
 
 
-@pytest.mark.parametrize("path", ["/tokens", "/tokens/k_1/revoke", "/members", "/members/m_1/lock",
-                                  "/signin", "/register", "/signout", "/setup", "/invites"])
-def test_cookie_paths_reach_web(path):
-    hits = []
-
-    class Stub:
-        def __init__(self, name):
-            self.name = name
-
-        async def __call__(self, scope, receive, send):
-            hits.append(self.name)
-
-    asyncio.run(slapp._Front(Stub("api"), Stub("web"))({"type": "http", "path": path}, None, None))
-    assert hits == ["web"]
+@pytest.mark.parametrize("path", ["/", "/favicon.ico", "/tokens", "/tokens/x", "/members/m_1", "/signin",
+                                  "/register", "/setup", "/runs", "/runs/a/b", "/repos/x", "/insights",
+                                  "/operator/x", "/settings", "/_next/static/a.js"])
+def test_page_paths_reach_proxy(path):
+    assert _route(path) == [("proxy", path)]
 
 
-@pytest.mark.parametrize("path", ["/tokensX", "/members-evil"])
+@pytest.mark.parametrize("path", ["/web/api", "/web/api/me", "/web/api/runs/x"])
+def test_web_api_reaches_web(path):
+    assert _route(path) == [("web", path)]
+
+
+@pytest.mark.parametrize("path", ["/tokensX", "/members-evil", "/web/apiX", "/runsX"])
 def test_lookalike_paths_get_bearer_guard(env, path):
     c, _, sid = env
     r = c.get(path, cookies={"sid": sid})

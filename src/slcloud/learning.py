@@ -90,6 +90,17 @@ def lessons(store: Store, ws: str) -> list[dict]:
     return rows
 
 
+def all_lessons(store: Store, ws: str) -> list[dict]:
+    rows = store.query(
+        "SELECT id,text,status,proposed_by AS by FROM lessons WHERE workspace=? ORDER BY created DESC, rowid DESC",
+        (ws,),
+    )
+    for r in rows:  # the API names the awaiting-approval state "pending"; storage keeps "held"
+        if r["status"] == "held":
+            r["status"] = "pending"
+    return rows
+
+
 def outbox_rows(path: str, offset: int) -> tuple[list[dict], int]:
     if not os.path.exists(path):
         return [], offset

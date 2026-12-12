@@ -1,0 +1,4 @@
+.end { display: flex; align-items: center; white-space: nowrap; min-height: 100%; }
+.end > * { white-space: nowrap; }
+/* Content fills the viewport below the 48px nav, inside the 32px shell padding. */
+.page { min-height: calc(100dvh - 48px - 64px); }

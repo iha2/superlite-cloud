@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import httpx
 
+OAUTH_PREFIX = "sk-ant-oat"  # Claude `setup-token` output
+
 _ENDPOINTS = {
     "anthropic": (
         "https://api.anthropic.com/v1/models",
@@ -22,6 +24,10 @@ _ENDPOINTS = {
 
 def test_key(provider: str, key: str, get=httpx.get) -> tuple[bool, str]:
     if provider not in _ENDPOINTS:
+        return True, "not checked"
+    if provider == "anthropic" and key.startswith(OAUTH_PREFIX):
+        # A Claude `setup-token` is an OAuth token, not an API key: /v1/models would refuse it as
+        # x-api-key, so it is saved without a live check rather than rejected.
         return True, "not checked"
     url, headers = _ENDPOINTS[provider]
     try:

@@ -1,0 +1,286 @@
+"""Sign-in, register, me, tokens, members and invites for the cookie JSON API."""
+from __future__ import annotations
+
+import asyncio
+import functools
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse
+
+from slcloud import accounts, auth, members
+from slcloud.errors import Forbidden, HandleTaken
+
+from . import common
+from .common import COOKIE, ApiError, audit, deps_of, err, need_admin, need_session
+
+router = APIRouter()
+_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="slcloud-web-scrypt")
+MAX_AGE = accounts.SESSION_TTL
+
+
+async def _offload(fn, *args):
+    return await asyncio.get_running_loop().run_in_executor(_pool, functools.partial(fn, *args))
+
+
+async def _body(request: Request) -> dict:
+    try:
+        b = await request.json()
+    except ValueError:
+        raise ApiError(400, "invalid JSON body") from None
+    if not isinstance(b, dict):
+        raise ApiError(400, "invalid JSON body")
+    return b
+
+
+def _s(b: dict, key: str) -> str:
+    v = b.get(key)
+    return v if isinstance(v, str) else ""
+
+
+def _with_cookie(request: Request, sid: str) -> JSONResponse:
+    resp = JSONResponse({}, headers={"Cache-Control": "no-store"})
+    secure = deps_of(request)["settings"].public_url.lower().startswith("https://")
+    resp.set_cookie(COOKIE, sid, max_age=MAX_AGE, httponly=True, samesite="strict", secure=secure, path="/")
+    return resp
+
+
+@router.post("/signin")
+async def signin(request: Request):
+    b = await _body(request)
+    sid = await _offload(accounts.sign_in, deps_of(request)["store"], _s(b, "handle"), _s(b, "password"),
+                         time.time())
+    if sid is None:
+        return err(401, "wrong handle or password")
+    return _with_cookie(request, sid)
+
+
+@router.post("/signout")
+async def signout(request: Request):
+    sid = request.cookies.get(COOKIE)
+    if sid:
+        accounts.sign_out(deps_of(request)["store"], sid)
+    resp = JSONResponse({}, headers={"Cache-Control": "no-store"})
+    resp.delete_cookie(COOKIE, path="/", httponly=True, samesite="strict")
+    return resp
+
+
+@router.get("/invites/{code}")
+async def invite_info(request: Request, code: str):
+    info = accounts.invite_info(deps_of(request)["store"], code, time.time())
+    if not info:
+        return err(404, "not found")
+    return {"handle": info["handle"], "email": info["email"] or ""}
+
+
+@router.post("/register")
+async def register(request: Request):
+    store = deps_of(request)["store"]
+    b = await _body(request)
+    code, pw, now = _s(b, "code"), _s(b, "password"), time.time()
+    info = accounts.invite_info(store, code, now)
+    if not info:
+        return err(404, "not found")
+    if len(pw) < accounts.MIN_PW:
+        return err(400, f"password must be at least {accounts.MIN_PW} characters")
+    try:
+        await _offload(accounts.redeem, store, code, pw, now)
+    except ValueError:
+        return err(404, "not found")
+    sid = await _offload(accounts.sign_in, store, info["handle"], pw, now)
+    if sid is None:
+        return err(401, "wrong handle or password")
+    return _with_cookie(request, sid)
+
+
+def _operator(store, member: str) -> bool:
+    try:
+        return bool(store.query("SELECT 1 FROM operators WHERE member=?", (member,)))
+    except Exception:  # table not there yet: nobody is an operator
+        return False
+
+
+@router.get("/me")
+async def me(request: Request):
+    who = need_session(request)
+    store = deps_of(request)["store"]
+    row = store.query("SELECT email FROM members WHERE id=?", (who.member,))
+    ws = store.query("SELECT name FROM workspaces WHERE id=?", (who.workspace,))
+    return {"handle": who.handle, "email": (row[0]["email"] if row else None) or "", "role": who.role,
+            "workspace": ws[0]["name"] if ws else who.workspace, "workspace_id": who.workspace,
+            "operator": _operator(store, who.member)}
+
+
+def _valid_email(e: str) -> bool:
+    return (0 < len(e) <= 254 and e.count("@") == 1 and not e.startswith("@") and not e.endswith("@")
+            and not any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in e))
+
+
+@router.put("/me/email")
+async def me_email(request: Request):
+    who = need_session(request)
+    if who.role != "admin":  # the email becomes GIT_AUTHOR_EMAIL: members get it via invite, init or an admin
+        raise ApiError(403, "only an admin can change an email address")
+    store = deps_of(request)["store"]
+    email = _s(await _body(request), "email").strip()
+    if not _valid_email(email):
+        raise ApiError(400, "enter a valid email address")
+    try:
+        members.set_email(store, who.member, email)
+    except ValueError as e:
+        raise ApiError(400, str(e)) from None
+    audit(store, who.member, who.workspace, "member.email", who.member)  # never the address
+    return await me(request)
+
+
+@router.get("/tokens")
+async def tokens(request: Request):
+    who = need_session(request)
+    return [{"id": t["id"], "name": t["name"] or "", "created": t["created"], "last_used": t["last_used"]}
+            for t in auth.list_tokens(deps_of(request)["store"], who.member)]
+
+
+@router.post("/tokens")
+async def token_create(request: Request):
+    who = need_session(request)
+    name = _s(await _body(request), "name").strip()
+    if not name:
+        raise ApiError(400, "name required")
+    token = auth.create_token(deps_of(request)["store"], who.workspace, who.role, who.member, name)
+    url = deps_of(request)["settings"].public_url
+    return {"token": token, "env": f"SUPERLITE_CLOUD_URL={url}\nSUPERLITE_CLOUD_TOKEN={token}"}
+
+
+@router.post("/tokens/{token_id}/revoke")
+async def token_revoke(request: Request, token_id: str):
+    who = need_session(request)
+    store = deps_of(request)["store"]
+    if token_id not in {t["id"] for t in auth.list_tokens(store, who.member)}:  # own tokens only
+        return err(404, "not found")
+    auth.revoke_token(store, token_id)
+    return {}
+
+
+def _target(store, who, member_id: str) -> dict:
+    rows = store.query("SELECT id, workspace, role, locked, removed FROM members WHERE id=?", (member_id,))
+    if not rows or rows[0]["workspace"] != who.workspace or rows[0]["removed"]:
+        raise ApiError(404, "not found")
+    return rows[0]
+
+
+def _not_operator(store, who, member_id: str) -> None:
+    """Only an operator may lock, remove or re-invite an operator: else a workspace admin could reset
+    the operator's password through an invite and sign in with cross-workspace power."""
+    if _operator(store, member_id) and not _operator(store, who.member):
+        raise ApiError(403, "forbidden")
+
+
+@router.get("/members")
+async def members_list(request: Request):
+    who = need_admin(request)
+    return [{"id": m["id"], "handle": m["handle"], "email": m["email"] or "", "role": m["role"],
+             "locked": bool(m["locked"]), **({"removed": True} if m["removed"] else {})}
+            for m in members.admin_list(deps_of(request)["store"], who.workspace)]
+
+
+@router.post("/members/{member_id}/lock")
+@router.put("/members/{member_id}/lock")
+async def member_lock(request: Request, member_id: str):
+    who = need_admin(request)
+    store = deps_of(request)["store"]
+    _target(store, who, member_id)
+    if member_id == who.member:
+        raise ApiError(409, "you can't lock yourself")
+    _not_operator(store, who, member_id)
+    try:
+        members.lock(store, member_id, keep_admin=True)
+    except PermissionError as e:
+        return err(409, str(e))
+    audit(store, who.member, who.workspace, "member.lock", member_id)
+    return {}
+
+
+@router.post("/members/{member_id}/unlock")
+async def member_unlock(request: Request, member_id: str):
+    who = need_admin(request)
+    store = deps_of(request)["store"]
+    _target(store, who, member_id)
+    _not_operator(store, who, member_id)
+    members.unlock(store, member_id)
+    audit(store, who.member, who.workspace, "member.unlock", member_id)
+    return {}
+
+
+@router.delete("/members/{member_id}")
+async def member_remove(request: Request, member_id: str):
+    who = need_admin(request)
+    store = deps_of(request)["store"]
+    _target(store, who, member_id)
+    _not_operator(store, who, member_id)
+    try:
+        members.remove(store, member_id, who.member)
+    except PermissionError as e:
+        return err(409, str(e))
+    audit(store, who.member, who.workspace, "member.remove", member_id)
+    return {}
+
+
+@router.put("/members/{member_id}/role")
+async def member_role(request: Request, member_id: str):
+    who = need_admin(request)
+    store = deps_of(request)["store"]
+    _target(store, who, member_id)
+    _not_operator(store, who, member_id)
+    role = _s(await _body(request), "role")
+    if role not in members.ROLES:
+        raise ApiError(400, "role must be admin or member")
+    try:  # the last-admin check and the write happen under one lock and transaction
+        members.set_role(store, member_id, role, keep_admin=True)
+    except PermissionError as e:
+        raise ApiError(409, str(e)) from None
+    audit(store, who.member, who.workspace, f"member.role.{role}", member_id)
+    return {}
+
+
+@router.get("/invites")
+async def invites_list(request: Request):
+    who = need_admin(request)
+    return accounts.list_invites(deps_of(request)["store"], who.workspace, time.time())
+
+
+@router.post("/invites")
+async def invite_create(request: Request):
+    who = need_admin(request)
+    store = deps_of(request)["store"]
+    ref = _s(await _body(request), "member").strip().lower()
+    rows = store.query("SELECT id, workspace, removed FROM members WHERE id=? OR handle=?", (ref, ref))
+    if rows:
+        if rows[0]["workspace"] != who.workspace or rows[0]["removed"]:
+            raise ApiError(404, "not found")
+        mid = rows[0]["id"]
+        _not_operator(store, who, mid)
+    else:
+        try:
+            mid = members.create_member(store, who.workspace, ref, None, "member")
+        except HandleTaken:
+            raise ApiError(409, "handle taken") from None
+        except ValueError as e:
+            raise ApiError(400, str(e)) from None
+    try:
+        code = accounts.create_invite(store, mid, time.time(), actor=who.member)
+    except Forbidden:
+        raise ApiError(403, "forbidden") from None
+    return {"code": code, "url": f"/register?code={code}"}
+
+
+@router.delete("/invites/{code}")
+async def invite_cancel(request: Request, code: str):
+    who = need_admin(request)
+    store = deps_of(request)["store"]
+    rows = store.query("SELECT member FROM invites WHERE workspace=? AND used=0 AND code_hash IN (?,?)",
+                       (who.workspace, code, accounts._sha(code)))
+    if not accounts.cancel_invite(store, who.workspace, code):
+        return err(404, "not found")
+    audit(store, who.member, who.workspace, "invite.cancel", rows[0]["member"] if rows else "")  # never the code
+    return {}

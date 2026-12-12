@@ -8,7 +8,7 @@ import secrets
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from . import names
+from . import names, repos
 from .adapters import get_adapter
 from .errors import BadTransition, NotFound
 from .store import Store
@@ -51,6 +51,7 @@ class Task:
     dir: str | None = None
     orchestrator: str = "ai"
     waiting_on: str | None = None
+    started_by: str | None = None  # not in PUBLIC: /api shapes are frozen
 
     @classmethod
     def from_row(cls, r: dict) -> "Task":
@@ -58,7 +59,7 @@ class Task:
         return cls(r["id"], r["workspace"], r["repo"], r["prompt"], r["agent"], r["base"], r["status"],
                    r["session"], r["plan"], r["answer"], json.loads(res) if res else None,
                    r["error"], r["created"], r["updated"], r["name"], r["owner"], r.get("dir"),
-                   r.get("orchestrator") or "ai", r.get("waiting_on"))
+                   r.get("orchestrator") or "ai", r.get("waiting_on"), r.get("started_by"))
 
     def public(self) -> dict:
         return {k: getattr(self, k) for k in PUBLIC}
@@ -93,18 +94,23 @@ class Engine:
         get_adapter(agent)  # raises ValueError for an unknown agent
         if orchestrator == "human" and agent != "claude":
             raise ValueError("human orchestration requires claude")
+        repo = repos.canonical(repo)
         name = names.check_name(name) if name is not None else names.make_name(prompt)
         tid = "t_" + secrets.token_hex(6)
         now = _now()
         with self.store._lock:
-            live = self.store.query(
-                "SELECT name FROM tasks WHERE workspace=? AND repo=? AND status NOT IN ('done','failed','cancelled')",
-                (ws, repo))
-            name = names.free_name(name, {r["name"] for r in live})
+            listed = next((r["url"] for r in self.store.query(
+                "SELECT url FROM repos WHERE workspace=?", (ws,))
+                if repos._key(r["url"]) == repos._key(repo)), None)
+            if listed is None:  # not an allow-list: a run's first use of a repo puts it on the list
+                repos.list_repo(self.store, ws, repo, owner)
+            else:
+                repo = repos.canonical(listed)
+            name = names.free_name(name, self._live_names_of(ws, repo))
             self.store.exec(
-                "INSERT INTO tasks(id,workspace,repo,prompt,agent,base,status,created,updated,owner,name,orchestrator)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                (tid, ws, repo, prompt, agent, base, "queued", now, now, owner, name, orchestrator))
+                "INSERT INTO tasks(id,workspace,repo,prompt,agent,base,status,created,updated,owner,name,orchestrator,started_by)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (tid, ws, repo, prompt, agent, base, "queued", now, now, owner, name, orchestrator, owner))
             self._event(tid, "queued")
         task = self._load(tid)
         self._fire(task)
@@ -121,10 +127,16 @@ class Engine:
     def live_names(self, task_id: str) -> set[str]:
         """Names of the other live runs of the same workspace and repo."""
         cur = self._load(task_id)
+        return self._live_names_of(cur.ws, cur.repo, task_id)
+
+    def _live_names_of(self, ws: str, repo: str | None, skip: str = "") -> set[str]:
+        """Live run names in a workspace on the same repo, compared in canonical form: an older row
+        may hold the raw URL (".../repo.git") that a newer row stores canonically."""
+        key = repos._key(repo or "")
         rows = self.store.query(
-            "SELECT name FROM tasks WHERE workspace=? AND repo IS ? AND id!=? "
-            "AND status NOT IN ('done','failed','cancelled')", (cur.ws, cur.repo, task_id))
-        return {r["name"] for r in rows}
+            "SELECT name, repo FROM tasks WHERE workspace=? AND id!=? "
+            "AND status NOT IN ('done','failed','cancelled')", (ws, skip))
+        return {r["name"] for r in rows if repos._key(r["repo"] or "") == key}
 
     def add_nudge(self, task_id: str, sender: str, text: str) -> int:
         self._load(task_id)
@@ -171,6 +183,12 @@ class Engine:
         return task
 
     def transition(self, task_id: str, status: str, **fields) -> Task:
+        task, _ = self._move(task_id, status, fields)
+        self._fire(task)
+        return task
+
+    def _move(self, task_id: str, status: str, fields: dict) -> tuple[Task, str]:
+        """Change the status under the lock; return the task and the status it left."""
         bad = set(fields) - FIELDS
         if bad:
             raise ValueError(f"unknown fields: {sorted(bad)}")
@@ -189,8 +207,7 @@ class Engine:
                             (status, _now(), *fields.values(), task_id, cur.status))
             self._event(task_id, status)
             task = self._load(task_id)
-        self._fire(task)
-        return task
+        return task, cur.status
 
     def respond(self, ws: str, task_id: str, answer: str) -> Task:
         cur = self.get(ws, task_id)
@@ -200,7 +217,20 @@ class Engine:
 
     def cancel(self, ws: str, task_id: str) -> Task:
         self.get(ws, task_id)
-        return self.transition(task_id, "cancelled")
+        task, was = self._move(task_id, "cancelled", {})
+        self._fire(task)
+        if was != "running":
+            # Queued and waiting runs have no worker to notice the cancel, so none would ever
+            # record them. A running run is recorded by its worker, with the usage only it holds.
+            self._record_cancel(task_id)
+        return task
+
+    def _record_cancel(self, task_id: str) -> None:
+        try:
+            from . import metrics
+            metrics.record_run(self.store, task_id, None)
+        except Exception:  # noqa: BLE001 - bookkeeping must not fail the cancel
+            logging.getLogger(__name__).exception("metrics failed for %s", task_id)
 
     def add_event(self, task_id: str, kind: str, data: dict) -> None:
         self._load(task_id)

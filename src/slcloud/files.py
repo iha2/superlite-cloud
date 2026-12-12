@@ -21,8 +21,32 @@ def edits_ref(task_id: str) -> str:
     return f"refs/runs/{task_id}/edits"
 
 
+def final_ref(task_id: str) -> str:
+    """Where a finished run's handed-back commit is kept (outside refs/runs/, which a new run clears)."""
+    return f"refs/final/{task_id}"
+
+
 def _incoming_ref(task_id: str) -> str:
     return f"refs/runs/{task_id}/incoming"
+
+
+def artifact_ref(task_id: str, sha: str) -> str:
+    return f"refs/artifacts/{task_id}/{sha}"
+
+
+def artifact_base_ref(task_id: str) -> str:
+    return f"refs/artifacts/{task_id}/base"
+
+
+def artifact_merge_base(cache, task_id: str, base: str, sha: str) -> str:
+    """Compare against the clone-time base, or the configured base for legacy runs."""
+    pinned = artifact_base_ref(task_id)
+    has_pin = _has(cache, pinned)
+    ref = pinned if has_pin else base
+    p = _git(cache, ["merge-base", ref, sha], check=False)
+    if p.returncode == 0 and p.stdout.strip():
+        return p.stdout.strip()
+    return pinned if has_pin else ""
 
 
 def _git(cache, args, env=None, inp=None, check=True):
@@ -58,9 +82,10 @@ def changed(cache, base: str, sha: str) -> list[str]:
     return sorted(ln for ln in out.splitlines() if ln)
 
 
-def make_bundle(cache, task_id: str, out: str) -> str:
+def make_bundle(cache, task_id: str, out: str, ref: str | None = None) -> str:
+    """Bundle `ref`, the gate ref unless the caller names the one it shows (edits, final)."""
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
-    return cache.bundle(gate_ref(task_id), out)
+    return cache.bundle(ref or gate_ref(task_id), out)
 
 
 def _check(cache, gate_sha, sha):
@@ -83,15 +108,16 @@ def _set_edits(cache, task_id, gate_sha, sha, precheck=None, record=None):
     _git(cache, ["update-ref", ref, sha])
     try:
         names = changed(cache, gate_sha, sha)
+        store = None
         if record is not None:
-            record(sha, names)
+            store = record(sha, names)
     except BaseException:
         if old:
             _git(cache, ["update-ref", ref, old], check=False)
         else:
             _git(cache, ["update-ref", "-d", ref], check=False)
         raise
-    return sha, names
+    return sha, names, store
 
 
 def accept_bundle(cache, task_id: str, gate_sha: str, bundle_path: str,
@@ -105,9 +131,11 @@ def accept_bundle(cache, task_id: str, gate_sha: str, bundle_path: str,
         try:
             _git(cache, ["fetch", "-q", "--no-tags", bundle_path, f"+{refs[0]}:{tmp}"])
             sha = _git(cache, ["rev-parse", tmp]).stdout.strip()
-            return _set_edits(cache, task_id, gate_sha, sha, precheck, record)
+            result = _set_edits(cache, task_id, gate_sha, sha, precheck, record)
         finally:
             _git(cache, ["update-ref", "-d", tmp], check=False)
+    sha, names, _ = result
+    return sha, names
 
 
 def accept_remote(cache, task_id: str, gate_sha: str, sha: str,
@@ -116,7 +144,9 @@ def accept_remote(cache, task_id: str, gate_sha: str, sha: str,
         cache.fetch()
         if _git(cache, ["cat-file", "-e", sha + "^{commit}"], check=False).returncode != 0:
             raise NotFastForward("unknown commit")
-        return _set_edits(cache, task_id, gate_sha, sha, precheck, record)
+        result = _set_edits(cache, task_id, gate_sha, sha, precheck, record)
+    edited_sha, names, _ = result
+    return edited_sha, names
 
 
 def _clean(path):
@@ -160,9 +190,67 @@ def write_file(cache, task_id: str, gate_sha: str, path: str, text: str,
                 raise ValueError(f"cannot write {path}: a parent is not a directory")
             tree = _git(cache, ["write-tree"], env=env).stdout.strip()
         new = _git(cache, ["commit-tree", tree, "-p", parent, "-m", f"edit {path}"]).stdout.strip()
-        return _set_edits(cache, task_id, gate_sha, new, None, record)
+        result = _set_edits(cache, task_id, gate_sha, new, None, record)
+    edited_sha, names, _ = result
+    return edited_sha, names
+
+
+def drop_bundle_build_refs(cache, task_id: str | None = None) -> bool:
+    """Drop abandoned bundle refs while holding cache.lock(); return False if pinned.
+
+    Bundle builders hold a shared pin for their entire lifetime, including while
+    the repo lock is released. An exclusive pin prevents a concurrent builder
+    in another process from losing its ref. Retry later if any pin is active.
+    """
+    import fcntl
+
+    if task_id is not None and (not task_id or "/" in task_id or task_id in (".", "..")):
+        raise ValueError("invalid task id")
+    prefix = f"refs/bundle-build/{task_id}/" if task_id is not None else "refs/bundle-build/"
+    with open(cache.path + ".pin", "a+") as pin:
+        try:
+            fcntl.flock(pin, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        try:
+            refs = _git(cache, ["for-each-ref", "--format=%(refname)", prefix],
+                        check=False).stdout.splitlines()
+            for ref in refs:
+                cache.drop_ref(ref)
+        finally:
+            fcntl.flock(pin, fcntl.LOCK_UN)
+    return True
+
+
+def sweep_bundle_build_refs(data_dir: str) -> None:
+    """Retry abandoned build-ref cleanup across all existing repo caches."""
+    import glob
+    import logging
+
+    from .repocache import RepoCache
+
+    pattern = os.path.join(data_dir, "repos", "*", "*.git")
+    for path in glob.iglob(pattern):
+        if not os.path.isdir(os.path.join(path, "objects")):
+            continue
+        cache = RepoCache(path, "")
+        try:
+            with cache.try_lock() as acquired:
+                if acquired and os.path.isdir(os.path.join(path, "objects")):
+                    drop_bundle_build_refs(cache)
+        except (OSError, RuntimeError, subprocess.TimeoutExpired):
+            logging.getLogger("slcloud").exception("bundle ref cleanup failed for %s", path)
 
 
 def drop_refs(cache, task_id: str) -> None:
     for ref in (gate_ref(task_id), edits_ref(task_id), _incoming_ref(task_id)):
         cache.drop_ref(ref)
+    drop_bundle_build_refs(cache, task_id)
+
+
+def drop_artifact_refs(cache, task_id: str) -> None:
+    refs = _git(cache, ["for-each-ref", "--format=%(refname)", f"refs/artifacts/{task_id}/"],
+                check=False).stdout.splitlines()
+    for ref in refs:
+        cache.drop_ref(ref)
+    drop_bundle_build_refs(cache, task_id)

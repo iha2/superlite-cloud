@@ -1,5 +1,4 @@
 import os
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -93,6 +92,17 @@ def test_key_works_and_fails():
     assert keytest.test_key("openai", "sk-zzzz", get=bad) == (False, "invalid x-api-key")
 
 
+def test_claude_setup_token_is_not_sent_as_api_key():
+    """A `setup-token` (sk-ant-oat…) is OAuth: as x-api-key it would always fail, so it is not live-tested."""
+    calls = []
+    refuse = lambda url, headers=None, timeout=None: calls.append(headers) or resp(
+        401, {"error": {"message": "invalid x-api-key"}})
+    assert keytest.test_key("anthropic", "sk-ant-oat01-abc", get=refuse) == (True, "not checked")
+    assert calls == []
+    assert keytest.test_key("anthropic", "sk-ant-api03-abc", get=refuse) == (False, "invalid x-api-key")
+    assert calls[0]["x-api-key"] == "sk-ant-api03-abc"
+
+
 def test_agents_and_check():
     c, _ = client()
     a = c.get("/api/agents").json()
@@ -102,19 +112,13 @@ def test_agents_and_check():
     assert c.post("/api/agents/nope/check").status_code == 404
 
 
-def test_connect_and_page(monkeypatch):
+def test_connect(monkeypatch):
     monkeypatch.setattr(setup.connect, "connect_command",
                         lambda agent, url, token: f"{agent} {url} {token}")
     c, _ = client()
     r = c.get("/api/connect?agent=claude", headers={"Authorization": "Bearer slc_ab"})
     assert r.json() == {"command": "claude http://h:8787 slc_ab"}
-    assert "<html" in c.get("/setup").text
-
-
-def test_html_no_inline_key():
-    html = (Path(setup.__file__).parent / "static" / "setup.html").read_text()
-    assert "innerHTML" not in html
-    assert "textContent" in html
+    assert c.get("/setup").status_code == 404  # the page is the web app's now, not this router's
 
 
 def test_superlite_version_from_metadata(monkeypatch):
@@ -131,7 +135,8 @@ def test_superlite_version_from_metadata(monkeypatch):
 def _built(tmp_path):
     from slcloud import app as slapp
     s = Settings(data_dir=str(tmp_path / "d"), db_path=str(tmp_path / "d" / "x.db"),
-                 work_dir=str(tmp_path / "w"), master_key="k", sandbox="process")
+                 work_dir=str(tmp_path / "w"), master_key="k", sandbox="process",
+                 web_url="http://127.0.0.1:9")  # nothing listens: the proxy answers 502
     return s, slapp
 
 
@@ -151,27 +156,38 @@ def test_init_workspace_admin(tmp_path):
     assert Store(s.db_path).query("SELECT handle FROM members WHERE handle='other-admin'")
 
 
-def test_setup_behind_signin(tmp_path):
-    s, slapp = _built(tmp_path)
-    c = TestClient(slapp.build(s), follow_redirects=False)
-    r = c.get("/setup")
-    assert r.status_code == 303 and r.headers["location"] == "/signin"
-    assert c.get("/signin").status_code == 200
-    assert c.get("/api/tasks").status_code == 401
-
-
-def test_setup_with_session(tmp_path):
+def _session(tmp_path):
     from slcloud import accounts
     s, slapp = _built(tmp_path)
     app = slapp.build(s)
-    _, invite = slapp.init_workspace(s, "acme", member="chris")
-    store = app.state.store
+    token, invite = slapp.init_workspace(s, "acme", member="chris")
     import time
-    accounts.redeem(store, invite, "correct horse battery", time.time())
-    sid = accounts.sign_in(store, "chris", "correct horse battery", time.time())
+    accounts.redeem(app.state.store, invite, "correct horse battery", time.time())
+    sid = accounts.sign_in(app.state.store, "chris", "correct horse battery", time.time())
+    return app, token, sid
+
+
+def test_setup_behind_signin(tmp_path):
+    s, slapp = _built(tmp_path)
+    c = TestClient(slapp.build(s), follow_redirects=False)
+    assert c.get("/api/tasks").status_code == 401
+    assert c.get("/api/agents").status_code == 401
+    assert c.get("/web/api/me").status_code == 401
+    r = c.get("/setup")  # not served by Python: it goes to the web app (down here)
+    assert r.status_code == 502 and r.text == "web app unavailable"
+    assert "<html" not in r.text
+
+
+def test_setup_with_session(tmp_path):
+    app, token, sid = _session(tmp_path)
     c = TestClient(app, follow_redirects=False)
     c.cookies.set("sid", sid)
-    assert "<html" in c.get("/setup").text
+    assert c.get("/web/api/me").json()["handle"] == "chris"
+    assert c.get("/api/agents").status_code == 401  # a cookie never opens the bearer setup routes
+    assert c.put("/api/keys/anthropic", json={"key": KEY}).status_code == 401
+    c.cookies.clear()
+    assert c.get("/api/agents", headers={"Authorization": f"Bearer {token}"}).status_code == 200
+    assert c.get("/web/api/me", headers={"Authorization": f"Bearer {token}"}).status_code == 401
 
 
 def test_master_key_notice(tmp_path, caplog):

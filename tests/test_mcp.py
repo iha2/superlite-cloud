@@ -52,6 +52,8 @@ def make(monkeypatch):
     from slcloud.store import Store
 
     store = Store(":memory:")
+    store.exec("INSERT INTO members(id,workspace,handle,email,role) VALUES(?,?,?,?,?)",
+               ("m1", "w1", "m1", "m1@example.com", "member"))
     prop = learning.propose(store, "w1", "m1", "run lint first")
     learning.approve(store, "w1", prop["id"], "m2")
     seen = []
@@ -59,7 +61,7 @@ def make(monkeypatch):
     def build(ws="w1", **kw):
         eng = FakeEngine(**kw)
 
-        def get_run(store, who, ref):
+        def get_run(store, who, ref, need="owner"):
             if who.workspace != "w1" or ref not in (ID, "login_fix"):
                 raise NotFound(ref)
             return FakeTask(pub(eng.status, eng.result))
