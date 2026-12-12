@@ -302,7 +302,7 @@ def _admin(argv: list[str], env, out, err, server_running) -> int:
         store = Store(_db_path(env))
         ws = _workspace(store, o[1].get("workspace"))
         m = members.member_by_handle(store, ws, o[0][0]) if ws else None
-        if m is None or m["removed"]:
+        if m is None or m.get("removed"):
             err.write("no such member\n")
             return 2
         if o[1].get("email"):
