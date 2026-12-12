@@ -189,36 +189,46 @@ def test_signout_and_role(env):
     assert c.get("/web/api/me").status_code == 401
 
 
-def test_set_email_own_only(env):
+def test_set_email_admin_own_only(env):
     c, store, ws, admin, bob = env
-    as_user(env, "bob")
-    r = c.put("/web/api/me/email", json={"email": "Bob.New@Example.com", "member": admin}, headers=ORIGIN)
-    assert r.status_code == 200 and r.json()["email"] == "bob.new@example.com" and r.json()["handle"] == "bob"
-    assert c.get("/web/api/me").json()["email"] == "bob.new@example.com"
+    as_user(env, "ada")
+    r = c.put("/web/api/me/email", json={"email": "Ada.New@Example.com", "member": bob}, headers=ORIGIN)
+    assert r.status_code == 200 and r.json()["email"] == "ada.new@example.com" and r.json()["handle"] == "ada"
+    assert c.get("/web/api/me").json()["email"] == "ada.new@example.com"
     mails = {m["handle"]: m["email"] for m in store.query("SELECT handle, email FROM members")}
-    assert mails == {"ada": "ada@example.com", "bob": "bob.new@example.com"}
+    assert mails == {"ada": "ada.new@example.com", "bob": "bob@example.com"}
     rows = store.query("SELECT actor, action, target, detail FROM audit WHERE action='member.email'")
-    assert len(rows) == 1 and rows[0]["actor"] == bob
+    assert len(rows) == 1 and rows[0]["actor"] == admin
     assert "example.com" not in "".join(str(v) for v in rows[0].values())
     c.post("/web/api/signout", json={}, headers=ORIGIN)
     assert c.put("/web/api/me/email", json={"email": "x@example.com"}, headers=ORIGIN).status_code == 401
 
 
-@pytest.mark.parametrize("bad", ["", "no-at", "a@b@c.com", "a b@c.com", "a\n@c.com", "a\x00@c.com", "@c.com",
-                                 "a@", "a" * 250 + "@c.com", "ada@example.com"])
-def test_set_email_rejects_bad(env, bad):
+def test_member_cannot_set_email(env):
     c, store, ws, admin, bob = env
     as_user(env, "bob")
+    r = c.put("/web/api/me/email", json={"email": "ada.fake@example.com"}, headers=ORIGIN)
+    assert r.status_code == 403 and "admin" in r.json()["error"]
+    assert c.get("/web/api/me").json()["email"] == "bob@example.com"
+    assert store.query("SELECT email FROM members WHERE id=?", (bob,))[0]["email"] == "bob@example.com"
+    assert not store.query("SELECT 1 FROM audit WHERE action='member.email'")
+
+
+@pytest.mark.parametrize("bad", ["", "no-at", "a@b@c.com", "a b@c.com", "a\n@c.com", "a\x00@c.com", "@c.com",
+                                 "a@", "a" * 250 + "@c.com", "bob@example.com"])
+def test_set_email_rejects_bad(env, bad):
+    c, store, ws, admin, bob = env
+    as_user(env, "ada")
     r = c.put("/web/api/me/email", json={"email": bad}, headers=ORIGIN)
     assert r.status_code == 400 and r.json()["error"]
-    assert c.get("/web/api/me").json()["email"] == "bob@example.com"
+    assert c.get("/web/api/me").json()["email"] == "ada@example.com"
     assert c.put("/web/api/me/email", json={"email": 5}, headers=ORIGIN).status_code == 400
 
 
 def test_set_email_needs_origin(env):
     c, *_ = env
-    as_user(env, "bob")
+    as_user(env, "ada")
     assert c.put("/web/api/me/email", json={"email": "new@example.com"}).status_code == 403
     r = c.put("/web/api/me/email", json={"email": "new@example.com"}, headers={"Origin": "http://evil.test"})
     assert r.status_code == 403
-    assert c.get("/web/api/me").json()["email"] == "bob@example.com"
+    assert c.get("/web/api/me").json()["email"] == "ada@example.com"

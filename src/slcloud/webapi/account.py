@@ -120,6 +120,8 @@ def _valid_email(e: str) -> bool:
 @router.put("/me/email")
 async def me_email(request: Request):
     who = need_session(request)
+    if who.role != "admin":  # the email becomes GIT_AUTHOR_EMAIL: members get it via invite, init or an admin
+        raise ApiError(403, "only an admin can change an email address")
     store = deps_of(request)["store"]
     email = _s(await _body(request), "email").strip()
     if not _valid_email(email):

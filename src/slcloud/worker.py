@@ -102,6 +102,8 @@ def _check_repo(deps: Deps, task) -> None:
     try:
         repos.canonical(task.repo)
     except Rejected:
+        if repos.has_https_userinfo(task.repo):
+            raise Rejected(repos.CREDENTIALS_MSG) from None
         raise Rejected("repo url is not valid: it must be https://... or git@host:path") from None
 
 

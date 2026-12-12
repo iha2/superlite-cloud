@@ -218,6 +218,15 @@ describe("settings", () => {
     expect(((await screen.findByLabelText("Email")) as HTMLInputElement).value).toBe("chris@example.com");
   });
 
+  it("member_email_read_only", async () => {
+    me.mockResolvedValue(pat);
+    wrap(<Settings />);
+    await openTab("Account");
+    await screen.findByText("pat@example.com");
+    expect(screen.queryByLabelText("Email")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Save email" })).toBeNull();
+  });
+
   it("tab_panels_exclusive", async () => {
     wrap(<Settings />);
     await screen.findByRole("radio", { name: "Dark" });

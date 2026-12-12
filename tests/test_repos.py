@@ -73,8 +73,6 @@ def test_remove_unknown(st):
     ("ssh://deploy@host.io:2222/~/app.git/", "ssh://deploy@host.io:2222/~/app"),
     ("deploy@host.io:acme/app.git", "deploy@host.io:acme/app"),
     ("gitlab-user@git.internal:/srv/git/app.git", "gitlab-user@git.internal:/srv/git/app"),
-    ("https://alice@github.com/acme/app.git", "https://github.com/acme/app"),
-    ("  https://github_pat_abc123@github.com/acme/app  ", "https://github.com/acme/app"),
 ])
 def test_canonical_forms(raw, want):
     assert repos.canonical(raw) == want
@@ -83,6 +81,7 @@ def test_canonical_forms(raw, want):
 
 @pytest.mark.parametrize("bad", [
     "https://alice:secret@github.com/acme/app", "https://alice:@github.com/acme/app",
+    "https://alice@github.com/acme/app.git", "  https://github_pat_abc123@github.com/acme/app  ",
     "ssh://alice:secret@host.io/acme/app", "ssh://host.io", "ssh://host.io/", "ssh://-oProxyCommand=x/a",
     "ssh://host.io:port/a", "ssh://host.io:22", "-u@host.io:a", "git@-oProxyCommand=x:a", "git@host.io:",
     "git@host.io:a b", "ssh://host.io/a b", "ssh://host.io/a\nb", "https://host.io/a\x00b", " -oFoo=x",
@@ -132,7 +131,7 @@ def test_cache_key_same_across_forms():
     from slcloud import repocache
     a = repocache.cache_for("/d", "w", "ssh://git@h.io:2222/a/app.git")
     b = repocache.cache_for("/d", "w", "ssh://git@h.io:2222/a/app/")
-    c = repocache.cache_for("/d", "w", "https://alice@h.io/a/app.git")
+    c = repocache.cache_for("/d", "w", "https://h.io/a/app.git")
     d = repocache.cache_for("/d", "w", "https://h.io/a/app")
     assert a.path == b.path and a.repo == "ssh://git@h.io:2222/a/app"
     assert c.path == d.path and c.repo == "https://h.io/a/app"

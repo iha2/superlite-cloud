@@ -85,7 +85,15 @@ function SettingsBody({ me: initial }: { me: Me }) {
       {tab === "account" && (
         <VStack gap={3} id="panel-account" role="tabpanel">
           <Heading level={2}>Account</Heading>
-          <EmailForm me={me} onSaved={setMe} />
+          {isAdmin ? (
+            <EmailForm me={me} onSaved={setMe} />
+          ) : (
+            <VStack>
+              <Text color="secondary">Email</Text>
+              <Text>{me.email || "none"}</Text>
+              <Text color="secondary">An admin sets your email address.</Text>
+            </VStack>
+          )}
           {rows.map(([k, v]) => (
             <VStack key={k}>
               <Text color="secondary">{k}</Text>

@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import re
 import sqlite3
 import time
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .store import Store
+
+_log = logging.getLogger(__name__)
 
 TABLES = {
     "meta": "meta(k TEXT PRIMARY KEY, v TEXT)",
@@ -184,6 +188,16 @@ def retry_cache_moves(store: Store, data_dir: str) -> list[tuple[str, str, str]]
     return [m for m in pending if m not in ok]
 
 
+def _warn_credentials(workspace: str, repo: str) -> None:
+    """A repo URL with https credentials is left exactly as stored (rows and cache remote): rewriting
+    it would drop the run's auth. It is refused when the run starts, with a clear error."""
+    from .repos import has_https_userinfo
+    if has_https_userinfo(repo):
+        _log.warning("workspace %s: a stored repo URL carries https credentials (%s); left untouched, "
+                     "runs on it are refused until it is resubmitted without them", workspace,
+                     re.sub(r"^(https://)[^/@]+@", r"\1***@", repo.strip()))
+
+
 def _canonical_repos(store: Store) -> list[tuple[str, str, str]]:
     """Store tasks.repo in canonical form where canonical() accepts it (older runs kept the raw URL,
     e.g. ".../repo.git"); leave the rest alone. Returns (workspace, raw, canonical) per change."""
@@ -197,6 +211,7 @@ def _canonical_repos(store: Store) -> list[tuple[str, str, str]]:
         try:
             c = canonical(r["repo"])
         except Rejected:
+            _warn_credentials(r["workspace"], r["repo"])
             continue
         if c != r["repo"]:
             store._db.execute("UPDATE tasks SET repo=? WHERE workspace=? AND repo=?", (c, r["workspace"], r["repo"]))
@@ -217,17 +232,19 @@ def _list_task_repos(store: Store) -> int:
     if not rows:
         return 0
     from .errors import Rejected
-    from .repos import canonical
+    from .repos import _key, canonical
     seen: set[tuple[str, str]] = set()
     n = 0
     for r in rows:
         try:
             u = canonical(r["repo"])
         except Rejected:
+            _warn_credentials(r["workspace"], r["repo"])
             continue
-        if (r["workspace"], u.lower()) in seen:  # repos._key of a canonical URL
+        k = (r["workspace"], _key(u))
+        if k in seen:  # same repo; a path differing only in case is another repo
             continue
-        seen.add((r["workspace"], u.lower()))
+        seen.add(k)
         name = u.rsplit("/", 1)[-1].rsplit(":", 1)[-1]
         store._db.execute("INSERT OR IGNORE INTO repos(workspace,url,name,default_branch,read_ok,push_ok,error) "
                           "VALUES(?,?,?,NULL,NULL,NULL,NULL)", (r["workspace"], u, name))

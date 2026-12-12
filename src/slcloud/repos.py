@@ -23,12 +23,13 @@ CHECK_TIMEOUT = 20  # seconds for one `git ls-remote`
 _PATH = r"[^\s\x00-\x1f]"
 _USER = r"[A-Za-z0-9_][A-Za-z0-9._-]*"
 _SSH_HOST = r"[A-Za-z0-9][A-Za-z0-9.-]*"  # never starts with "-": ssh would read it as an option
-# https://[user@]host[:port]/path (a user is dropped, a password is refused), ssh://[user@]host[:port]/path,
-# and the scp form user@host:path.
-_HTTPS = re.compile(rf"^https://(?:[A-Za-z0-9._~%+-]+@)?(?P<host>[A-Za-z0-9.-]+)(?::(?P<port>\d+))?/{_PATH}+$")
+# https://host[:port]/path (a user or token in the URL is refused, never stored or stripped),
+# ssh://[user@]host[:port]/path, and the scp form user@host:path.
+_HTTPS = re.compile(rf"^https://(?P<userinfo>[A-Za-z0-9._~%+-]+@)?(?P<host>[A-Za-z0-9.-]+)(?::(?P<port>\d+))?/{_PATH}+$")
 _SSH = re.compile(rf"^ssh://(?:(?P<user>{_USER})@)?(?P<host>{_SSH_HOST})(?::(?P<port>\d+))?/{_PATH}+$")
 _SCP = re.compile(rf"^(?P<user>{_USER})@(?P<host>{_SSH_HOST}):[^\s\x00-\x1f:]{_PATH}*$")
 _FORMS = "https://..., ssh://host/path or user@host:path"
+CREDENTIALS_MSG = ("credentials in repo URLs are not supported; configure the worker's git credentials")
 
 
 class _InvalidProxyConfiguration(Exception):
@@ -45,15 +46,23 @@ def _parse(u: str):
     return None
 
 
+def has_https_userinfo(url) -> bool:
+    """True for an https URL that carries a user or token before the host."""
+    m = _HTTPS.match(url.strip()) if isinstance(url, str) else None
+    return bool(m and m.group("userinfo"))
+
+
 def canonical(url: str) -> str:
-    """The stored form: trimmed, no trailing slashes, no .git suffix, no https userinfo.
-    Raises Rejected (400) if not allowed."""
+    """The stored form: trimmed, no trailing slashes, no .git suffix. Raises Rejected (400) if not
+    allowed, including an https URL with credentials (never stripped: that would swap the repo's
+    auth without telling anyone)."""
     if not isinstance(url, str):
         raise Rejected("repo url required")
     u = url.strip()
     if not u or u.startswith("-") or _parse(u) is None:
         raise Rejected(f"repo url must be {_FORMS}")
-    u = re.sub(r"^(https://)[^/@]+@", r"\1", u)  # a user or token in an https URL is never stored
+    if has_https_userinfo(u):
+        raise Rejected(CREDENTIALS_MSG)
     u = u.rstrip("/")
     if u.endswith(".git"):
         u = u[:-4].rstrip("/")
@@ -62,11 +71,25 @@ def canonical(url: str) -> str:
     return u
 
 
+_KEY_URL = re.compile(r"^(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*)://(?P<auth>[^/]*)(?P<path>.*)$", re.S)
+_KEY_SCP = re.compile(r"^(?P<user>[^@:/\s]+@)(?P<host>[^:/\s]+):(?P<path>.*)$", re.S)
+
+
 def _key(url: str) -> str:
+    """Identity of a repo URL: scheme and host are case-insensitive, the path and user are not
+    (Team/App and team/app are two repos on a case-sensitive server). A .git suffix and trailing
+    slashes do not count."""
     u = (url or "").strip().rstrip("/")
     if u.endswith(".git"):
         u = u[:-4].rstrip("/")
-    return u.lower()
+    m = _KEY_URL.match(u)
+    if m:
+        user, at, host = m.group("auth").rpartition("@")
+        return f"{m.group('scheme').lower()}://{user}{at}{host.lower()}{m.group('path')}"
+    m = _KEY_SCP.match(u)
+    if m:
+        return f"{m.group('user')}{m.group('host').lower()}:{m.group('path')}"
+    return u
 
 
 def _handle(store, member: str | None) -> str | None:
