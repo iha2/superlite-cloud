@@ -41,7 +41,8 @@ Web UI only. The backend, the API and the routes stay as they are.
 4. Enter the right handle and password (in the prototype, any password other than `wrong` works). You land on the `next` page, or on `/runs`.
 5. Open `/register?code=good`. You see "You're invited as dana" and dana@example.com. A 5-character password gives "Password must be at least 12 characters". A valid one goes to `/runs`.
 6. Open `/register?code=bad`. You see the "invalid or expired" state with a link to sign in, and no form.
-7. Narrow the window to phone width (375px). The card fills the width with margins, and nothing overflows.
+7. Narrow the window to phone width (375px). The brand panel hides, the form fills the width with margins, and nothing overflows.
+9. On a wide window, `/signin` shows the brand panel on the right: the headline, 4 benefits, the live-run visual and the agent chips. `/register?code=good` shows "Join your team" and the 3 steps. It reads like a product landing page.
 8. The existing web tests (`npm test` in `web/`) still pass.
 
 ## Code map
@@ -78,7 +79,17 @@ Web UI only. The backend, the API and the routes stay as they are.
 
 ## Decisions
 
-- **Decided:** the layout is a centred card with the logo above it, as the design sketch shows (`runs-dashboard-react.feature.md:52-66`). No split-screen hero.
+- **Decided (try-out round 1, replaces the centred card):** the layout is a split screen that markets the product, in the style of MongoDB's login and Atlas sign-up pages.
+  - **Form panel, left, about 45%:** the logo and wordmark at top left, the form and the footer links.
+  - **Brand panel, right, about 55%:**
+    - A deep indigo-to-violet background with teal glow, drawn from the logo colours and shipped as an SVG asset (`public/brand/auth-hero.svg`), so there is no raw hex in code.
+    - Light text in a nested Astryx `Theme mode="dark"`.
+    - Sign-in shows the headline "Send a task. Watch it live. Get a branch back.", 4 benefit points (its own sandbox per task; Claude · Codex · Gemini · Cursor; steer from your own session, no local tokens; self-hosted with Docker Compose), and a product visual: a mock live-run card built from Astryx parts (plan approved, agents working, branch pushed).
+    - Register shows "Join your team on Superlite Cloud" and a 3-step how-it-works (send a task, approve the plan, get the branch).
+  - **Narrow screens (under about 900px):** the brand panel hides and the form fills the screen.
+  - **Honesty:** no customer logos, testimonials or invented numbers. The agent-name chips are the only social-proof row.
+  - **SSO:** no "Sign in with Google/GitHub" buttons, because the backend has no SSO.
+- **Ruling:** the split grid, the background image and the breakpoint need one CSS module (`AuthLayout.module.css`), which uses only `var(--*)` tokens. AppShell already sets this precedent (`AppShell.module.css`).
 - **Decided:** there is no "confirm password" field. A second label matching `/password/i` would break `getByLabelText` in the existing tests.
 - **Decided:** the register hint reads "Use 12 or more characters", not "at least 12 characters". The same text in the hint and the error would make `getByText(/at least 12 characters/)` match twice.
 - **Decided:** the error banner sits inside the card, above the button. This deviates from the sketch, which puts it below the button, so that on a phone the error shows next to the field it is about.
