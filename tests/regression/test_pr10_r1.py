@@ -2,6 +2,7 @@
 
 # ---- group B: product routes, analytics routes, repos (F-PRB-1) ----
 import time as _time
+from repo_helpers import REPO as _REPO, register_repo as _register_repo
 from types import SimpleNamespace
 
 from slcloud import accounts as _accounts, auth as _auth, keytest as _keytest, members as _members
@@ -212,6 +213,8 @@ def a_env(tmp_path, monkeypatch):
     for m in ids.values():
         store.exec("UPDATE members SET password=? WHERE id=?", (_a_accounts.hash_password(_A_PW), m))
     _a_operator.bootstrap(store, ids["op"])
+    _register_repo(store, ops, ids["op"])
+    _register_repo(store, acme, ids["ada"])
     # only claude and codex are installed in the worker sandbox
     monkeypatch.setattr(_a_routes, "_installed", lambda data_dir: {
         name: f"{name} 1.2.3" if name in ("claude", "codex") else None
@@ -261,7 +264,7 @@ def test_a_c663_revoke_ignores_operators_in_deleted_workspaces(a_env):
 def test_a_c705_delete_refused_with_live_runs(a_env):
     st, ids = a_env.store, a_env.ids
     _a_operator.grant(st, ids["ada"], ids["op"])
-    t = a_env.engine.submit(a_env.ws["ops"], "r", "p", "claude", "main", owner=ids["op2"], name="busy")
+    t = a_env.engine.submit(a_env.ws["ops"], _REPO, "p", "claude", "main", owner=ids["op2"], name="busy")
     with _a_pytest.raises(_a_Conflict, match="live runs"):
         _a_operator.delete_workspace(st, "ops", ids["op"])
     a_env.engine.cancel(a_env.ws["ops"], t.id)
@@ -282,7 +285,7 @@ def test_a_c752_open_stream_closes_on_workspace_delete(a_env):
 # c4893985812: a cross-workspace removal hands runs to an admin of that workspace
 def test_a_c812_operator_remove_keeps_owner_in_workspace(a_env):
     st, ids = a_env.store, a_env.ids
-    t = a_env.engine.submit(a_env.ws["acme"], "r", "p", "claude", "main", owner=ids["bob"], name="job")
+    t = a_env.engine.submit(a_env.ws["acme"], _REPO, "p", "claude", "main", owner=ids["bob"], name="job")
     _a_login(a_env, "op1")
     assert a_env.c.delete(f"{_A_BASE}/workspaces/acme/members/{ids['bob']}", headers=_A_ORIGIN).status_code == 200
     row = st.query("SELECT owner, started_by FROM tasks WHERE id=?", (t.id,))[0]
@@ -334,7 +337,7 @@ def test_a_c244_workspace_create_handle_and_atomic(a_env, monkeypatch):
 # c4893986303: workspace-qualified operator run detail and actions
 def test_a_c303_operator_run_detail_and_actions(a_env):
     st, ids = a_env.store, a_env.ids
-    a_env.engine.submit(a_env.ws["acme"], "r", "fix the bug", "claude", "main", owner=ids["bob"], name="fix")
+    a_env.engine.submit(a_env.ws["acme"], _REPO, "fix the bug", "claude", "main", owner=ids["bob"], name="fix")
     _a_login(a_env, "op1")
     c = a_env.c
     assert c.get("/web/api/runs/bob/fix").status_code == 404  # the operator's own workspace has no such run
@@ -351,7 +354,7 @@ def test_a_c303_operator_run_detail_and_actions(a_env):
     assert c.get(f"{_A_BASE}/workspaces/ops/runs/bob/fix").status_code == 404  # qualified by workspace
     assert c.request("DELETE", f"{_A_BASE}/workspaces/acme/runs/bob/fix", headers=_A_ORIGIN).status_code == 200
     _a_login(a_env, "ada")
-    a_env.engine.submit(a_env.ws["acme"], "r", "p", "claude", "main", owner=ids["bob"], name="two")
+    a_env.engine.submit(a_env.ws["acme"], _REPO, "p", "claude", "main", owner=ids["bob"], name="two")
     assert c.get(f"{_A_BASE}/workspaces/acme/runs/bob/two").status_code == 403
     assert c.post(f"{_A_BASE}/workspaces/acme/runs/bob/two/cancel", json={}, headers=_A_ORIGIN).status_code == 403
 
@@ -454,6 +457,7 @@ def _cclock(store, task_id, steps):
 def cstore(tmp_path):
     st = _CStore(str(tmp_path / "c.db"))
     eng = _CEngine(st)
+    _register_repo(st, "w_1", "m_1", "https://github.com/a/b")
     t = eng.submit("w_1", "https://github.com/a/b", "p", "claude", "main", owner="m_1", name="run1")
     return st, eng, t
 

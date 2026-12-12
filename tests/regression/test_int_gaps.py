@@ -9,6 +9,7 @@ import pytest
 from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.testclient import TestClient
 
+from repo_helpers import register_repo
 from slcloud import (accounts, analytics, auth, errors, members, metrics, migrate, operator, repos, vault,
                      webauth, webhooks)
 from slcloud.api import create_app
@@ -104,6 +105,7 @@ def test_deleted_workspace_locks_sessions(st):
 
 def test_metrics_cost_source_stored(tmp_path):
     st = Store(str(tmp_path / "s.db"))
+    register_repo(st, "w_1", "m_1", "https://github.com/a/b")
     t = Engine(st).submit("w_1", "https://github.com/a/b", "p", "claude", "main", owner="m_1", name="r")
     st.exec("UPDATE tasks SET status='done', created=?, updated=? WHERE id=?",
             ("2099-01-01T00:00:00+00:00", "2099-01-01T00:03:00+00:00", t.id))

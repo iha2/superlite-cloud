@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from repo_helpers import register_repo, serve_remote
 from slcloud import auth, files, members, migrate, operator, repocache, runviews
 from slcloud.auth import Principal
 from slcloud.engine import Engine
@@ -219,12 +220,14 @@ class _BlockingCache(_CacheStub):
 
 
 @pytest.fixture
-def store_env(tmp_path):
+def store_env(tmp_path, monkeypatch):
     store = Store(str(tmp_path / "store.db"))
     migrate.apply(store, str(tmp_path), "test")
     ws = auth.create_workspace(store, "artifact-team")
     owner = members.create_member(store, ws, "chris", "chris@example.com", "admin")
     engine = Engine(store)
+    register_repo(store, ws, owner, REPO)
+    serve_remote(monkeypatch, str(tmp_path / "origin"), REPO)  # _seed_cached_commit builds the origin there
     task = engine.submit(ws, REPO, "test artifacts", "claude", "main", owner=owner, name="artifact_run")
     who = Principal(ws, "admin", owner, "chris")
     return store, task, who, str(tmp_path)
@@ -260,7 +263,7 @@ def _seed_cached_commit(tmp_path, data_dir, task, store):
     _git("add", ".", cwd=origin)
     _git("commit", "-qm", "base", cwd=origin)
 
-    cache = repocache.cache_for(data_dir, task.ws, str(origin))
+    cache = repocache.cache_for(data_dir, task.ws, REPO)
     cache.fetch()
     checkout = tmp_path / "checkout"
     _git("clone", "--shared", "--no-checkout", cache.path, str(checkout))
@@ -700,6 +703,7 @@ def test_workspace_purge_removes_bundles_and_all_run_refs(store_env, monkeypatch
 def _cross_workspace_operator_run(store, source_who):
     target_ws = auth.create_workspace(store, "target-team")
     owner = members.create_member(store, target_ws, "target-owner", "target@example.com", "member")
+    register_repo(store, target_ws, owner, REPO)
     task = Engine(store).submit(target_ws, REPO, "target run", "claude", "main",
                                 owner=owner, name="target_run")
     store.exec("UPDATE tasks SET status='done' WHERE id=?", (task.id,))

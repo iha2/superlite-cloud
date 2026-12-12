@@ -122,6 +122,16 @@ class RepoCache:
         _git([*_SAFE, "-C", dest, "checkout", "-q", base])
         self._touch()
 
+    def fetch_commit(self, sha: str) -> bool:
+        """Fetch one commit by sha from origin (a pinned base no branch holds any more)."""
+        self._ensure()
+        try:
+            _git(["-C", self.path, *_SAFE, "fetch", "-q", "--no-tags", "origin", sha],
+                 check=False, protocols="https:ssh")
+        except RuntimeError:
+            return False
+        return _git(["-C", self.path, "cat-file", "-e", sha + "^{commit}"], check=False).returncode == 0
+
     def fetch_from(self, src: str, branch: str, into: str) -> str:
         self._ensure()
         _git(["-C", self.path, *_SAFE, "fetch", "--no-tags", src, f"+refs/heads/{branch}:{into}"])
@@ -146,7 +156,7 @@ class RepoCache:
                 return False
             p = _git(["-C", self.path, *_SAFE, "push",
                       f"--force-with-lease=refs/heads/{branch}:{expect}", "origin",
-                      f"{ref}:refs/heads/{branch}"], check=False)
+                      f"{ref}:refs/heads/{branch}"], check=False, protocols="https:ssh")
         except RuntimeError:  # timed out: origin unreachable, the caller falls back to a bundle
             return False
         return p.returncode == 0
@@ -161,9 +171,24 @@ class RepoCache:
         _git(["-C", self.path, "update-ref", "-d", ref], check=False)
 
 
+def cache_key(repo: str) -> str:
+    """The repo URL in canonical form, so ".../repo.git" and ".../repo" share one cache; a value
+    canonical() rejects is kept as it is."""
+    from slcloud import repos
+    try:
+        return repos.canonical(repo)
+    except Exception:  # noqa: BLE001 - Rejected, or not a string
+        return repo
+
+
+def cache_path(data_dir: str, workspace: str, repo: str) -> str:
+    """Where cache_for keeps a repo's cache; `repo` is hashed exactly as given."""
+    return os.path.join(data_dir, "repos", workspace, hashlib.sha256(repo.encode()).hexdigest()[:16] + ".git")
+
+
 def cache_for(data_dir: str, workspace: str, repo: str) -> RepoCache:
-    h = hashlib.sha256(repo.encode()).hexdigest()[:16]
-    return RepoCache(os.path.join(data_dir, "repos", workspace, h + ".git"), repo)
+    key = cache_key(repo)
+    return RepoCache(cache_path(data_dir, workspace, key), key)
 
 
 def remove_bundle_lock(path: str) -> None:

@@ -6,7 +6,10 @@ import re
 STOP = {"the", "a", "an", "for", "of", "to", "in", "on", "and", "with", "my", "our"}
 VERBS = {"fix", "add", "remove", "update", "make", "build", "change", "refactor", "improve",
          "rename", "delete", "support"}
-RESERVED = {"plan", "files", "diff", "bundle", "shares"}
+# Suffixes of the {ref:path} routes (web /runs/, bearer /api/tasks/ and /api/runs/): a run with one
+# of these names would make "<owner>/<name>" and "<ref>/<suffix>" the same path.
+RESERVED = {"plan", "files", "diff", "bundle", "shares", "events", "attach", "give", "nudge",
+            "respond", "cancel", "publish"}
 _NAME = re.compile(r"[a-z0-9]+(_[a-z0-9]+){0,2}")
 
 

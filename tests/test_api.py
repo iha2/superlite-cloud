@@ -302,10 +302,12 @@ def test_me_route():
 
 
 def test_status_has_runs_and_keeps_notices(fake_runs):
+    from repo_helpers import REPO, register_repo
     from slcloud.engine import Engine
     c, st = client("member", member="m1")
     eng = Engine(st)
-    t = eng.submit("w1", "r", "Fix the login redirect", "claude", "main", owner="m1")
+    register_repo(st, "w1", "m1")
+    t = eng.submit("w1", REPO, "Fix the login redirect", "claude", "main", owner="m1")
     eng.claim()
     eng.add_event(t.id, "tool", {"step": 14, "tool": "Edit", "target": "api.py"})
     body = c.get("/api/status").json()

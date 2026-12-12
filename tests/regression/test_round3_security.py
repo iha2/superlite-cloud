@@ -7,6 +7,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.requests import Request
 
+from repo_helpers import REPO, register_repo
 from slcloud import accounts, auth, cli, inventory, members, runs, stream, webapi, webauth
 from slcloud.config import Settings
 from slcloud.engine import Engine
@@ -29,7 +30,8 @@ def test_shared_stream_redacts_each_event(tmp_path, level, route):
     who = auth.Principal(ws, "member", owner if level == "owner" else viewer)
     owner_who = auth.Principal(ws, "member", owner)
     engine = Engine(store)
-    task = engine.submit(ws, "repo", "prompt", "claude", "main", owner=owner, name="run")
+    register_repo(store, ws, owner)
+    task = engine.submit(ws, REPO, "prompt", "claude", "main", owner=owner, name="run")
     if level != "owner":
         runs.share(store, owner_who, task.id, "viewer", level)
     for kind in ("text", "tool", "result", "question"):

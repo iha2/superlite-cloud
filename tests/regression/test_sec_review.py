@@ -5,6 +5,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from repo_helpers import register_repo
 from slcloud import accounts, auth, errors, members, operator, runs, runviews, webapi
 from slcloud.auth import Principal
 from slcloud.config import Settings
@@ -116,6 +117,7 @@ def test_repo_remove_is_audited(env):
 def test_run_delete_is_audited(env):
     st = env.store
     eng = Engine(st)
+    register_repo(st, env.ws, env.ids["ada"], REPO)
     t = eng.submit(env.ws, REPO, "fix it", "claude", "main", owner=env.ids["bob"], name="fix")
     st.exec("UPDATE tasks SET status='done' WHERE id=?", (t.id,))
     ada = Principal(env.ws, "admin", env.ids["ada"], "ada")

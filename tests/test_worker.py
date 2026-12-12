@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from repo_helpers import register_repo, serve_remote
 from slcloud import members, worker
 from slcloud.engine import Engine
 from slcloud.sandbox import ProcessRunner
@@ -105,12 +106,14 @@ def env(tmp_path, monkeypatch):
     deps = worker.Deps(eng, vault, ProcessRunner(), settings, poll=0.1,
                        cli=[sys.executable, str(cli)])
     chris = members.create_member(store, "w1", "chris", "chris@example.com", "member")
-    return SimpleNamespace(eng=eng, deps=deps, origin=str(origin), tmp=tmp_path, chris=chris,
+    remote = register_repo(store, "w1", chris)
+    serve_remote(monkeypatch, origin)
+    return SimpleNamespace(eng=eng, deps=deps, origin=str(origin), remote=remote, tmp=tmp_path, chris=chris,
                            store=store)
 
 
 def submit(env, prompt, name=None):
-    env.eng.submit("w1", env.origin, prompt, "claude", "main", owner=env.chris, name=name)
+    env.eng.submit("w1", env.remote, prompt, "claude", "main", owner=env.chris, name=name)
     return env.eng.claim()
 
 
@@ -251,12 +254,12 @@ def test_turn_end_shapes():
 
 def test_loop_once(env):
     assert worker.loop_once(env.deps) is False
-    env.eng.submit("w1", env.origin, "Fix the login redirect", "claude", "main", owner=env.chris)
+    env.eng.submit("w1", env.remote, "Fix the login redirect", "claude", "main", owner=env.chris)
     assert worker.loop_once(env.deps) is True
 
 
 def test_bad_base_fails_before_git(env):
-    env.eng.submit("w1", env.origin, "Fix the login redirect", "claude", "--upload-pack=x", owner=env.chris)
+    env.eng.submit("w1", env.remote, "Fix the login redirect", "claude", "--upload-pack=x", owner=env.chris)
     t = env.eng.claim()
     r = worker.run_task(t, env.deps)
     assert r.status == "failed" and r.error == "invalid base"
@@ -470,7 +473,7 @@ Q = "Which login page: web or mobile?"
 
 
 def submit_as(env, prompt, orchestrator, name="login_fix"):
-    env.eng.submit("w1", env.origin, prompt, "claude", "main", owner=env.chris, name=name,
+    env.eng.submit("w1", env.remote, prompt, "claude", "main", owner=env.chris, name=name,
                    orchestrator=orchestrator)
     return env.eng.claim()
 

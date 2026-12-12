@@ -1,6 +1,7 @@
 import pytest
 from fastapi.testclient import TestClient
 
+from repo_helpers import REPO, register_repo
 from slcloud import auth, gitops, mcp_server, members, runs
 from slcloud.api import create_app
 from slcloud.config import Settings
@@ -15,6 +16,7 @@ def setup(tmp_path):
     ws = auth.create_workspace(store, "team")
     owner = members.create_member(store, ws, "owner", "owner@example.com", "admin")
     viewer = members.create_member(store, ws, "viewer", None, "member")
+    register_repo(store, ws, owner)
     engine = Engine(store)
     who = auth.Principal(ws, "member", viewer, "viewer")
     settings = Settings(str(tmp_path), str(tmp_path / "db"), str(tmp_path / "work"), "key")
@@ -30,18 +32,18 @@ def test_email_with_equals_is_valid_git_author():
 def test_bearer_and_mcp_reject_missing_email_before_queueing(setup):
     store, ws, owner, viewer, engine, who, settings = setup
     with TestClient(create_app(settings, store, engine, lambda: who)) as client:
-        response = client.post("/api/tasks", json={"repo": "r", "prompt": "p"})
+        response = client.post("/api/tasks", json={"repo": REPO, "prompt": "p"})
         assert response.status_code == 400
         assert "email" in response.json()["error"]
-    result = mcp_server.tools(engine, store, settings, lambda: who)["submit_task"]("r", "p")
+    result = mcp_server.tools(engine, store, settings, lambda: who)["submit_task"](REPO, "p")
     assert "email" in result["error"]
     assert store.query("SELECT id FROM tasks") == []
     members.set_email(store, viewer, "first=last@example.com")
-    assert mcp_server.tools(engine, store, settings, lambda: who)["submit_task"]("r", "p")["status"] == "queued"
+    assert mcp_server.tools(engine, store, settings, lambda: who)["submit_task"](REPO, "p")["status"] == "queued"
 
 
 def _secret_task(engine, ws, owner, secret, name="shared"):
-    task = engine.submit(ws, "r", f"prompt {secret}", "claude", "HEAD", owner=owner, name=name)
+    task = engine.submit(ws, REPO, f"prompt {secret}", "claude", "HEAD", owner=owner, name=name)
     engine.claim()
     engine.transition(task.id, "waiting", waiting_on="question", plan=f"plan {secret}",
                      result={"fetch": f"fetch {secret}"}, error=f"error {secret}")
@@ -110,8 +112,8 @@ def test_shared_mcp_task_question_and_mutations_redact_secrets(setup):
 
 def test_member_removal_renames_colliding_live_runs(setup):
     store, ws, owner, viewer, engine, who, settings = setup
-    first = engine.submit(ws, "r", "one", "claude", "HEAD", owner=owner, name="same")
-    second = engine.submit(ws, "r", "two", "claude", "HEAD", owner=viewer, name="different")
+    first = engine.submit(ws, REPO, "one", "claude", "HEAD", owner=owner, name="same")
+    second = engine.submit(ws, REPO, "two", "claude", "HEAD", owner=viewer, name="different")
     store.exec("UPDATE tasks SET name=? WHERE id=?", ("same", second.id))
     members.remove(store, viewer, owner)
     moved = engine.get(ws, second.id)

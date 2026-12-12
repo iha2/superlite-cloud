@@ -92,7 +92,8 @@ def apply(store: Store, data_dir: str, version: str, *, schema: str = "") -> lis
             missing_cols = [c for c in COLUMNS if not has_column(store, c[0], c[1])]
             old_missing = [c for c in OLD_COLUMNS if not has_column(store, c[0], c[1])]
             backfill = _meta(store, "backfill.started_by") != "done"
-            pending = missing_base or missing_tables or missing_cols or old_missing or backfill
+            backfill_repo = _meta(store, "backfill.repo_canonical") != "done"
+            pending = missing_base or missing_tables or missing_cols or old_missing or backfill or backfill_repo
             if getattr(store, "existed", False) and (pending or _meta(store, "version") != version) and data_dir \
                     and getattr(store, "path", "") != ":memory:":
                 _backup(store, data_dir, version)
@@ -114,9 +115,62 @@ def apply(store: Store, data_dir: str, version: str, *, schema: str = "") -> lis
                 db.execute("UPDATE tasks SET started_by=owner WHERE started_by IS NULL")
                 db.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('backfill.started_by','done')")
                 done.append("backfill.started_by")
+            moves: list[tuple[str, str, str]] = []
+            if backfill_repo:
+                moves = _canonical_repos(store) if has_column(store, "tasks", "repo") else []
+                db.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('backfill.repo_canonical','done')")
+                if moves:
+                    done.append("backfill.repo_canonical")
             db.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('version',?)", (version,))
             db.commit()
         except BaseException:
             db.rollback()
             raise
+    if moves and data_dir:
+        _move_caches(data_dir, moves)
     return done
+
+
+def _canonical_repos(store: Store) -> list[tuple[str, str, str]]:
+    """Store tasks.repo in canonical form where canonical() accepts it (older runs kept the raw URL,
+    e.g. ".../repo.git"); leave the rest alone. Returns (workspace, raw, canonical) per change."""
+    rows = store.query("SELECT DISTINCT workspace, repo FROM tasks WHERE repo IS NOT NULL AND repo!=''")
+    if not rows:
+        return []
+    from .errors import Rejected
+    from .repos import canonical
+    moves = []
+    for r in rows:
+        try:
+            c = canonical(r["repo"])
+        except Rejected:
+            continue
+        if c != r["repo"]:
+            store._db.execute("UPDATE tasks SET repo=? WHERE workspace=? AND repo=?", (c, r["workspace"], r["repo"]))
+            moves.append((r["workspace"], r["repo"], c))
+    return moves
+
+
+def _move_caches(data_dir: str, moves: list[tuple[str, str, str]]) -> None:
+    """Carry each raw-URL repo cache over to its canonical path, so the runs' refs (gate, base pin,
+    final, published) stay reachable: rename it, or copy its run refs when both caches exist.
+    Best effort: the old cache is left to the idle cleanup."""
+    from . import repocache
+    for ws, raw, canon in moves:
+        old = repocache.RepoCache(repocache.cache_path(data_dir, ws, raw), raw)
+        new = repocache.RepoCache(repocache.cache_path(data_dir, ws, canon), canon)
+        try:
+            if not os.path.isdir(old.path):
+                continue
+            with old.lock(), new.lock():
+                if not os.path.isdir(old.path):
+                    continue
+                if not os.path.exists(new.path):
+                    os.rename(old.path, new.path)
+                    repocache._git(["-C", new.path, "remote", "set-url", "origin", canon], check=False)
+                    continue
+                repocache._git(["-C", new.path, "fetch", "-q", "--no-tags", old.path,
+                                *(f"+refs/{ns}/*:refs/{ns}/*" for ns in ("runs", "artifacts", "final", "published"))],
+                               check=False)
+        except (OSError, RuntimeError):
+            continue

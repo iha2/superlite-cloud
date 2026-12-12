@@ -5,6 +5,7 @@ from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 from starlette.requests import Request
 
+from repo_helpers import register_repo
 from slcloud import members, operator, runs, stream
 from slcloud.auth import Principal
 from slcloud.engine import Engine
@@ -17,6 +18,7 @@ def setup_streams():
     owner = members.create_member(store, "w_test", "owner", "owner@example.com", "member")
     admin = members.create_member(store, "w_test", "admin", "admin@example.com", "admin")
     who = Principal("w_test", "admin", admin, "admin")
+    register_repo(store, "w_test", admin, "https://github.com/acme/app")
     task = engine.submit("w_test", "https://github.com/acme/app", "test", "claude", "main",
                          owner=owner, name="example")
     return store, engine, who, task

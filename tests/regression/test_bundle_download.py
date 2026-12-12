@@ -5,6 +5,7 @@ import subprocess
 import threading
 from types import SimpleNamespace
 
+from repo_helpers import REPO, register_repo, serve_remote
 from slcloud import auth, files, members, migrate, repocache, runviews
 from slcloud.auth import Principal
 from slcloud.engine import Engine
@@ -33,8 +34,9 @@ def test_bundle_reused_and_removed_on_delete(monkeypatch, tmp_path):
     migrate.apply(store, data_dir, "test")
     workspace = auth.create_workspace(store, "artifact-team")
     owner = members.create_member(store, workspace, "chris", "chris@example.com", "admin")
+    register_repo(store, workspace, owner)
     task = Engine(store).submit(
-        workspace, "placeholder", "test artifact bundle", "claude", "main",
+        workspace, REPO, "test artifact bundle", "claude", "main",
         owner=owner, name="thin_bundle",
     )
     who = Principal(workspace, "admin", owner, "chris")
@@ -44,7 +46,8 @@ def test_bundle_reused_and_removed_on_delete(monkeypatch, tmp_path):
     (origin / "README.md").write_text("base\n")
     _git("add", ".", cwd=origin)
     _git("commit", "-qm", "base", cwd=origin)
-    cache = repocache.cache_for(data_dir, workspace, str(origin))
+    serve_remote(monkeypatch, str(origin))
+    cache = repocache.cache_for(data_dir, workspace, REPO)
     cache.fetch()
 
     checkout = tmp_path / "checkout"
@@ -62,7 +65,7 @@ def test_bundle_reused_and_removed_on_delete(monkeypatch, tmp_path):
     )
 
     task = SimpleNamespace(
-        id=task.id, name=task.name, ws=workspace, repo=str(origin), base="main"
+        id=task.id, name=task.name, ws=workspace, repo=REPO, base="main"
     )
     art = {
         "sha": sha,

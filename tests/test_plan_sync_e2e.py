@@ -34,7 +34,7 @@ def rig(penv):
         old, 'os.path.exists("' + PLAN + '") or open("' + PLAN + '", "w").write("# plan\\n"); '))
     pat = members.create_member(e.store, "w1", "pat", "pat@example.com", "member")
     who = {"cur": Principal("w1", "member", pat, "pat")}
-    e.eng.submit("w1", e.origin, "plan the login fix", "claude", "main", owner=pat, name=REF)
+    e.eng.submit("w1", e.remote, "plan the login fix", "claude", "main", owner=pat, name=REF)
     task_id = e.store.query("SELECT id FROM tasks")[0]["id"]
     app = create_app(e.deps.settings, e.store, e.eng, lambda: who["cur"])
     mcp = mcp_server.tools(e.eng, e.store, e.deps.settings, lambda: who["cur"])

@@ -4,6 +4,7 @@ import subprocess
 
 import pytest
 
+from repo_helpers import register_repo
 from slcloud import filestore, members, migrate, repocache, runs, runviews
 from slcloud.auth import Principal
 from slcloud.engine import Engine
@@ -23,6 +24,7 @@ def env(tmp_path):
     eng = Engine(st)
     ids = {h: members.create_member(st, WS, h, f"{h}@example.com", "admin" if h == "root" else "member")
            for h in ("chris", "pat", "root", "sam")}
+    register_repo(st, WS, ids["root"], REPO)
     who = {h: Principal(WS, "admin" if h == "root" else "member", ids[h], h) for h in ids}
     return st, eng, ids, who, str(tmp_path)
 

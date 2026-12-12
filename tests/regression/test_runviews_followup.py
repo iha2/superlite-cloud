@@ -3,6 +3,7 @@ import os
 
 import pytest
 
+from repo_helpers import register_repo
 from slcloud import auth, filestore, members, repocache, runviews
 from slcloud.auth import Principal
 from slcloud.engine import Engine
@@ -15,6 +16,7 @@ def run(tmp_path):
     store = Store(str(tmp_path / "store.db"))
     ws = auth.create_workspace(store, "team")
     owner = members.create_member(store, ws, "chris", "chris@example.com", "admin")
+    register_repo(store, ws, owner, "https://github.com/acme/app")
     task = Engine(store).submit(ws, "https://github.com/acme/app", "test", "claude", "main",
                                 owner=owner, name="run")
     return store, task, Principal(ws, "admin", owner, "chris"), str(tmp_path)

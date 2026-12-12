@@ -105,10 +105,7 @@ class Engine:
             if listed is None:
                 raise Rejected("repo is not in the workspace repo list")
             repo = repos.canonical(listed)
-            live = self.store.query(
-                "SELECT name FROM tasks WHERE workspace=? AND repo=? AND status NOT IN ('done','failed','cancelled')",
-                (ws, repo))
-            name = names.free_name(name, {r["name"] for r in live})
+            name = names.free_name(name, self._live_names_of(ws, repo))
             self.store.exec(
                 "INSERT INTO tasks(id,workspace,repo,prompt,agent,base,status,created,updated,owner,name,orchestrator,started_by)"
                 " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -129,10 +126,16 @@ class Engine:
     def live_names(self, task_id: str) -> set[str]:
         """Names of the other live runs of the same workspace and repo."""
         cur = self._load(task_id)
+        return self._live_names_of(cur.ws, cur.repo, task_id)
+
+    def _live_names_of(self, ws: str, repo: str | None, skip: str = "") -> set[str]:
+        """Live run names in a workspace on the same repo, compared in canonical form: an older row
+        may hold the raw URL (".../repo.git") that a newer row stores canonically."""
+        key = repos._key(repo or "")
         rows = self.store.query(
-            "SELECT name FROM tasks WHERE workspace=? AND repo IS ? AND id!=? "
-            "AND status NOT IN ('done','failed','cancelled')", (cur.ws, cur.repo, task_id))
-        return {r["name"] for r in rows}
+            "SELECT name, repo FROM tasks WHERE workspace=? AND id!=? "
+            "AND status NOT IN ('done','failed','cancelled')", (ws, skip))
+        return {r["name"] for r in rows if repos._key(r["repo"] or "") == key}
 
     def add_nudge(self, task_id: str, sender: str, text: str) -> int:
         self._load(task_id)

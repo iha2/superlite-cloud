@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from slcloud import files, filestore, gitops, names, repocache
+from slcloud import files, filestore, gitops, names, repocache, repos
 from slcloud.adapters import PLAN_MARKER, get_adapter, is_question, redact
 from slcloud.capture import Capture
 from slcloud.drivers import get_driver
@@ -97,6 +97,17 @@ def _gate(task, deps: Deps, cache, sb, branch: str, who: dict | None = None) -> 
     deps.engine.add_live_event(task.id, "plan", {"plans": plans})
 
 
+def _check_repo(deps: Deps, task) -> None:
+    """Raise Rejected unless the run's repo is a valid URL still on its workspace's repo list."""
+    try:
+        key = repos._key(repos.canonical(task.repo))
+    except Rejected:
+        raise Rejected("repo url is not valid: it must be https://... or git@host:path") from None
+    listed = deps.engine.store.query("SELECT url FROM repos WHERE workspace=?", (task.ws,))
+    if not any(repos._key(r["url"]) == key for r in listed):
+        raise Rejected("repo is no longer in the workspace repo list")
+
+
 def publish_pending(deps: Deps) -> bool:
     """Serve publish requests: push each gate to origin, else keep a bundle."""
     eng, st = deps.engine, deps.settings
@@ -113,6 +124,13 @@ def publish_pending(deps: Deps) -> bool:
                         filestore.clear(eng.store, tid)
                 else:
                     filestore.mark_gated(eng.store, tid)
+                continue
+            try:
+                _check_repo(deps, task)
+            except Rejected as e:
+                # Never push a gate to a repo the workspace dropped; the waiting run fails on resume.
+                filestore.mark_gated(eng.store, tid)
+                eng.add_live_event(tid, "notice", {"text": f"not published: {e}"})
                 continue
             row = filestore.get(eng.store, tid) or {}
             branch = "superlite/sessions/" + names.slug(task.name)
@@ -160,11 +178,24 @@ def _record_metrics(task, deps: Deps, status: str | None, box: dict) -> None:
     try:
         from slcloud import metrics
         if status == "waiting":
-            metrics.save_usage(deps.engine.store, task.id, usage_of(box.get("driver")))
+            usage, total = usage_of(box.get("driver")), getattr(box.get("driver"), "process_cost", None)
+            if usage is not None and total is not None:
+                usage["process_cost"] = total  # what a --resume of this session may restore as its start
+            metrics.save_usage(deps.engine.store, task.id, usage)
         elif status in _TERMINAL:
             metrics.record_run(deps.engine.store, task.id, usage_of(box.get("driver")), box.get("changed"))
     except Exception:  # noqa: BLE001 - bookkeeping must not fail the run
         pass
+
+
+def _resume_cost(deps: Deps, task) -> float | None:
+    """The previous attempt's raw process cost total, which a resumed agent may report as its start."""
+    try:
+        from slcloud import metrics
+        prior = metrics._prior_usage(deps.engine.store, task.id)
+        return prior[-1].get("process_cost") if prior else None
+    except Exception:  # noqa: BLE001 - bookkeeping only
+        return None
 
 
 def _keep_final(task, deps: Deps, cache, hb, box: dict) -> None:
@@ -350,6 +381,10 @@ def _run_task(task, deps: Deps, run_dir: str, box: dict | None = None):
             except ImportError:
                 return _fail(task, deps, f"no {adapter.provider} key")
         secrets = [key]
+        try:
+            _check_repo(deps, task)  # every attempt, resume included: before any fetch or push
+        except Rejected as e:
+            return _fail(task, deps, str(e))
         cache = repocache.cache_for(st.data_dir, task.ws, task.repo)
         sb = _Sandbox(task, deps, run_dir, cache, {**adapter.env, adapter.key_env: key})
         if not task.base or task.base.startswith("-") or any(c.isspace() or ord(c) < 32 for c in task.base):
@@ -386,15 +421,23 @@ def _run_task(task, deps: Deps, run_dir: str, box: dict | None = None):
                         eng.add_live_event(task.id, "notice", {
                             "text": "the checkout was gone, so the edits you pushed were not applied"})
                 cache.fetch()
-                cache.light_clone(task.base, run_dir)
                 base_ref = files.artifact_base_ref(task.id)
-                if not files._has(cache, base_ref):
+                pinned = files._git(cache, ["rev-parse", "--verify", "-q", base_ref],
+                                    check=False).stdout.strip()
+                # A run that already pinned its base (the checkout was lost) restarts on that commit,
+                # never on the branch's current tip: upstream commits would look like the run's own.
+                if pinned and not files._has(cache, pinned) and not cache.fetch_commit(pinned):
+                    return _fail(task, deps, f"the checkout was gone and its base commit {pinned[:12]} "
+                                             "is no longer available, so the run cannot restart on it")
+                start = pinned or task.base
+                cache.light_clone(start, run_dir)
+                if not pinned:
                     base_sha = subprocess.run(
                         ["git", "-C", run_dir, "rev-parse", "--verify", "HEAD^{commit}"],
                         capture_output=True, text=True, timeout=60, check=True).stdout.strip()
                     files._git(cache, ["update-ref", base_ref, base_sha])
             sb.sh([*deps.cli, "session", "create", "--slug", names.slug(task.name),
-                   "--base", task.base, "--branch-name", "superlite"])
+                   "--base", start, "--branch-name", "superlite"])
 
         if _cancelled(task, deps):
             return _gone(task, deps)
@@ -402,6 +445,8 @@ def _run_task(task, deps: Deps, run_dir: str, box: dict | None = None):
         driver = get_driver(task.agent, sb.start, session, slug=names.slug(task.name),
                             workdir=sb.workdir)
         box["driver"] = driver
+        if session:
+            driver.resume_cost = _resume_cost(deps, task)
         driver.orchestrator = getattr(task, "orchestrator", None) or "ai"
         try:
             driver.start(prompt)

@@ -1,29 +1,12 @@
 import os
 import shutil
 
-import pytest
-
 from test_worker import env, git, submit  # noqa: F401
 from test_worker_files import PLAN, cache_of, gated, penv  # noqa: F401
 
 from slcloud import files, filestore, runviews, worker
 from slcloud.auth import Principal
 from slcloud.webapi import runs as web_runs
-
-
-@pytest.fixture(autouse=True)
-def allow_local_repo(env, monkeypatch):
-    from slcloud import repocache, repos
-
-    monkeypatch.setattr(repos, "canonical", lambda url: url)
-    git_command = repocache._git
-
-    def local_git(args, cwd=None, check=True, *, protocols=None):
-        return git_command(args, cwd, check, protocols="file:https:ssh" if protocols else None)
-
-    monkeypatch.setattr(repocache, "_git", local_git)
-    env.store.exec("INSERT INTO repos(workspace,url,name,added_by,checked_at) VALUES(?,?,?,?,?)",
-                   ("w1", env.origin, "test", env.chris, ""))
 
 
 def _sha(cache, ref):
@@ -82,14 +65,23 @@ def test_no_gate_run_pins_base_and_legacy_uses_configured_branch(env):
     assert [row["path"] for row in web_runs._artifact_files(cache, done, art)] == ["out.txt"]
 
 
-def test_missing_checkout_does_not_replace_pinned_base(penv):
+def test_missing_checkout_restarts_on_pinned_base(penv):
     task = gated(penv)
     cache = cache_of(penv, task)
     pinned = _sha(cache, files.artifact_base_ref(task.id))
-    gate = filestore.get(penv.store, task.id)["sha"]
-    git("push", penv.origin, f"{gate}:refs/heads/main", cwd=cache.path)
+    # Upstream moves on while the run waits at its gate, then the checkout is lost.
+    seed = penv.tmp / "seed"
+    (seed / "upstream.txt").write_text("not the run's\n")
+    git("add", "-A", cwd=seed)
+    git("commit", "-q", "-m", "upstream", cwd=seed)
+    git("push", "-q", penv.origin, "main", cwd=seed)
     shutil.rmtree(os.path.join(penv.deps.settings.work_dir, task.id))
     penv.eng.respond("w1", task.id, "approve")
     waiting = worker.run_task(penv.eng.claim(), penv.deps)
     assert waiting.status == "waiting", waiting.error
     assert _sha(cache, files.artifact_base_ref(task.id)) == pinned
+    gate = filestore.get(penv.store, task.id)["sha"]
+    # The restarted checkout is built on the pinned base, not on the branch's new tip.
+    assert files._git(cache, ["merge-base", gate, pinned]).stdout.strip() == pinned
+    assert "upstream.txt" not in files.changed(cache, pinned, gate)
+    assert "upstream.txt" not in files.list_files(cache, gate)

@@ -56,6 +56,10 @@ class Driver:
         self._text: str | None = None
         self._ok = True
         self.usage: dict | None = None  # model, tokens and cost seen so far; read it with usage_of()
+        self.process_cost: float | None = None  # the agent process's raw running cost total, if it reports one
+        self.resume_cost: float | None = None  # the last attempt's process_cost, set by the worker on resume
+        self._cost_base: float | None = None
+        self._resumed = bool(session)  # started with --resume; `session` changes once output arrives
 
     def _add_usage(self, model=None, inp=None, out=None, cost=None, *, replace: bool = False) -> None:
         """Fold one usage report in: summed per turn, or `replace` when the report is a running total."""
@@ -73,17 +77,31 @@ class Driver:
         self.usage = u
 
     def _stream_usage(self, e: dict, *, cumulative: bool = False) -> None:
-        """Claude and cursor stream-json: the init event names the model, the result event carries usage."""
+        """Claude and cursor stream-json: the init event names the model, the result event carries usage.
+
+        `cumulative` (Claude): `total_cost_usd` is the process's running total, so the latest one wins,
+        minus any total a `--resume` restored from an earlier attempt (`resume_cost`, that attempt's
+        last `process_cost`); `usage` tokens are per turn, so they are summed."""
         if e.get("type") == "system" and isinstance(e.get("model"), str):
             self._model = e["model"]
         elif e.get("type") == "result":
             u = e.get("usage") if isinstance(e.get("usage"), dict) else {}
-            if u or e.get("total_cost_usd") is not None:
-                old = self.usage or {}
-                inp = u.get("input_tokens", old.get("input_tokens") if cumulative else None)
-                out = u.get("output_tokens", old.get("output_tokens") if cumulative else None)
-                self._add_usage(getattr(self, "_model", None), inp, out, e.get("total_cost_usd"),
-                                replace=cumulative)
+            if not (u or e.get("total_cost_usd") is not None):
+                return
+            model = getattr(self, "_model", None)
+            if not cumulative:
+                self._add_usage(model, u.get("input_tokens"), u.get("output_tokens"), e.get("total_cost_usd"))
+                return
+            self._add_usage(model, u.get("input_tokens"), u.get("output_tokens"))
+            total = _cost(e.get("total_cost_usd"))
+            if total is None:
+                return
+            if getattr(self, "_cost_base", None) is None:
+                prior = _cost(getattr(self, "resume_cost", None)) if self._resumed else None
+                # A total below the earlier attempt's last total means nothing was restored.
+                self._cost_base = prior if prior is not None and total >= prior else 0.0
+            self.process_cost = total
+            self.usage["cost_usd"] = round(max(0.0, total - self._cost_base), 10)
 
     def argv(self, prompt: str) -> list[str]:
         raise NotImplementedError

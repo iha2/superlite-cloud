@@ -91,7 +91,7 @@ def test_publish_bundle_fallback(penv):
 
 def test_publish_before_claim(penv):
     t = gated(penv)
-    penv.eng.submit("w1", penv.origin, "other", "claude", "main", owner=penv.chris)
+    penv.eng.submit("w1", penv.remote, "other", "claude", "main", owner=penv.chris)
     filestore.request_publish(penv.store, t.id)
     assert worker.loop_once(penv.deps) is True
     assert filestore.get(penv.store, t.id)["state"] == "ready"

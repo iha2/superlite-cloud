@@ -6,6 +6,7 @@ import inspect
 import pytest
 from fastapi.testclient import TestClient
 
+from repo_helpers import REPO, register_repo
 from slcloud import app as slapp
 from slcloud import auth, learning
 from slcloud.config import Settings
@@ -86,7 +87,8 @@ def test_revoked_token_rejected_immediately_and_on_reuse(env):
 def test_cross_workspace_is_404_not_403(env):
     c, store, (ws_a, tok_a), (_, tok_b) = env
     store.exec("UPDATE members SET email=? WHERE id=?", ("starter@example.com", "m_aaaaaaaa"))
-    tid = c.post("/api/tasks", json={"repo": "/r", "prompt": "p"}, headers=_h(tok_a)).json()["id"]
+    register_repo(store, ws_a, "m_aaaaaaaa")
+    tid = c.post("/api/tasks", json={"repo": REPO, "prompt": "p"}, headers=_h(tok_a)).json()["id"]
     lid = learning.propose(store, ws_a, "m", "lesson")["id"]
     probes = [("get", f"/api/tasks/{tid}", None), ("post", f"/api/tasks/{tid}/respond", {"answer": "approve"}),
               ("post", f"/api/tasks/{tid}/cancel", None), ("get", f"/api/tasks/{tid}/events", None),

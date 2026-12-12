@@ -82,11 +82,12 @@ def test_hostile_values_clamped():
     assert u == {"model": None, "input_tokens": 2, "output_tokens": 0, "cost_usd": 0.5}
 
 
-def test_claude_turns_use_latest_cumulative_usage():
+def test_claude_turns_keep_latest_cost_and_sum_tokens():
+    # total_cost_usd is the process's running total; usage is per turn.
     second = {"type": "result", "total_cost_usd": 0.06,
               "usage": {"input_tokens": 2000, "output_tokens": 450}}
     assert feed(ClaudeDriver(None), CLAUDE + [second]) == {
-        "model": "claude-sonnet-5-5", "input_tokens": 2000, "output_tokens": 450, "cost_usd": 0.06}
+        "model": "claude-sonnet-5-5", "input_tokens": 3500, "output_tokens": 750, "cost_usd": 0.06}
 
 
 def test_cursor_turns_sum_across_processes():

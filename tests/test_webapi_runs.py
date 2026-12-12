@@ -3,6 +3,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from repo_helpers import REPO, register_repo
 from slcloud import accounts, auth, members, webapi
 from slcloud.config import Settings
 from slcloud.engine import Engine
@@ -29,7 +30,8 @@ def env(tmp_path):
     ws2 = auth.create_workspace(store, "other")
     ids["eve"] = members.create_member(store, ws2, "eve", "eve@example.com", "member")
     store.exec("UPDATE members SET password=? WHERE id=?", (accounts.hash_password(PW), ids["eve"]))
-    t = engine.submit(ws, "acme/web", "fix login", "claude", "main", owner=ids["chris"], name="login_fix")
+    register_repo(store, ws, ids["chris"], REPO)
+    t = engine.submit(ws, REPO, "fix login", "claude", "main", owner=ids["chris"], name="login_fix")
     with TestClient(app, base_url="http://testserver") as c:
         yield c, store, engine, ws, ids, t
 
@@ -111,15 +113,15 @@ def test_live_run_delete_409_and_list(env):
 def test_new_run_requires_email(env):
     c, store, engine, ws, ids, t = env
     login(c, "noemail")
-    r = c.post("/web/api/runs", json={"repo": "acme/web", "prompt": "do it"}, headers=ORIGIN)
+    r = c.post("/web/api/runs", json={"repo": REPO, "prompt": "do it"}, headers=ORIGIN)
     assert r.status_code == 400 and r.json() == {"error": "add your email in Settings first"}
     login(c, "pat")
-    assert c.post("/web/api/runs", json={"repo": "acme/web"}, headers=ORIGIN).status_code == 400
-    r = c.post("/web/api/runs", json={"repo": "acme/web", "prompt": "do it", "name": "my_run",
+    assert c.post("/web/api/runs", json={"repo": REPO}, headers=ORIGIN).status_code == 400
+    r = c.post("/web/api/runs", json={"repo": REPO, "prompt": "do it", "name": "my_run",
                                       "orchestrator": "ai"}, headers=ORIGIN)
     new_id = store.query("SELECT id FROM tasks WHERE owner=? AND name='my_run'", (ids["pat"],))[0]["id"]
     assert r.status_code == 201 and r.json() == {"ref": new_id}
-    assert c.post("/web/api/runs", json={"repo": "acme/web", "prompt": "x", "agent": "nope"},
+    assert c.post("/web/api/runs", json={"repo": REPO, "prompt": "x", "agent": "nope"},
                   headers=ORIGIN).status_code == 400
     assert c.get("/web/api/runs/pat/my_run").json()["owner_handle"] == "pat"
 
