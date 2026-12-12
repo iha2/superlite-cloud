@@ -189,13 +189,16 @@ def cleanup(data_dir: str, in_use: set[str], now: float, idle_days: int = 14) ->
         if not os.path.isdir(wdir):
             continue
         for ent in sorted(os.listdir(wdir)):
-            if ent.endswith(".git.bundle.lock"):
-                cache = RepoCache(os.path.join(wdir, ent[:-len(".bundle.lock")]), "")
-                try:
-                    with cache.lock():
+            if not ent.endswith(".bundle.lock") or ".git." not in ent:
+                continue
+            cache_name, suffix = ent.split(".git.", 1)
+            cache = RepoCache(os.path.join(wdir, cache_name + ".git"), "")
+            try:
+                with cache.lock():
+                    if suffix == "bundle.lock" or not os.path.isdir(cache.path):
                         remove_bundle_lock(os.path.join(wdir, ent))
-                except OSError:
-                    continue
+            except OSError:
+                continue
         for ent in sorted(os.listdir(wdir)):
             p = os.path.join(wdir, ent)
             if not ent.endswith(".git") or not os.path.isdir(p) or p in in_use:

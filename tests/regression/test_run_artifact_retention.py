@@ -390,6 +390,15 @@ def test_cleanup_removes_orphaned_legacy_bundle_lock(tmp_path):
     assert not os.path.exists(legacy)
 
 
+def test_cleanup_removes_orphaned_run_lock_without_cache(tmp_path):
+    cache = repocache.cache_for(str(tmp_path), "w", REPO)
+    os.makedirs(os.path.dirname(cache.path))
+    orphan = cache.path + ".t_one.bundle.lock"
+    open(orphan, "w").close()
+    assert repocache.cleanup(str(tmp_path), set(), time.time()) == []
+    assert not os.path.exists(orphan)
+
+
 def test_bundle_writer_uses_immutable_ref_and_cannot_publish_after_delete(
         store_env, monkeypatch, tmp_path):
     store, task, who, data_dir = store_env
