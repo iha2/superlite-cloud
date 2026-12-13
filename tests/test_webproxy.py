@@ -196,6 +196,16 @@ def test_never_forwards_api(tmp_path, monkeypatch):
         assert hits[0] == "/" and len(hits) == 7
 
 
+def test_brand_routes_to_web_proxy(tmp_path, monkeypatch):
+    app, hits = _front(tmp_path, monkeypatch)
+    with TestClient(app) as c:
+        assert c.get("/brand").text == "proxied"
+        assert c.get("/brand/orchestration.svg").text == "proxied"
+        assert c.get("/brandx").status_code == 401
+        assert c.get("/brandx/orchestration.svg").status_code == 401
+    assert hits == ["/brand", "/brand/orchestration.svg"]
+
+
 def test_web_urls_from_env():
     base = {"SLCLOUD_MASTER_KEY": "k"}
     s = load_settings(base)

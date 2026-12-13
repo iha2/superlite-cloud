@@ -87,14 +87,6 @@
   font-weight: 600;
 }
 
-.footer {
-  padding-block: 32px;
-  padding-inline: 32px;
-  text-align: center;
-  background-color: var(--color-background-body);
-  border-block-start: 1px solid var(--color-border);
-}
-
 @media (max-width: 900px) {
   .band {
     padding-block: 64px;

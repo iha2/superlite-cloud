@@ -132,13 +132,18 @@ export default function RegisterPage() {
           onEnter={submit}
           hasAutoFocus
           autoComplete="new-password"
+          status={fieldError ? { type: "error" } : undefined}
+          statusVariant="detached"
+          aria-describedby={fieldError ? "register-password-error" : undefined}
         />
-        {fieldError ? (
-          <HStack gap={1.5} align="center">
-            <Icon icon="warning" color="error" size="sm" />
-            <Text size="sm">{fieldError}</Text>
-          </HStack>
-        ) : null}
+        <HStack id="register-password-error" gap={1.5} align="center" aria-live="polite">
+          {fieldError ? (
+            <>
+              <Icon icon="warning" color="error" size="sm" />
+              <Text size="sm">{fieldError}</Text>
+            </>
+          ) : null}
+        </HStack>
         {error ? <Banner status="error" title={error} /> : null}
         <Button label="Create account" variant="primary" width="100%" isLoading={pending} onClick={submit} />
       </VStack>
@@ -185,7 +190,7 @@ export default function RegisterPage() {
             </Theme>
             <VStack padding={6}>
               <Theme theme={themes.neutral} mode="light">
-                <Card id="create-account" elevation="high" padding={8}>
+                <Card id="create-account" className={styles.createAccount} elevation="high" padding={8}>
                   <VStack gap={5}>
                     <Heading level={2}>Create your account</Heading>
                     {content}
@@ -195,8 +200,11 @@ export default function RegisterPage() {
             </VStack>
           </div>
         </section>
+        <LandingSections />
       </main>
-      <LandingSections />
+      <footer className={styles.footer}>
+        <Text color="secondary">Superlite Cloud · self-hosted · MIT licensed</Text>
+      </footer>
     </div>
   );
 }

@@ -43,7 +43,7 @@ def _parts(settings: Settings, runner=None):
 
 PAGE_EXACT = frozenset({"/", "/favicon.ico"})
 PAGE_TREES = ("/signin", "/register", "/runs", "/repos", "/insights", "/tokens", "/members",
-              "/operator", "/settings", "/setup", "/_next")  # the path itself or anything below it
+              "/operator", "/settings", "/setup", "/_next", "/brand")  # the path itself or anything below it
 WEB_API = "/web/api"
 log = logging.getLogger("slcloud")
 

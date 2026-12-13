@@ -25,9 +25,13 @@ describe("register states", () => {
     window.history.pushState({}, "", "/register?code=good");
     m.invite.mockResolvedValue({ handle: "dana", email: "dana@example.com" });
     render(wrap(<Register />)); await screen.findByText("dana");
-    fireEvent.change(screen.getByLabelText(/password/i), { target: { value: "short" } });
-    fireEvent.click(screen.getByRole("button", { name: /create account/i }));
-    expect(await screen.findByText("Password must be at least 12 characters")).toBeTruthy();
+    const password = screen.getByLabelText(/password/i);
+    fireEvent.change(password, { target: { value: "short" } });
+    fireEvent.keyDown(password, { key: "Enter", code: "Enter" });
+    const message = await screen.findByText("Password must be at least 12 characters");
+    expect(password.getAttribute("aria-invalid")).toBe("true");
+    expect(password.getAttribute("aria-describedby")?.split(" ")).toContain(message.parentElement?.id);
+    expect(message.parentElement?.getAttribute("aria-live")).toBe("polite");
     expect(screen.queryByRole("alert")).toBeNull();
   });
   it("register_server_error_clean", async () => {
