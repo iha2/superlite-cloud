@@ -130,15 +130,21 @@ export default function RegisterPage() {
           value={password}
           onChange={setPassword}
           onEnter={submit}
+          // Astryx status messages create an assertive alert; announce the inline message politely instead.
+          status={fieldError ? { type: "error" } : undefined}
+          statusVariant="detached"
+          aria-describedby={fieldError ? "password-error" : undefined}
           hasAutoFocus
           autoComplete="new-password"
         />
-        {fieldError ? (
-          <HStack gap={1.5} align="center">
-            <Icon icon="warning" color="error" size="sm" />
-            <Text size="sm">{fieldError}</Text>
-          </HStack>
-        ) : null}
+        <section id="password-error" aria-live="polite">
+          {fieldError ? (
+            <HStack gap={1.5} align="center">
+              <Icon icon="warning" color="error" size="sm" />
+              <Text size="sm">{fieldError}</Text>
+            </HStack>
+          ) : null}
+        </section>
         {error ? <Banner status="error" title={error} /> : null}
         <Button label="Create account" variant="primary" width="100%" isLoading={pending} onClick={submit} />
       </VStack>
