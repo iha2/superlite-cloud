@@ -196,7 +196,7 @@ def test_never_forwards_api(tmp_path, monkeypatch):
         assert hits[0] == "/" and len(hits) == 7
 
 
-def test_brand_routes_to_web_proxy(tmp_path, monkeypatch):
+def test_brand_routes_only_exact_path_and_children_to_web(tmp_path, monkeypatch):
     app, hits = _front(tmp_path, monkeypatch)
     with TestClient(app) as c:
         assert c.get("/brand").text == "proxied"

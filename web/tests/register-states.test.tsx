@@ -26,12 +26,35 @@ describe("register states", () => {
     m.invite.mockResolvedValue({ handle: "dana", email: "dana@example.com" });
     render(wrap(<Register />)); await screen.findByText("dana");
     const password = screen.getByLabelText(/password/i);
+    const liveRegion = document.getElementById("password-error")!;
+    expect(liveRegion.getAttribute("aria-live")).toBe("polite");
     fireEvent.change(password, { target: { value: "short" } });
-    fireEvent.keyDown(password, { key: "Enter", code: "Enter" });
+    fireEvent.keyDown(password, { key: "Enter" });
     const message = await screen.findByText("Password must be at least 12 characters");
     expect(password.getAttribute("aria-invalid")).toBe("true");
-    expect(password.getAttribute("aria-describedby")?.split(" ")).toContain(message.parentElement?.id);
-    expect(message.parentElement?.getAttribute("aria-live")).toBe("polite");
+    expect(password.getAttribute("aria-describedby")?.split(" ")).toContain(liveRegion.id);
+    expect(liveRegion.contains(message)).toBe(true);
+    expect(screen.getAllByText(/at least 12 characters/i)).toHaveLength(1);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(m.register).not.toHaveBeenCalled();
+    m.register.mockResolvedValue({ error: "not found" });
+    fireEvent.change(password, { target: { value: "password1234" } });
+    fireEvent.keyDown(password, { key: "Enter" });
+    expect(await screen.findByText(/this invite was already used/i)).toBeTruthy();
+    expect(password.getAttribute("aria-invalid")).toBeNull();
+    expect(liveRegion.textContent).toBe("");
+  });
+  it("register_server_short_password_is_inline", async () => {
+    window.history.pushState({}, "", "/register?code=good");
+    m.invite.mockResolvedValue({ handle: "dana", email: "dana@example.com" });
+    m.register.mockResolvedValue({ error: "Password must be at least 12 characters" });
+    render(wrap(<Register />)); await screen.findByText("dana");
+    const password = screen.getByLabelText(/password/i);
+    fireEvent.change(password, { target: { value: "password1234" } });
+    fireEvent.click(screen.getByRole("button", { name: /create account/i }));
+    const message = await screen.findByText("Password must be at least 12 characters");
+    expect(password.getAttribute("aria-invalid")).toBe("true");
+    expect(password.getAttribute("aria-describedby")?.split(" ")).toContain(message.closest("[aria-live]")?.id);
     expect(screen.queryByRole("alert")).toBeNull();
   });
   it("register_server_error_clean", async () => {
