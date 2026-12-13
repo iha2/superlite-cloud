@@ -1,0 +1,111 @@
+.band {
+  inline-size: 100%;
+  padding-block: 96px;
+  padding-inline: 32px;
+  background-color: var(--color-background-body);
+}
+
+.bandMuted {
+  background-color: var(--color-background-muted);
+}
+
+.inner {
+  max-inline-size: 1120px;
+  margin-inline: auto;
+}
+
+.header {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-inline-size: 640px;
+  margin-block-end: 48px;
+}
+
+.headerCentered {
+  align-items: center;
+  text-align: center;
+  margin-inline: auto;
+}
+
+.steps {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 24px;
+}
+
+.features {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 24px;
+}
+
+.spot {
+  inline-size: 96px;
+  block-size: 96px;
+}
+
+.split {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 64px;
+  align-items: center;
+}
+
+.agents {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 12px;
+}
+
+.cta {
+  background-image: url(/brand/auth-hero.svg);
+  background-size: cover;
+  background-position: center;
+  text-align: center;
+}
+
+.ctaInner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 24px;
+  max-inline-size: 640px;
+  margin-inline: auto;
+}
+
+.ctaLink {
+  display: inline-flex;
+  align-items: center;
+  padding-block: 12px;
+  padding-inline: 28px;
+  border-radius: var(--radius-full);
+  background-color: var(--color-text-primary);
+  color: var(--color-background-body);
+  text-decoration: none;
+  font-weight: 600;
+}
+
+.footer {
+  padding-block: 32px;
+  padding-inline: 32px;
+  text-align: center;
+  background-color: var(--color-background-body);
+  border-block-start: 1px solid var(--color-border);
+}
+
+@media (max-width: 900px) {
+  .band {
+    padding-block: 64px;
+    padding-inline: 20px;
+  }
+  .steps,
+  .features,
+  .split {
+    grid-template-columns: 1fr;
+  }
+  .split {
+    gap: 40px;
+  }
+}

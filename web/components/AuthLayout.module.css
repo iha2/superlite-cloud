@@ -1,0 +1,41 @@
+.shell {
+  display: grid;
+  grid-template-columns: 45fr 55fr;
+  min-height: 100vh;
+  background-color: var(--color-background-surface);
+}
+
+.main {
+  min-height: 100vh;
+}
+
+.aside {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 100vh;
+  background-image: url(/brand/auth-hero.svg);
+  background-size: cover;
+  background-position: center;
+}
+
+@media (max-width: 900px) {
+  .shell {
+    grid-template-columns: 1fr;
+  }
+  .aside {
+    display: none;
+  }
+}
+
+.logo {
+  inline-size: 36px;
+  block-size: 36px;
+  max-inline-size: none;
+}
+
+.column {
+  inline-size: 100%;
+  max-inline-size: 400px;
+  margin-inline: auto;
+}
