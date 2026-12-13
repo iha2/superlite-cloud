@@ -191,7 +191,7 @@ export default function RegisterPage() {
             </Theme>
             <VStack padding={6}>
               <Theme theme={themes.neutral} mode="light">
-                <Card id="create-account" elevation="high" padding={8}>
+                <Card id="create-account" className={styles.createAccount} elevation="high" padding={8}>
                   <VStack gap={5}>
                     <Heading level={2}>Create your account</Heading>
                     {content}
