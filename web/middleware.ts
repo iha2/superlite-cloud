@@ -1,7 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { safeNext } from "./lib/server";
 
-const PUBLIC = ["/signin", "/register", "/web/api", "/_next", "/auth-redirect"];
+const PUBLIC = ["/signin", "/register", "/web/api", "/_next", "/auth-redirect", "/brand"];
 
 /** Redirect with a relative Location (see app/auth-redirect): the request URL here is the web app's own host. */
 function redirectTo(req: NextRequest, path: string) {
