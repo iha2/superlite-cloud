@@ -38,7 +38,15 @@
 }
 
 .createAccount {
-  scroll-margin-block-start: calc(var(--spacing-8) + var(--spacing-4) * 2 + var(--spacing-1));
+  scroll-margin-block-start: calc(var(--spacing-8) + 2 * var(--spacing-4) + var(--spacing-1));
+}
+
+.footer {
+  padding-block: 32px;
+  padding-inline: 32px;
+  text-align: center;
+  background-color: var(--color-background-body);
+  border-block-start: 1px solid var(--color-border);
 }
 
 .art {

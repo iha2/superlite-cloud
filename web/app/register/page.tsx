@@ -201,8 +201,11 @@ export default function RegisterPage() {
             </VStack>
           </div>
         </section>
+        <LandingSections />
       </main>
-      <LandingSections />
+      <footer className={styles.footer}>
+        <Text color="secondary">Superlite Cloud · self-hosted · MIT licensed</Text>
+      </footer>
     </div>
   );
 }

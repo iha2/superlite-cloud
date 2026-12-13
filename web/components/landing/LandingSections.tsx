@@ -107,9 +107,6 @@ export function LandingSections() {
         </Band>
       </Theme>
 
-      <footer className={styles.footer}>
-        <Text color="secondary">Superlite Cloud · self-hosted · MIT licensed</Text>
-      </footer>
     </div>
   );
 }

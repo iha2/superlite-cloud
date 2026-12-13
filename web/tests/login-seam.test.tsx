@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render, screen, within } from "@testing-library/react";
 import { Theme } from "@astryxdesign/core/theme";
 import { themes } from "../astryx-themes";
 vi.mock("@/lib/api", () => ({ api: { signin: vi.fn(), invite: vi.fn(), register: vi.fn() } }));
@@ -32,5 +32,11 @@ describe("login seam", () => {
     expect(await screen.findByText("dana")).toBeTruthy();
     expect(screen.getByRole("heading", { level: 2, name: "How it works" })).toBeTruthy();
     expect(container.querySelectorAll('img[src^="/brand/spots/"]').length).toBe(6);
+    const main = screen.getByRole("main");
+    expect(within(main).getByRole("heading", { level: 2, name: "How it works" })).toBeTruthy();
+    expect(within(main).getByRole("link", { name: "Create your account" }).getAttribute("href")).toBe("#create-account");
+    const footer = screen.getByRole("contentinfo");
+    expect(footer.textContent).toContain("Superlite Cloud · self-hosted · MIT licensed");
+    expect(main.contains(footer)).toBe(false);
   });
 });
