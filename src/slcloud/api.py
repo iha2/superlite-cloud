@@ -5,11 +5,12 @@ from __future__ import annotations
 import os
 import secrets
 from datetime import datetime, timezone
+from urllib.parse import quote
 
 from fastapi import Body, FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 
-from . import learning, members, runs
+from . import learning, members, runs, runviews, stream
 from .config import Settings
 from .files_api import make_files_router
 from .errors import BadTransition, Forbidden, HandleTaken, NotFound, Rejected
@@ -120,6 +121,24 @@ def create_app(settings: Settings, store: Store, engine, whoami) -> FastAPI:
     def status():
         p = whoami()  # reading status never marks notices seen
         return {"notices": runs.notices(store, p.member), "runs": runs.live_runs(store, p)}
+
+    @app.get("/api/runs")
+    def list_runs():
+        """Every run the caller may see; X-Last-Event-Id is where /api/events resumes without a gap."""
+        p = whoami()
+        last = stream.latest_event_id(store)  # read first: a change made while listing is streamed, not lost
+        base = settings.public_url.rstrip("/")
+        out = [{**r, "url": f"{base}/runs/{quote(r['ref'], safe='/')}"} for r in runviews.visible_runs(store, p)]
+        return JSONResponse(out, headers={"X-Last-Event-Id": str(last)})
+
+    @app.get("/api/events")
+    def workspace_events(request: Request, after: int | None = None):
+        hdr = request.headers.get("last-event-id", "")
+        return stream.workspace_stream(engine, store, whoami(), int(hdr) if hdr.isdigit() else after)
+
+    @app.get("/api/runs/{ref:path}/plan")
+    def run_plan(ref: str):
+        return {"plans": runviews.plan_docs(store, settings.data_dir, whoami(), ref)}
 
     @app.post("/api/runs/{ref:path}/give")
     def give(ref: str, body: dict = Body(...)):

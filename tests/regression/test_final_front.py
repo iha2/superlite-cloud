@@ -14,6 +14,7 @@ BEARER_ONLY = [
     ("GET", "/api/tasks"), ("GET", "/api/status"), ("POST", "/api/tasks"), ("GET", "/api/lessons"),
     ("POST", "/api/webhooks"), ("GET", "/api/tasks/t_1"), ("GET", "/api/runs/r_1/events"),
     ("POST", "/api/runs/r_1/nudge"), ("POST", "/mcp"), ("GET", "/mcp"), ("POST", "/mcp/"),
+    ("GET", "/api/runs"), ("GET", "/api/events"), ("GET", "/api/runs/r_1/plan"),
 ]
 
 

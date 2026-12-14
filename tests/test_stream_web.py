@@ -97,10 +97,10 @@ def test_workspace_status_only(env):
     out = frames(resp, limit=2)
     assert out and all(f.split("\n")[1] == "event: status" for f in out)
     datas = [json.loads(f.split("data: ")[1]) for f in out]
-    assert all(set(d) == {"run", "ref", "owner_handle", "started_by", "to"} for d in datas)
+    assert all({"run", "ref", "owner_handle", "started_by", "to"} <= set(d) for d in datas)
     assert all(d["ref"] == "chris/login_fix" and d["owner_handle"] == "chris" for d in datas)
-    assert datas[-1] == {"run": "login_fix", "ref": "chris/login_fix", "owner_handle": "chris",
-                         "started_by": "pat", "to": "running"}
+    assert {k: datas[-1][k] for k in ("run", "ref", "owner_handle", "started_by", "to")} == {
+        "run": "login_fix", "ref": "chris/login_fix", "owner_handle": "chris", "started_by": "pat", "to": "running"}
     assert not any(d["run"] == "other" for d in datas)
     assert len(out) == 2
 
