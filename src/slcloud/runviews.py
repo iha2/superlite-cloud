@@ -85,6 +85,25 @@ def team_runs(store: Store, who: Principal, scope: str) -> list[dict]:
     return [{**_summary(store, who, r, handles, mine), "shared_with_me": r["id"] in mine} for r in rows]
 
 
+def visible_runs(store: Store, who: Principal) -> list[dict]:
+    """Every run the caller may see (the union of the scopes, each run once), newest `updated` first.
+
+    `waiting_on` (plan, question or None) is detail, so like view_run it needs view or more."""
+    waiting = {r["id"]: r["waiting_on"] for r in
+               store.query("SELECT id, waiting_on FROM tasks WHERE workspace=?", (who.workspace,))}
+    seen: set[str] = set()
+    out = []
+    for scope in SCOPES:
+        for r in team_runs(store, who, scope):
+            if r["id"] in seen:
+                continue
+            seen.add(r["id"])
+            on = waiting.get(r["id"]) if r["status"] == "waiting" and r["access"] != "none" else None
+            out.append({**r, "waiting_on": on})
+    out.sort(key=lambda r: r["updated"], reverse=True)  # stable: ties keep created-newest-first
+    return out
+
+
 def _find(store: Store, who: Principal, ref: str) -> dict:
     """The run in the caller's workspace, whatever the caller's level (summary-only for none)."""
     row = runs._resolve(store, who, ref)

@@ -172,7 +172,7 @@ def _workspace_lines(store, who, after: int, alive, sleep, keepalive_s: float = 
     last, quiet, handles = after, clock(), {}
     while alive():
         rows = store.query(
-            "SELECT e.id, e.data, t.name, t.owner, t.started_by FROM events e JOIN tasks t ON t.id=e.task "
+            "SELECT e.id, e.data, t.id AS tid, t.name, t.owner, t.started_by, t.status, t.waiting_on, t.updated FROM events e JOIN tasks t ON t.id=e.task "
             "WHERE e.kind='status' AND t.workspace=? AND e.id>? ORDER BY e.id", (who.workspace, last))
         for r in rows:
             try:
@@ -180,9 +180,17 @@ def _workspace_lines(store, who, after: int, alive, sleep, keepalive_s: float = 
             except ValueError:
                 to = None
             last = r["id"]
+            on = None
+            if r["status"] == "waiting":  # detail needs view, like runviews.visible_runs
+                try:
+                    _get_run(store, who, r["tid"], need="view")
+                    on = r["waiting_on"]
+                except NotFound:
+                    pass
             owner = _handle(store, r["owner"], handles)
             data = {"run": r["name"], "ref": f"{owner}/{r['name']}", "owner_handle": owner,
-                    "started_by": _handle(store, r["started_by"] or r["owner"], handles), "to": to}
+                    "started_by": _handle(store, r["started_by"] or r["owner"], handles), "to": to,
+                    "status": to, "waiting_on": on, "updated": r["updated"]}
             yield f"id: {r['id']}\nevent: status\ndata: {json.dumps(data, separators=(',', ':'))}\n\n"
         if rows:
             quiet = clock()
@@ -197,10 +205,15 @@ def _workspace_lines(store, who, after: int, alive, sleep, keepalive_s: float = 
             sleep(1.0)
 
 
+def latest_event_id(store) -> int:
+    """The event id a workspace stream with no `after` resumes after (list, then stream from here)."""
+    return store.query("SELECT COALESCE(MAX(id), 0) AS id FROM events")[0]["id"]
+
+
 def workspace_stream(engine, store, who, after: int | None):
     """SSE of status changes for every run in the caller's workspace; never closes by itself."""
     if after is None:
-        after = store.query("SELECT COALESCE(MAX(id), 0) AS id FROM events")[0]["id"]
+        after = latest_event_id(store)
     alive = lambda: _current_who(store, who) is not None
     gen = _async_lines(_workspace_lines(store, who, after, alive, None), alive)
     return StreamingResponse(gen, media_type="text/event-stream", headers={"Cache-Control": "no-cache"})

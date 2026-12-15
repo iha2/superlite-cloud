@@ -17,6 +17,7 @@ Authorization: Bearer slc_…
 
 - **Bearer**: any valid token.
 - **Owner or admin**: the run's owner, or an admin. Others get 404.
+- **View, owner or admin**: also a member the run is shared with. Others get 404.
 - **Admin**: role `admin`, else 403 `admin only`.
 
 ## Routes
@@ -35,6 +36,9 @@ Authorization: Bearer slc_…
 | `GET /api/status` | Bearer | Returns `{notices, runs}`; does not mark notices seen. |
 | `POST /api/runs/{ref}/give` | Owner or admin | Body `email`. |
 | `GET /api/runs/{ref}/attach` | Owner or admin | Returns `{run, id, status}`. |
+| `GET /api/runs` | Bearer | Every run you may see: yours, shared with you, and your team's, newest `updated` first. Each row has `ref`, `name`, `status`, `waiting_on`, `owner_handle`, `created`, `updated`, `repo`, `access`, `url`. A run not shared with you shows the summary only. Header `X-Last-Event-Id` is the id to pass to `/api/events`. |
+| `GET /api/events` | Bearer | Server-sent status changes for every run in your workspace. `?after=N` or `Last-Event-ID` resumes; with neither it starts now. Closes when the member is locked. |
+| `GET /api/runs/{ref}/plan` | View, owner or admin | Returns `{plans: [{path, markdown, kind}]}`; secrets masked. |
 | `POST /api/learn/rows` | Bearer | Body `rows`. |
 | `GET /api/learn/totals` | Bearer | Learning totals. |
 | `GET /api/lessons` | Bearer | Lessons. |
