@@ -115,6 +115,8 @@ def test_new_run_requires_email(env):
     login(c, "noemail")
     r = c.post("/web/api/runs", json={"repo": REPO, "prompt": "do it"}, headers=ORIGIN)
     assert r.status_code == 400 and r.json() == {"error": members.NO_EMAIL_MSG}
+    assert members.NO_EMAIL_MSG == (
+        "add your email in Settings first (or an admin runs: slcloud member email <handle> <email>)")
     login(c, "pat")
     assert c.post("/web/api/runs", json={"repo": REPO}, headers=ORIGIN).status_code == 400
     r = c.post("/web/api/runs", json={"repo": REPO, "prompt": "do it", "name": "my_run",
