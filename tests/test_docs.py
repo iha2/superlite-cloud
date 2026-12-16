@@ -37,3 +37,11 @@ def test_security_mentions():
     assert "--bare" in text
     assert "docker.sock" in text
     assert "API key" in text
+
+
+def test_podman_chcon_uses_env_and_compose_defaults():
+    # .env is read by compose, not the shell: load it, then fall back to compose's defaults.
+    text = (ROOT / "README.md").read_text()
+    assert "set -a; . ./.env; set +a" in text
+    assert 'chcon -R -t container_file_t "${SLCLOUD_DATA:-/srv/slcloud/data}" "${SLCLOUD_WORK:-/srv/slcloud/work}"' in text
+    assert 'container_file_t "$SLCLOUD_DATA"' not in text

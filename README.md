@@ -238,7 +238,12 @@ systemctl --user start podman.socket
 podman compose -f compose.yaml -f compose.podman.yaml up -d
 ```
 
-Set `SLCLOUD_DOCKER_SOCK=/run/user/<uid>/podman/podman.sock` in `.env` first. The worker image has only the Docker CLI, which talks to the Podman API socket, so the override keeps `SLCLOUD_DOCKER_BIN=docker` for the worker. The override turns off SELinux labels for `server`, `web` and `worker` so they can read their bind mounts and the socket. Sandboxes the worker starts through the socket are still labeled, so on an SELinux-enforcing host label the data and work directories once: `sudo chcon -R -t container_file_t "$SLCLOUD_DATA" "$SLCLOUD_WORK"`.
+Set `SLCLOUD_DOCKER_SOCK=/run/user/<uid>/podman/podman.sock` in `.env` first. The worker image has only the Docker CLI, which talks to the Podman API socket, so the override keeps `SLCLOUD_DOCKER_BIN=docker` for the worker. The override turns off SELinux labels for `server`, `web` and `worker` so they can read their bind mounts and the socket. Sandboxes the worker starts through the socket are still labeled, so on an SELinux-enforcing host label the data and work directories once. Compose reads `.env` but does not export it to your shell, so load it first; the fallbacks are the compose defaults:
+
+```sh
+set -a; . ./.env; set +a
+sudo chcon -R -t container_file_t "${SLCLOUD_DATA:-/srv/slcloud/data}" "${SLCLOUD_WORK:-/srv/slcloud/work}"
+```
 
 To use Podman only for sandboxes, set `SLCLOUD_DOCKER_BIN=podman` and point `DOCKER_HOST` at the Podman API socket, for example `DOCKER_HOST=unix:///run/user/1000/podman/podman.sock`. `podman info` prints the socket path. `DOCKER_HOST`, `DOCKER_CONTEXT`, `DOCKER_CONFIG`, `DOCKER_CERT_PATH` and `DOCKER_TLS_VERIFY` are passed through to the CLI. Job secrets are never passed to it except as `-e NAME` for the sandbox.
 
