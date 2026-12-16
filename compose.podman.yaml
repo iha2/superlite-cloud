@@ -1,0 +1,15 @@
+# Podman override for compose.yaml.
+#
+#   systemctl --user start podman.socket
+#   podman compose -f compose.yaml -f compose.podman.yaml up -d
+#
+# Set these in .env first (`podman info` prints the socket path):
+#   SLCLOUD_DOCKER_SOCK=/run/user/<uid>/podman/podman.sock
+#   SLCLOUD_DOCKER_BIN=podman
+#
+# label=disable lets the containers read their files and the socket under SELinux.
+services:
+  web:
+    security_opt: ["label=disable"]
+  worker:
+    security_opt: ["label=disable"]

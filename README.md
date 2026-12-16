@@ -204,11 +204,13 @@ Set these in `.env`. Provider keys are never set here: store them with `slcloud 
 |---|---|---|
 | `SLCLOUD_MASTER_KEY` | (required) | Encrypts stored provider keys. Generate with `openssl rand -hex 32` |
 | `SLCLOUD_URL` | `http://localhost:8787` | The public URL agents and browsers use |
+| `SLCLOUD_PORT` | `8787` | Host port the server listens on (loopback only) |
 | `SLCLOUD_DOMAIN` | empty | Host name for the optional https profile (Caddy) |
 | `SLCLOUD_WORK` | `/srv/slcloud/work` | Task workdir root, the same path on the host and in the worker |
 | `SLCLOUD_SANDBOX` | `docker` | `docker`, or `process` to run agents on the host with no container (dev and test only, see SECURITY.md) |
 | `SLCLOUD_GVISOR` | `0` | `1` runs sandboxes under gVisor (`runsc`) if it is installed |
 | `SLCLOUD_DOCKER_BIN` | `docker` | The container CLI for sandboxes: `docker` or `podman` |
+| `SLCLOUD_DOCKER_SOCK` | `/var/run/docker.sock` | Host socket mounted into the worker. For Podman: `/run/user/<uid>/podman/podman.sock` |
 | `SLCLOUD_WORKER_IMAGE` | `slcloud-worker:0.1.0` | The sandbox image |
 
 The worker periodically probes the configured sandbox image (or the worker host in process
@@ -229,14 +231,23 @@ in global Git/SSH configuration are unavailable to these checks.
 
 ### Using Podman
 
-Set `SLCLOUD_DOCKER_BIN=podman` and point `DOCKER_HOST` at the Podman API socket, for example `DOCKER_HOST=unix:///run/user/1000/podman/podman.sock`. `podman info` prints the socket path. `DOCKER_HOST`, `DOCKER_CONTEXT`, `DOCKER_CONFIG`, `DOCKER_CERT_PATH` and `DOCKER_TLS_VERIFY` are passed through to the CLI. Job secrets are never passed to it except as `-e NAME` for the sandbox.
+To run the whole stack under Podman, start the socket and use the override file:
+
+```sh
+systemctl --user start podman.socket
+podman compose -f compose.yaml -f compose.podman.yaml up -d
+```
+
+Set `SLCLOUD_DOCKER_SOCK=/run/user/<uid>/podman/podman.sock` and `SLCLOUD_DOCKER_BIN=podman` in `.env` first. The override turns off SELinux labels for `web` and `worker` so they can read their files and the socket.
+
+To use Podman only for sandboxes, set `SLCLOUD_DOCKER_BIN=podman` and point `DOCKER_HOST` at the Podman API socket, for example `DOCKER_HOST=unix:///run/user/1000/podman/podman.sock`. `podman info` prints the socket path. `DOCKER_HOST`, `DOCKER_CONTEXT`, `DOCKER_CONFIG`, `DOCKER_CERT_PATH` and `DOCKER_TLS_VERIFY` are passed through to the CLI. Job secrets are never passed to it except as `-e NAME` for the sandbox.
 
 ## Layout
 
 - `src/slcloud/` is the package. The CLI entry point is `slcloud`.
 - `src/slcloud/drivers/` holds one driver per agent CLI: Claude, Codex, Gemini and Cursor.
 - `Dockerfile` builds the server image. `Dockerfile.worker` builds the worker and sandbox image, with the agent CLIs and superlite pinned by version.
-- `compose.yaml` defines the `server` and `worker` services. `Caddyfile` is the optional https front.
+- `compose.yaml` defines the `server`, `web` and `worker` services, plus an optional `caddy` https front (`Caddyfile`). `compose.podman.yaml` is the Podman override.
 
 ## Development
 

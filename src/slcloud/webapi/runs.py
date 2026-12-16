@@ -77,7 +77,7 @@ async def run_create(request: Request):
         raise ApiError(400, "repo required")
     row = store.query("SELECT email FROM members WHERE id=?", (who.member,))
     if not (row and row[0]["email"]):
-        raise ApiError(400, "add your email in Settings first")
+        raise ApiError(400, members.NO_EMAIL_MSG)
     t = await run_in_threadpool(
         d["engine"].submit, who.workspace, repo, prompt, _s(b, "agent") or "claude", _s(b, "base") or "HEAD",
         owner=who.member, name=_s(b, "name") or None,

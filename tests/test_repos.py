@@ -135,3 +135,29 @@ def test_cache_key_same_across_forms():
     d = repocache.cache_for("/d", "w", "https://h.io/a/app")
     assert a.path == b.path and a.repo == "ssh://git@h.io:2222/a/app"
     assert c.path == d.path and c.repo == "https://h.io/a/app"
+
+
+# superlite plugins up to 4.5 send "owner/name" from the git remote; submit expands it to GitHub.
+@pytest.mark.parametrize("raw,want", [
+    ("acme/app", "https://github.com/acme/app"),
+    ("  acme/app.js  ", "https://github.com/acme/app.js"),
+    ("_x/my-repo_1", "https://github.com/_x/my-repo_1"),
+])
+def test_expand_shorthand(raw, want):
+    assert repos.expand_shorthand(raw) == want
+    assert repos.canonical(repos.expand_shorthand(raw)) == want
+
+
+@pytest.mark.parametrize("raw", [
+    "https://github.com/acme/app", "git@github.com:acme/app.git", "ssh://host.io/acme/app",
+    "acme", "acme/app/extra", "-x/app", "acme/", "/app", "a b/c", "", None,
+])
+def test_expand_shorthand_leaves_others(raw):
+    assert repos.expand_shorthand(raw) == raw
+
+
+@pytest.mark.parametrize("raw", ["../x", "acme/..", "../.."])
+def test_expand_shorthand_dotdot_rejected(raw):
+    assert repos.expand_shorthand(raw) == raw
+    with pytest.raises(Rejected):
+        repos.canonical(repos.expand_shorthand(raw))

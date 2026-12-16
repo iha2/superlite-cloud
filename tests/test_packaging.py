@@ -15,7 +15,7 @@ def test_compose_services():
     services = _compose()["services"]
     assert "server" in services
     assert "worker" in services
-    assert "127.0.0.1:8787:8787" in services["server"]["ports"]
+    assert "127.0.0.1:${SLCLOUD_PORT:-8787}:8787" in services["server"]["ports"]
     binds = {n: [str(v) for v in services[n]["volumes"] if "SLCLOUD_DATA" in str(v)]
              for n in ("server", "worker")}
     for mounts in binds.values():  # host path == container path, so sandboxes can bind it

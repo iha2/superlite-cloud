@@ -114,7 +114,7 @@ def test_new_run_requires_email(env):
     c, store, engine, ws, ids, t = env
     login(c, "noemail")
     r = c.post("/web/api/runs", json={"repo": REPO, "prompt": "do it"}, headers=ORIGIN)
-    assert r.status_code == 400 and r.json() == {"error": "add your email in Settings first"}
+    assert r.status_code == 400 and r.json() == {"error": members.NO_EMAIL_MSG}
     login(c, "pat")
     assert c.post("/web/api/runs", json={"repo": REPO}, headers=ORIGIN).status_code == 400
     r = c.post("/web/api/runs", json={"repo": REPO, "prompt": "do it", "name": "my_run",
@@ -123,6 +123,10 @@ def test_new_run_requires_email(env):
     assert r.status_code == 201 and r.json() == {"ref": new_id}
     assert c.post("/web/api/runs", json={"repo": REPO, "prompt": "x", "agent": "nope"},
                   headers=ORIGIN).status_code == 400
+    r = c.post("/web/api/runs", json={"repo": "acme/app", "prompt": "do it", "name": "short_run"},
+               headers=ORIGIN)
+    assert r.status_code == 201
+    assert store.query("SELECT repo FROM tasks WHERE name='short_run'")[0]["repo"] == "https://github.com/acme/app"
     assert c.get("/web/api/runs/pat/my_run").json()["owner_handle"] == "pat"
 
 

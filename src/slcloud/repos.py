@@ -71,6 +71,20 @@ def canonical(url: str) -> str:
     return u
 
 
+_SHORTHAND = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*$")
+
+
+def expand_shorthand(url):
+    """GitHub "owner/name" (what superlite plugins up to 4.5 send) becomes https://github.com/owner/name;
+    anything else, including a ".." segment, comes back unchanged for canonical() to judge."""
+    if not isinstance(url, str):
+        return url
+    u = url.strip()
+    if _SHORTHAND.match(u) and ".." not in u.split("/"):
+        return f"https://github.com/{u}"
+    return url
+
+
 _KEY_URL = re.compile(r"^(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*)://(?P<auth>[^/]*)(?P<path>.*)$", re.S)
 _KEY_SCP = re.compile(r"^(?P<user>[^@:/\s]+@)(?P<host>[^:/\s]+):(?P<path>.*)$", re.S)
 

@@ -24,7 +24,7 @@ def _worker_lines() -> list[str]:
 
 def test_port_local():
     server = _compose()["services"]["server"]
-    assert server["ports"] == ["127.0.0.1:8787:8787"]
+    assert server["ports"] == ["127.0.0.1:${SLCLOUD_PORT:-8787}:8787"]
 
 
 def test_caddy_profile():
