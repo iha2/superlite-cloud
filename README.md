@@ -204,7 +204,7 @@ Set these in `.env`. Provider keys are never set here: store them with `slcloud 
 |---|---|---|
 | `SLCLOUD_MASTER_KEY` | (required) | Encrypts stored provider keys. Generate with `openssl rand -hex 32` |
 | `SLCLOUD_URL` | `http://localhost:8787` | The public URL agents and browsers use |
-| `SLCLOUD_PORT` | `8787` | Host port the server listens on (loopback only) |
+| `SLCLOUD_PORT` | `8787` | Host port the server listens on (loopback only). If you change it, also set `SLCLOUD_URL=http://localhost:<SLCLOUD_PORT>`: browser writes are refused unless their origin matches `SLCLOUD_URL` |
 | `SLCLOUD_DOMAIN` | empty | Host name for the optional https profile (Caddy) |
 | `SLCLOUD_WORK` | `/srv/slcloud/work` | Task workdir root, the same path on the host and in the worker |
 | `SLCLOUD_SANDBOX` | `docker` | `docker`, or `process` to run agents on the host with no container (dev and test only, see SECURITY.md) |
@@ -238,10 +238,12 @@ systemctl --user start podman.socket
 podman compose -f compose.yaml -f compose.podman.yaml up -d
 ```
 
-Set `SLCLOUD_DOCKER_SOCK=/run/user/<uid>/podman/podman.sock` in `.env` first. The worker image has only the Docker CLI, which talks to the Podman API socket, so the override keeps `SLCLOUD_DOCKER_BIN=docker` for the worker. The override turns off SELinux labels for `server`, `web` and `worker` so they can read their bind mounts and the socket. Sandboxes the worker starts through the socket are still labeled, so on an SELinux-enforcing host label the data and work directories once. Compose reads `.env` but does not export it to your shell, so load it first; the fallbacks are the compose defaults:
+Set `SLCLOUD_DOCKER_SOCK=/run/user/<uid>/podman/podman.sock` in `.env` first. The worker image has only the Docker CLI, which talks to the Podman API socket, so the override keeps `SLCLOUD_DOCKER_BIN=docker` for the worker. The override turns off SELinux labels for `server`, `web` and `worker` so they can read their bind mounts and the socket. Sandboxes the worker starts through the socket are still labeled, so on an SELinux-enforcing host label the data and work directories once. Compose reads `.env` but does not export it to your shell, so load it first; the fallbacks are the compose defaults. Rootless Podman maps root in the containers to your user and cannot create directories under `/srv`, so create the data and work directories and give them to the user who runs Podman:
 
 ```sh
 set -a; . ./.env; set +a
+sudo mkdir -p "${SLCLOUD_DATA:-/srv/slcloud/data}" "${SLCLOUD_WORK:-/srv/slcloud/work}"
+sudo chown -R "$USER": "${SLCLOUD_DATA:-/srv/slcloud/data}" "${SLCLOUD_WORK:-/srv/slcloud/work}"
 sudo chcon -R -t container_file_t "${SLCLOUD_DATA:-/srv/slcloud/data}" "${SLCLOUD_WORK:-/srv/slcloud/work}"
 ```
 

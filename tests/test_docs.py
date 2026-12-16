@@ -45,3 +45,15 @@ def test_podman_chcon_uses_env_and_compose_defaults():
     assert "set -a; . ./.env; set +a" in text
     assert 'chcon -R -t container_file_t "${SLCLOUD_DATA:-/srv/slcloud/data}" "${SLCLOUD_WORK:-/srv/slcloud/work}"' in text
     assert 'container_file_t "$SLCLOUD_DATA"' not in text
+
+
+def test_port_change_tells_users_to_match_slcloud_url():
+    # Browser writes are origin-checked against SLCLOUD_URL, so it must follow SLCLOUD_PORT.
+    hint = "SLCLOUD_URL=http://localhost:<SLCLOUD_PORT>"
+    assert hint in (ROOT / "README.md").read_text()
+    assert hint in (ROOT / ".env.example").read_text()
+
+
+def test_rootless_podman_dirs_owned_by_user():
+    text = (ROOT / "README.md").read_text()
+    assert 'sudo chown -R "$USER": "${SLCLOUD_DATA:-/srv/slcloud/data}" "${SLCLOUD_WORK:-/srv/slcloud/work}"' in text
