@@ -13,7 +13,8 @@ def st(tmp_path):
 
 
 @pytest.mark.parametrize("bad", ["file:///etc/passwd", "ext::sh -c id", "-oProxyCommand=x", "http://x.io/a",
-                                 "https://", "git@host:", "https://x.io/a b", "", "/local/path"])
+                                 "https://", "git@host:", "https://x.io/a b", "", "/local/path",
+                                 "acme/app"])
 def test_url_validated(st, bad):
     with pytest.raises(Rejected):
         repos.add_repo(st, "demo", bad, "m1")
@@ -86,6 +87,7 @@ def test_canonical_forms(raw, want):
     "ssh://host.io:port/a", "ssh://host.io:22", "-u@host.io:a", "git@-oProxyCommand=x:a", "git@host.io:",
     "git@host.io:a b", "ssh://host.io/a b", "ssh://host.io/a\nb", "https://host.io/a\x00b", " -oFoo=x",
     "--upload-pack=x", "ssh://git@host.io/a/../b", "ftp://host.io/a", "git://host.io/a", "https://evil.io\\@host.io/a",
+    "acme/app",
 ])
 def test_canonical_refuses(bad):
     with pytest.raises(Rejected):
