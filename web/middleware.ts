@@ -20,6 +20,13 @@ function redirectTo(req: NextRequest, path: string) {
 
 export function middleware(req: NextRequest) {
   const { pathname, search } = req.nextUrl;
+  if (pathname === "/auth-redirect" || pathname.startsWith("/auth-redirect/")) {
+    // Only the middleware may set the target header; strip a client-sent one so a direct request
+    // falls back to `?to=` (still run through safeNext by the route).
+    const headers = new Headers(req.headers);
+    headers.delete(AUTH_REDIRECT_HEADER);
+    return NextResponse.next({ request: { headers } });
+  }
   if (PUBLIC.some((p) => pathname === p || pathname.startsWith(p + "/"))) {
     return NextResponse.next();
   }

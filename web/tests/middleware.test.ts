@@ -98,6 +98,38 @@ describe("auth-redirect header", () => {
   });
 });
 
+describe("auth-redirect adversary cases", () => {
+  it("leaves every public path alone", () => {
+    for (const p of ["/signin", "/register", "/auth-redirect", "/brand/logo.svg", "/_next/static/a.js", "/web/api/me"]) {
+      expect(middleware(req(p)).headers.get("x-middleware-rewrite")).toBeNull();
+    }
+  });
+  it("signed in, / still goes to /runs", () => {
+    const res = middleware(req("/", "sid=abc"));
+    expect(new URL(res.headers.get("x-middleware-rewrite")!).searchParams.get("to")).toBe("/runs");
+    expect(forwarded(res).get("x-auth-redirect-to")).toBe("/runs");
+    expect(middleware(req("/settings", "sid=abc")).headers.get("x-middleware-rewrite")).toBeNull();
+  });
+  it("a control character in the header or the query falls back to /runs", async () => {
+    const { GET } = await import("../app/auth-redirect/route");
+    expect(safeNext("/a\tb")).toBe("/runs");
+    const viaHeader = GET(new Request("http://web:3000/auth-redirect", { headers: { "x-auth-redirect-to": "/runs\t/x" } }));
+    expect(viaHeader.headers.get("location")).toBe("/runs");
+    const viaQuery = GET(new Request("http://web:3000/auth-redirect?to=%2Fa%0Ab"));
+    expect(viaQuery.headers.get("location")).toBe("/runs");
+  });
+  it("a direct request to /auth-redirect never forwards a client-sent header", () => {
+    const direct = new NextRequest("http://web.test/auth-redirect?to=%2Fruns", {
+      headers: { "x-auth-redirect-to": "/admin" },
+    });
+    const res = middleware(direct);
+    expect(res.headers.get("x-middleware-rewrite")).toBeNull();
+    const names = (res.headers.get("x-middleware-override-headers") ?? "").split(",");
+    expect(names).not.toContain("x-auth-redirect-to");
+    expect(res.headers.get("x-middleware-override-headers")).not.toBeNull();
+  });
+});
+
 describe("serverMe", () => {
   it("server_me_internal_url", async () => {
     vi.stubEnv("SLCLOUD_INTERNAL_URL", "http://server:8787");
