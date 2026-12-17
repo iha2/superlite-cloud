@@ -1,0 +1,23 @@
+# Podman override for compose.yaml.
+#
+#   systemctl --user start podman.socket
+#   podman compose -f compose.yaml -f compose.podman.yaml up -d
+#
+# Set this in .env first (`podman info` prints the socket path):
+#   SLCLOUD_DOCKER_SOCK=/run/user/<uid>/podman/podman.sock
+#
+# The worker image ships only the Docker CLI, which talks to the Podman API socket, so the
+# worker keeps SLCLOUD_DOCKER_BIN=docker here even if .env sets it to podman.
+#
+# label=disable lets the containers read their bind mounts and the socket under SELinux.
+# Sandboxes the worker starts through the socket are still labeled; see "Using Podman" in
+# README.md for the SELinux step on the data and work directories.
+services:
+  server:
+    security_opt: ["label=disable"]
+  web:
+    security_opt: ["label=disable"]
+  worker:
+    security_opt: ["label=disable"]
+    environment:
+      SLCLOUD_DOCKER_BIN: docker

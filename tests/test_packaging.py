@@ -15,7 +15,7 @@ def test_compose_services():
     services = _compose()["services"]
     assert "server" in services
     assert "worker" in services
-    assert "127.0.0.1:8787:8787" in services["server"]["ports"]
+    assert "127.0.0.1:${SLCLOUD_PORT:-8787}:8787" in services["server"]["ports"]
     binds = {n: [str(v) for v in services[n]["volumes"] if "SLCLOUD_DATA" in str(v)]
              for n in ("server", "worker")}
     for mounts in binds.values():  # host path == container path, so sandboxes can bind it
@@ -73,3 +73,13 @@ def test_python_image_node_free_and_ignore():
     ignore = (ROOT / ".dockerignore").read_text().split()
     for name in ("web/node_modules", "web/.next", "docs-site"):
         assert name in ignore
+
+
+def test_worker_curl_retries_and_timeouts():
+    lines = [l for l in (ROOT / "Dockerfile.worker").read_text().splitlines() if "curl -" in l]
+    assert lines
+    for line in lines:
+        assert "--retry 3" in line and "--connect-timeout 20" in line, line
+    cursor = [l for l in lines if "downloads.cursor.com" in l]
+    assert len(cursor) == 1
+    assert "--retry-delay 5" in cursor[0] and "--max-time 900" in cursor[0]

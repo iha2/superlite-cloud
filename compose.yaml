@@ -11,7 +11,7 @@ services:
     command: ["slcloud", "serve"]
     ports:
       # Loopback only. Public traffic reaches the server through the caddy service.
-      - "127.0.0.1:8787:8787"
+      - "127.0.0.1:${SLCLOUD_PORT:-8787}:8787"
     volumes:
       # A host bind mount, not a named volume. The worker passes repo cache paths under
       # SLCLOUD_DATA to the host docker daemon as sandbox mount sources, so the path must
@@ -21,8 +21,7 @@ services:
 
   # The web app. Stateless: no published port, no volume, no env_file, no secret. Only the
   # server reaches it (http://web:3000) and the browser only talks to the server.
-  # Podman with SELinux: add `security_opt: ["label=disable"]` to this service in a local
-  # override file if the container cannot read its own files.
+  # Podman with SELinux: compose.podman.yaml sets `security_opt: ["label=disable"]` here.
   web:
     build:
       context: ./web
@@ -67,7 +66,8 @@ services:
       # are started through the host docker daemon.
       - ${SLCLOUD_WORK:-/srv/slcloud/work}:${SLCLOUD_WORK:-/srv/slcloud/work}
       # Only the worker mounts the docker socket. Sandbox containers never do.
-      - /var/run/docker.sock:/var/run/docker.sock
+      # Podman: set SLCLOUD_DOCKER_SOCK to the podman socket (see compose.podman.yaml).
+      - ${SLCLOUD_DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock
     depends_on:
       - server
     restart: unless-stopped

@@ -103,10 +103,13 @@ def set_email(store: Store, member_id: str, email: str) -> None:
         raise ValueError("email already in use") from e
 
 
+NO_EMAIL_MSG = "add your email in Settings first (or an admin runs: slcloud member email <handle> <email>)"
+
+
 def require_email(store: Store, workspace: str, member_id: str) -> None:
     rows = store.query("SELECT email FROM members WHERE id=? AND workspace=?", (member_id, workspace))
     if not rows or not (rows[0]["email"] or "").strip():
-        raise Rejected("add your email in Settings first")
+        raise Rejected(NO_EMAIL_MSG)
 
 
 _OTHER_ADMIN = ("SELECT 1 FROM members WHERE workspace=? AND role='admin' AND id<>? "

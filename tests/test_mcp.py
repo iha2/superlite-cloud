@@ -123,6 +123,12 @@ def test_submit(make):
     assert t["_eng"].calls[0][-1] == "m1"
 
 
+def test_mcp_submit_passes_shorthand_to_engine(make):
+    t = make()
+    t["submit_task"](repo="acme/app", prompt="p")
+    assert t["_eng"].calls[0][2] == "acme/app"
+
+
 def test_mcp_submit_human(make):
     t = make()
     out = t["submit_task"](repo="r", prompt="fix the login bug", orchestrator="human")

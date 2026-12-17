@@ -310,3 +310,11 @@ def test_respond_clears_waiting_on(eng):
 def test_cancel_clears_waiting_on(eng):
     t = _run_waiting(eng, "plan")
     assert eng.cancel("w1", t.id).waiting_on is None
+
+
+def test_submit_accepts_github_shorthand(eng):
+    t = eng.submit("w_ab12", "acme/app", "p", "claude", "HEAD", owner="m_1")
+    assert t.repo == "https://github.com/acme/app"
+    t2 = eng.submit("w1", " octo/new-repo ", "p", "claude", "HEAD", owner="m_1")
+    assert t2.repo == "https://github.com/octo/new-repo"
+    assert "https://github.com/octo/new-repo" in [r["url"] for r in repos.list_repos(eng.store, "w1")]

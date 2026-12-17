@@ -24,7 +24,7 @@ def _worker_lines() -> list[str]:
 
 def test_port_local():
     server = _compose()["services"]["server"]
-    assert server["ports"] == ["127.0.0.1:8787:8787"]
+    assert server["ports"] == ["127.0.0.1:${SLCLOUD_PORT:-8787}:8787"]
 
 
 def test_caddy_profile():
@@ -66,3 +66,26 @@ def test_caddy_validate():
         timeout=60,
     )
     assert result.returncode == 0, result.stderr
+
+
+def _podman() -> dict:
+    return yaml.safe_load((ROOT / "compose.podman.yaml").read_text())
+
+
+def test_podman_override_disables_labels_on_bind_mounting_services():
+    services = _podman()["services"]
+    for name in ("server", "web", "worker"):
+        assert services[name]["security_opt"] == ["label=disable"], name
+
+
+def test_podman_override_keeps_docker_cli_in_worker():
+    # The worker image ships only the Docker CLI; it talks to the Podman API socket.
+    assert _podman()["services"]["worker"]["environment"]["SLCLOUD_DOCKER_BIN"] == "docker"
+    assert "SLCLOUD_DOCKER_BIN=podman" not in (ROOT / "compose.podman.yaml").read_text()
+
+
+def test_env_example_leaves_compose_vars_commented():
+    lines = (ROOT / ".env.example").read_text().splitlines()
+    for var in ("SLCLOUD_PORT", "SLCLOUD_DOCKER_SOCK"):
+        assert not any(l.startswith(f"{var}=") for l in lines), var
+        assert any(l.startswith(f"# {var}=") for l in lines), var
