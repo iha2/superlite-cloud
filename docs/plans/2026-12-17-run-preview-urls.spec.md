@@ -1,0 +1,81 @@
+# Spec: run-preview-urls
+
+## Intent
+
+An agent building a web app in its sandbox has no way to show it. A reviewer has to pull the branch and run it locally. Run preview URLs let the agent announce a port. The run's viewers then open that port through the superlite-cloud domain while the sandbox is up, with the same access rule as the run page.
+
+## Goals
+
+- The agent runs `superlite-cli preview <port> [label]`, and the run gets a `preview` event `{port, label, url}`.
+- `https://<run>-<port>.preview.<domain>` (locally `http://<run>-<port>.preview.localhost:<port>`) proxies HTTP and websockets (HMR) to that port in the run's live sandbox.
+- Only principals with **view** on the run get through. Everyone else is sent to sign in or gets a 404.
+- The link shows in the run feed, on the web run page and in the runs TUI (`o` opens it).
+- When no sandbox is up for the run, the URL shows a clear "Preview stopped" page linking back to the run.
+
+## Non-goals
+
+- Keeping a sandbox alive only to serve a preview (see Decided: lifetime).
+- Public or anonymous preview links. Sharing goes through run membership.
+- Raw TCP or non-HTTP protocols. Ports the agent did not announce.
+- Changing how agents, images or turns are launched, apart from the network flag and the container name being recorded.
+
+## Constraints
+
+- The sandbox still cannot use the server. A request that reaches the server from the sandbox network is refused, whatever its Host.
+- The proxy only dials the recorded container of that run, on the announced port. It never dials a host taken from the request.
+- The main session cookie is never sent to, read by or plantable from preview hosts (`__Host-sid` on https). Preview auth is a separate host-only cookie that is stripped before proxying.
+- Existing bearer, cookie and SSE APIs keep their shapes. Fields are only added.
+- Works on Docker and on Podman (the compose.podman.yaml path).
+
+## Done looks like
+
+1. In a running run, the agent runs `superlite-cli preview 3000 dashboard` with a server listening on 0.0.0.0:3000. The feed shows "Preview: dashboard → <url>".
+2. A signed-in viewer opens the URL and sees the app. A Vite dev server's HMR websocket connects and live-reloads.
+3. A signed-out browser is sent to sign in, then lands back on the preview. A signed-in user without view on the run gets 404.
+4. After the sandbox exits (turn ends, run waiting or finished), the URL returns the "Preview stopped" page (HTTP 503) with a link to the run.
+5. The web run page lists the run's previews, each marked live or stopped. In the runs TUI, `o` on a run with a preview opens it.
+6. From inside a sandbox, `curl http://server:8787/` and requests to the server's IP on the sandbox network are refused.
+7. Locally, `http://<run>-3000.preview.localhost:8787` works without Caddy. With the https profile, Caddy serves `*.preview.<SLCLOUD_DOMAIN>` over TLS.
+8. All existing tests pass.
+
+## Decided
+
+| Item | Value |
+|---|---|
+| Event kind | `preview`, data `{port:int, label:str, url:str}`; a re-announced port replaces the label |
+| URL host | `<id>-<port>.preview.<domain>`, where `<id>` is the 12 hex characters of the task id |
+| Domain setting | `SLCLOUD_PREVIEW_DOMAIN`, default `preview.<host of SLCLOUD_URL>` |
+| Network | a user-defined `slcloud-sandbox` network with a fixed subnet; sandboxes and the server join it; the server refuses clients from that subnet |
+| Upstream address | the run's recorded container name, resolved by the network's DNS, plus the port |
+| Access | `runs.get_run(..., need="view")`, rechecked on every request |
+| Preview auth | a redirect handoff through the main host mints a short-lived signed token, then a host-only `slc_preview` cookie on the preview host |
+| Lifetime | live only while a sandbox container of the run is up (a turn, or Codex's running phase); waiting or ended means stopped |
+| Session cookie | `__Host-sid` on https (one-time sign-out); `sid` on http |
+| Plugin side | `preview.py` and TUI `o` in the superlite plugin repo, then a `SUPERLITE_VERSION` bump |
+
+## Left to the builder / plan
+
+- Module layout of the proxy, the auth handoff and the event detector.
+- How the worker records and clears the run's live container (table or column).
+- Markup of the stopped page and the run-page preview list, which is composed from the Astryx components.
+- How Caddy gets TLS for the wildcard host.
+
+## Diagrams
+
+```mermaid
+sequenceDiagram
+  participant A as Agent (sandbox)
+  participant W as Worker
+  participant S as Server
+  participant B as Browser
+  A->>A: superlite-cli preview 3000 dashboard
+  W->>W: tool event matches -> add_live_event(preview)
+  W->>S: (SQLite) sandbox container name for run
+  B->>S: GET https://<id>-3000.preview.<domain>/
+  S-->>B: 302 main host /preview-auth (no slc_preview)
+  B->>S: main host, sid cookie -> view check -> token
+  S-->>B: 302 preview host /__slcloud/auth?t=… -> Set-Cookie slc_preview
+  B->>S: GET / (slc_preview)
+  S->>A: proxy http/ws to <container>:3000 on slcloud-sandbox
+  S-->>B: response, or "Preview stopped" 503
+```
