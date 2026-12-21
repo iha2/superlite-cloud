@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 
 @dataclass(frozen=True)
@@ -20,6 +21,9 @@ class Settings:
     retain_hours: int = 12
     run_idle_minutes: float = 60  # fail an agent run after this long with no output line; 0 = off
     run_max_hours: float = 0  # optional wall-clock cap on one agent attempt; 0 = no cap
+    preview_domain: str = ""
+    sandbox_network: str = ""
+    sandbox_subnet: str = ""
 
 
 def _limit(env: dict[str, str], name: str, default: float) -> float:
@@ -48,12 +52,14 @@ def load_settings(env: dict[str, str]) -> Settings:
         retain = -1
     if retain < 0:
         raise ValueError("SLCLOUD_RETAIN_HOURS must be a whole number >= 0")
+    public = env.get("SLCLOUD_URL", "http://localhost:8787")
+    host = urlsplit(public).hostname or "localhost"
     return Settings(
         data_dir=data,
         db_path=f"{data}/slcloud.db",
         work_dir=env.get("SLCLOUD_WORK") or f"{data}/work",
         master_key=key,
-        public_url=env.get("SLCLOUD_URL", "http://localhost:8787"),
+        public_url=public,
         sandbox=sandbox,
         worker_image=env.get("SLCLOUD_WORKER_IMAGE", "slcloud-worker:0.1.0"),
         gvisor=env.get("SLCLOUD_GVISOR", "") in ("1", "true", "yes"),
@@ -62,4 +68,7 @@ def load_settings(env: dict[str, str]) -> Settings:
         retain_hours=retain,
         run_idle_minutes=_limit(env, "SLCLOUD_RUN_IDLE_MINUTES", 60),
         run_max_hours=_limit(env, "SLCLOUD_RUN_MAX_HOURS", 0),
+        preview_domain=(env.get("SLCLOUD_PREVIEW_DOMAIN") or f"preview.{host}").lower(),
+        sandbox_network=env.get("SLCLOUD_SANDBOX_NETWORK", ""),
+        sandbox_subnet=env.get("SLCLOUD_SANDBOX_SUBNET", ""),
     )

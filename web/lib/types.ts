@@ -35,7 +35,12 @@ export type RunSummary = {
   access: Access;
   /** True when the run was shared with the signed-in member (by share membership, not by access level). */
   shared_with_me: boolean;
+  previews?: RunPreview[];
 };
+
+export type PreviewEvent = { port: number; label: string; url: string };
+
+export type RunPreview = { port: number; label: string; url: string; live: boolean };
 
 export type RunDetail = RunSummary & {
   prompt?: string;

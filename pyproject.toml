@@ -13,6 +13,7 @@ dependencies = [
   "mcp>=1.10,<2",
   "cryptography",
   "httpx",
+  "websockets>=14",  # the asyncio client (additional_headers) is the default from 14
   "superlite @ git+https://github.com/iha2/superlite@v4.5.0",
 ]
 

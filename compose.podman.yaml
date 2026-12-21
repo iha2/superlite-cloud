@@ -21,3 +21,11 @@ services:
     security_opt: ["label=disable"]
     environment:
       SLCLOUD_DOCKER_BIN: docker
+
+# Same network as compose.yaml, repeated so the override is self-describing.
+networks:
+  slcloud-sandbox:
+    name: slcloud-sandbox
+    ipam:
+      config:
+        - subnet: 10.89.42.0/24
