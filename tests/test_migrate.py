@@ -76,3 +76,28 @@ def test_old_columns_kept(tmp_path):
     db.close()
     st2 = Store(str(tmp_path / "o.db"))
     assert migrate.has_column(st2, "tasks", "orchestrator") and migrate.has_column(st2, "tasks", "waiting_on")
+
+
+def _plan(st):
+    # the exact query text of previews.announced_ports
+    return " ".join(r["detail"] for r in st.query(
+        "EXPLAIN QUERY PLAN SELECT data FROM events WHERE task=? AND kind='preview'", ("t_1",)))
+
+
+def test_events_preview_index_fresh(tmp_path):
+    st = Store(str(tmp_path / "s.db"))
+    assert st.query("SELECT 1 FROM sqlite_master WHERE type='index' AND name='events_preview'")
+    plan = _plan(st)
+    assert "SEARCH events USING INDEX events_preview" in plan and "SCAN" not in plan
+
+
+def test_events_preview_index_on_upgrade(tmp_path):
+    st = bare(tmp_path)  # an older DB: events table, no index
+    assert not st.query("SELECT 1 FROM sqlite_master WHERE type='index' AND name='events_preview'")
+    assert "SCAN events" in _plan(st)
+    migrate.apply(st, str(tmp_path), "0.2.0")
+    assert "events_preview" in _plan(st)
+    st.exec("INSERT OR REPLACE INTO meta(k,v) VALUES('version','0.2.0')")
+    st._db.execute("DROP INDEX events_preview")
+    assert migrate.apply(st, str(tmp_path), "0.2.0") == ["tables"]
+    assert "events_preview" in _plan(st)

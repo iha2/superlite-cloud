@@ -35,6 +35,12 @@ TABLES = {
     "sandboxes": "sandboxes(task TEXT PRIMARY KEY, container TEXT NOT NULL, started TEXT NOT NULL)",
 }
 
+# name -> definition; created after the tables (reported with them as "tables")
+INDEXES = {
+    # announced_ports() (previews.py) runs on every preview request and websocket handshake
+    "events_preview": "events_preview ON events(task, id) WHERE kind='preview'",
+}
+
 # (table, column, type) in the order they are reported
 COLUMNS = [
     ("tasks", "started_by", "TEXT"),
@@ -99,12 +105,14 @@ def apply(store: Store, data_dir: str, version: str, *, schema: str = "") -> lis
             base_statements = [sql.strip() for sql in schema.split(";") if sql.strip()]
             missing_base = [sql for sql in base_statements if sql.split("(", 1)[0].split()[-1] not in have]
             missing_tables = [t for t in TABLES if t not in have]
+            have_idx = {r["name"] for r in store.query("SELECT name FROM sqlite_master WHERE type='index'")}
+            missing_idx = [i for i in INDEXES if i not in have_idx]
             missing_cols = [c for c in COLUMNS if not has_column(store, c[0], c[1])]
             old_missing = [c for c in OLD_COLUMNS if not has_column(store, c[0], c[1])]
             backfill = _meta(store, "backfill.started_by") != "done"
             backfill_repo = _meta(store, "backfill.repo_canonical") != "done"
             backfill_list = _meta(store, "backfill.repos") != "done"
-            pending = (missing_base or missing_tables or missing_cols or old_missing or backfill or backfill_repo
+            pending = (missing_base or missing_tables or missing_idx or missing_cols or old_missing or backfill or backfill_repo
                        or backfill_list)
             if getattr(store, "existed", False) and (pending or _meta(store, "version") != version) and data_dir \
                     and getattr(store, "path", "") != ":memory:":
@@ -115,7 +123,9 @@ def apply(store: Store, data_dir: str, version: str, *, schema: str = "") -> lis
                 db.execute(f"ALTER TABLE {t} ADD COLUMN {col} {typ}")
             for t in missing_tables:
                 db.execute(f"CREATE TABLE IF NOT EXISTS {TABLES[t]}")
-            if missing_tables or missing_base:
+            for i in missing_idx:
+                db.execute(f"CREATE INDEX IF NOT EXISTS {INDEXES[i]}")
+            if missing_tables or missing_base or missing_idx:
                 done.append("tables")
             for t, col, typ in missing_cols:
                 db.execute(f"ALTER TABLE {t} ADD COLUMN {col} {typ}")
