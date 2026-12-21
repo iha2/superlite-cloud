@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -82,3 +83,25 @@ def validate(host: str, token: str, email: str | None, http) -> Account:
         raise Rejected(mask(f"github rejected the token (HTTP {code})", [token]))
     d = data if isinstance(data, dict) else {}
     return Account(d.get("login", ""), d.get("name") or d.get("login", ""), [], None)
+
+
+_SEGMENT = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$")
+
+
+def push_url(url: str) -> str | None:
+    """https://<host>/<owner>/<name>.git for a github.com or bitbucket.org repo in any accepted form
+    (https, ssh://, user@host:path, owner/name), else None. The member's HTTPS helper answers it."""
+    if not isinstance(url, str):
+        return None
+    u = repos.expand_shorthand(url).strip()
+    parsed = repos._parse(u)
+    if not parsed or parsed[1].lower() not in HOST_NAMES:
+        return None
+    path = u.split(":", 1)[1] if parsed[0] == "scp" else u.split("://", 1)[1].split("/", 1)[1]
+    path = path.strip("/")
+    if path.endswith(".git"):
+        path = path[:-4]
+    parts = path.split("/")
+    if len(parts) != 2 or not all(_SEGMENT.match(p) and p not in (".", "..") for p in parts):
+        return None
+    return f"https://{parsed[1].lower()}/{parts[0]}/{parts[1]}.git"

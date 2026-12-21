@@ -26,6 +26,23 @@ def write_token_file(dir: str, token: str) -> str:
     return path
 
 
+def _repo_vars(cred: RunCred | None, push_url: str) -> dict[str, str]:
+    """The hosted repo for gh (GH_REPO) and bkt (BKT_WORKSPACE, BKT_REPO): the sandbox checkout's
+    origin is the local repo cache, so neither CLI can infer it."""
+    if cred is None or cred.host not in _HOSTNAMES:
+        return {}
+    prefix = f"https://{_HOSTNAMES[cred.host]}/"
+    if not push_url.startswith(prefix):
+        return {}
+    path = push_url[len(prefix):].removesuffix(".git").strip("/")
+    owner, _, name = path.partition("/")
+    if not owner or not name or "/" in name:
+        return {}
+    if cred.host == "github":
+        return {"GH_REPO": f"{owner}/{name}"}
+    return {"BKT_WORKSPACE": owner, "BKT_REPO": name}
+
+
 def git_env(cred: RunCred | None, name: str, email: str, token_path: str | None,
             push_url: str | None = None) -> dict[str, str]:
     pairs = [("user.name", name)]
@@ -52,6 +69,7 @@ def git_env(cred: RunCred | None, name: str, email: str, token_path: str | None,
     pairs.append(("user.email", email))
     if push_url:
         pairs.append(("remote.origin.pushurl", push_url))
+        env.update(_repo_vars(cred, push_url))
     out = {"GIT_CONFIG_COUNT": str(len(pairs))}
     for i, (k, v) in enumerate(pairs):
         out[f"GIT_CONFIG_KEY_{i}"] = k

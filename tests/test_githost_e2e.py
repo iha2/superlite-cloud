@@ -34,7 +34,9 @@ def e2e(env, tmp_path, monkeypatch):  # noqa: F811
     # reaches the local bare origin.
     rc = tmp_path / "gitconfig"
     rc.write_text(f'[url "{env.origin}"]\n\tinsteadOf = https://github.com/acme/web\n'
+                  "\tinsteadOf = https://github.com/acme/web.git\n"  # the normalized push URL
                   "[safe]\n\tbareRepository = all\n")
+    env.gitconfig = rc
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(rc))
     # repo_helpers.serve_remote's git wrapper has no extra_env parameter, which RepoCache.push now passes
     local = repocache._git
@@ -131,3 +133,28 @@ def test_revoked_member_token_falls_back_to_worker_push(e2e, caplog, capfd):
     out = capfd.readouterr()
     assert TOKEN not in caplog.text and TOKEN not in out.out and TOKEN not in out.err
     assert TOKEN not in (e2e.tmp / "claude.log").read_text()
+
+
+def test_ssh_repo_hand_back_pushes_over_https_with_member_token(e2e):
+    """An SSH repo's cache origin is SSH: the member's push must still go to the HTTPS push URL."""
+    mirror = str(e2e.tmp / "ssh-mirror.git")  # what the SSH URL resolves to: must stay untouched
+    subprocess.run(["git", "clone", "-q", "--bare", e2e.origin, mirror], check=True, capture_output=True)
+    with open(e2e.gitconfig, "a") as f:
+        f.write(f'[url "{mirror}"]\n\tinsteadOf = git@github.com:acme/web\n')
+    marker = e2e.tmp / "pushed-with-token"
+    hook = os.path.join(e2e.origin, "hooks", "pre-receive")
+    with open(hook, "w") as f:
+        f.write(f'#!/bin/sh\n[ "$GH_TOKEN" = "{TOKEN}" ] && touch "{marker}"\nexit 0\n')
+    os.chmod(hook, 0o755)
+    e2e.creds.save(e2e.chris, "github", TOKEN, "ada@x.io")
+    t = submit(e2e, "Fix the login redirect")
+    t.repo = "git@github.com:acme/web.git"
+    from slcloud import worker
+    r = worker.run_task(t, e2e.deps)
+    assert r.status == "done", r.error
+    assert r.result["pushed"] is True
+    assert subprocess.run(["git", "-C", e2e.origin, "rev-parse", "--verify", r.result["branch"]],
+                          capture_output=True).returncode == 0
+    assert subprocess.run(["git", "-C", mirror, "rev-parse", "--verify", r.result["branch"]],
+                          capture_output=True).returncode != 0
+    assert marker.exists()

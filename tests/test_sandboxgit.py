@@ -168,3 +168,21 @@ def test_member_helper_beats_inherited_bitbucket_helper(tmp_path):
     r = run_env(env, "credential", "fill", inp="protocol=https\nhost=bitbucket.org\n\n")
     assert f"password={BB_TOKEN}" in r.stdout and "username=x-bitbucket-api-token-auth" in r.stdout
     assert "WORKERTOKEN" not in r.stdout
+
+
+def test_push_url_names_the_repo_for_gh(tmp_path):
+    env = sandboxgit.git_env(cred(), "Octo Cat", "ada@x.io", str(tmp_path / "t"), "https://github.com/o/r.git")
+    assert env["GH_REPO"] == "o/r" and "BKT_REPO" not in env
+
+
+def test_push_url_names_the_repo_for_bkt(tmp_path):
+    bb = RunCred("bitbucket", TOKEN, "bb", "Bee", "x-bitbucket-api-token-auth", "ada@atlassian.io")
+    env = sandboxgit.git_env(bb, "Bee", "ada@x.io", str(tmp_path / "t"), "https://bitbucket.org/ws/r.git")
+    assert env["BKT_WORKSPACE"] == "ws" and env["BKT_REPO"] == "r" and "GH_REPO" not in env
+
+
+def test_no_push_url_no_repo_vars(tmp_path):
+    env = sandboxgit.git_env(cred(), "Octo Cat", "ada@x.io", str(tmp_path / "t"))
+    assert not {"GH_REPO", "BKT_WORKSPACE", "BKT_REPO"} & set(env)
+    pairs = {env[f"GIT_CONFIG_KEY_{i}"] for i in range(int(env["GIT_CONFIG_COUNT"]))}
+    assert "remote.origin.pushurl" not in pairs

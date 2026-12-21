@@ -351,8 +351,12 @@ def git_identity(deps: Deps, task):
         if for_ is not None and for_("/x") == "/x":  # no container (ProcessRunner): read the host file
             token_path = os.path.join(d, "git-token")
     name = (cred.name or cred.login) if cred is not None else ""
+    # Connected runs push to the hosted repo (the checkout's origin is the read-only cache) and
+    # gh/bkt are told which repo they work on; committer stays the factory (spec: commit identity).
     env = sandboxgit.git_env(cred, name or handle, _commit_email(cred, email),
-                             token_path)
+                             token_path, hostapi.push_url(task.repo) if cred is not None else None)
+    if cred is not None:
+        env.update({k: _GIT_ENV[k] for k in ("GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL")})
     return cred, env, host
 
 
@@ -440,15 +444,22 @@ def _run_task(task, deps: Deps, run_dir: str, box: dict | None = None):
         shutil.rmtree(_token_dir(deps, task.id), ignore_errors=True)
 
 
-def _owns_pushed_branch(cache, run_dir: str, branch: str) -> bool:
-    """True when origin already holds `branch` at a commit the run's checkout contains (the agent
-    pushed it itself): the hand back then keeps the name and fast-forwards instead of renaming."""
+def _is_ancestor(repo: str, a: str, b: str) -> bool:
+    return subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", a, b],
+                          capture_output=True, timeout=60).returncode == 0
+
+
+def _owns_pushed_branch(cache, run_dir: str, branch: str, before: str | None, base: str) -> bool:
+    """True when the agent pushed `branch` itself during this run: origin now holds it at a commit the
+    run's checkout contains, and it was absent before the run (`before` == "") or moved during the run
+    to a commit past the run's `base`. A branch already there and unchanged (or `before` unknown,
+    None) is someone else's: the hand back renames instead of advancing it."""
     tip = cache.tip(branch)
-    if not tip:
+    if not tip or before is None or tip == before or not _is_ancestor(run_dir, tip, "HEAD"):
         return False
-    p = subprocess.run(["git", "-C", run_dir, "merge-base", "--is-ancestor", tip, "HEAD"],
-                       capture_output=True, timeout=60)
-    return p.returncode == 0
+    if before == "":
+        return True
+    return bool(base) and tip != base and _is_ancestor(cache.path, base, tip)
 
 
 def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: list[str]):
@@ -537,6 +548,15 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
             sb.sh([*deps.cli, "session", "create", "--slug", names.slug(task.name),
                    "--base", start, "--branch-name", "superlite"])
 
+        before: str | None = None  # origin's session branch before the agent starts ("" = absent)
+        if cred is not None and not pushed_gate:
+            try:
+                with cache.lock():
+                    if resuming:
+                        cache.fetch()
+                    before = cache.tip("superlite/sessions/" + names.slug(task.name))
+            except Exception:  # noqa: BLE001 - unknown: the branch is never adopted
+                before = None
         if _cancelled(task, deps):
             return _gone(task, deps)
         cap = Capture(task.id, eng.add_live_event, secrets, deps.clock)
@@ -617,13 +637,18 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
         push_env = None
         if cred is not None:
             from slcloud import sandboxgit
+            from slcloud import hostapi
+            # the HTTPS push URL: an SSH repo's cache origin would push with the worker's SSH key
             push_env = sandboxgit.git_env(
                 cred, cred.name or cred.login, cred.email or "",
-                os.path.join(_token_dir(deps, task.id), "git-token"))
+                os.path.join(_token_dir(deps, task.id), "git-token"), hostapi.push_url(task.repo))
             try:  # best effort: an unreachable origin falls through to the bundle hand back
                 with cache.lock():
                     cache.fetch()  # the agent may have pushed the branch itself
-                if _owns_pushed_branch(cache, run_dir, "superlite/sessions/" + names.slug(task.name)):
+                base = files._git(cache, ["rev-parse", "--verify", "-q", files.artifact_base_ref(task.id)],
+                                  check=False).stdout.strip()
+                if not pushed_gate and _owns_pushed_branch(
+                        cache, run_dir, "superlite/sessions/" + names.slug(task.name), before, base):
                     own = own | {task.name}
             except Exception as exc:  # noqa: BLE001
                 log(f"could not check for an agent-pushed branch: {type(exc).__name__}")

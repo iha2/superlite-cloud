@@ -323,3 +323,115 @@ def test_bitbucket_token_in_secrets(gh, monkeypatch):
     r = worker.run_task(t, gh.deps)
     assert r.status == "failed" and BB_TOKEN not in r.error and "denied" in r.error
     assert not os.path.exists(tokdir(gh, t))
+
+
+@pytest.mark.parametrize("url,want", [
+    ("https://github.com/acme/web", "https://github.com/acme/web.git"),
+    ("https://github.com/acme/web.git", "https://github.com/acme/web.git"),
+    ("git@github.com:acme/web.git", "https://github.com/acme/web.git"),
+    ("ssh://git@github.com/acme/web", "https://github.com/acme/web.git"),
+    ("acme/web", "https://github.com/acme/web.git"),
+    ("git@bitbucket.org:ws/r.git", "https://bitbucket.org/ws/r.git"),
+    ("https://bitbucket.org/ws/r/", "https://bitbucket.org/ws/r.git"),
+    ("https://gitlab.com/acme/web", None),
+    ("https://github.com/acme/web/extra", None),
+    ("https://github.com/acme/..", None),
+])
+def test_push_url_normalized(url, want):
+    assert hostapi.push_url(url) == want
+
+
+def agent_job(env):
+    return [j for j in env.spy.jobs if j.command[0] == "claude"][0]
+
+
+def test_connected_sandbox_pushes_to_host_and_names_repo(gh):
+    connect(gh)
+    t = submit(gh, "Fix the login redirect")
+    assert worker.run_task(t, gh.deps).status == "done"
+    job = agent_job(gh)
+    assert cfg(job)["remote.origin.pushurl"] == "https://github.com/acme/web.git"
+    assert job.env["GH_REPO"] == "acme/web"
+    from types import SimpleNamespace
+    assert cfg(SimpleNamespace(env=gh.hb_env))["remote.origin.pushurl"] == "https://github.com/acme/web.git"
+
+
+def test_unconnected_sandbox_has_no_push_url_or_repo_vars(gh):
+    t = submit(gh, "Fix the login redirect")
+    assert worker.run_task(t, gh.deps).status == "done"
+    job = agent_job(gh)
+    assert "remote.origin.pushurl" not in cfg(job)
+    assert not {"GH_REPO", "BKT_WORKSPACE", "BKT_REPO"} & set(job.env)
+    assert "GIT_COMMITTER_NAME" not in job.env and gh.hb_env is None
+
+
+def test_bitbucket_sandbox_names_workspace_and_repo(gh):
+    bb_connect(gh)
+    t = submit(gh, "Fix the login redirect")
+    t.repo = "git@bitbucket.org:acme/web.git"
+    cred, e, host = worker.git_identity(gh.deps, t)
+    n = int(e["GIT_CONFIG_COUNT"])
+    c = {e[f"GIT_CONFIG_KEY_{i}"]: e[f"GIT_CONFIG_VALUE_{i}"] for i in range(n)}
+    assert c["remote.origin.pushurl"] == "https://bitbucket.org/acme/web.git"
+    assert e["BKT_WORKSPACE"] == "acme" and e["BKT_REPO"] == "web" and "GH_REPO" not in e
+    import shutil
+    shutil.rmtree(tokdir(gh, t), ignore_errors=True)
+
+
+def sha(repo, ref):
+    return subprocess.run(["git", "-C", repo, "rev-parse", ref], capture_output=True, text=True,
+                          check=True).stdout.strip()
+
+
+def test_preexisting_branch_at_base_is_not_adopted(gh):
+    connect(gh)
+    main = sha(gh.origin, "main")
+    subprocess.run(["git", "-C", gh.origin, "update-ref", "refs/heads/superlite/sessions/login-fix", main],
+                   check=True)
+    t = submit(gh, "Fix the login redirect")
+    r = worker.run_task(t, gh.deps)
+    assert r.status == "done", r.error
+    assert r.result["branch"] != "superlite/sessions/login-fix"
+    assert [e for e in gh.eng.events(t.id) if e["kind"] == "rename"]
+    assert sha(gh.origin, "superlite/sessions/login-fix") == main
+
+
+def test_preexisting_branch_the_agent_advanced_is_adopted(gh):
+    connect(gh)
+    main = sha(gh.origin, "main")
+    subprocess.run(["git", "-C", gh.origin, "update-ref", "refs/heads/superlite/sessions/login-fix", main],
+                   check=True)
+
+    def agent_pushes(job):
+        e = {**os.environ, **job.env}
+        (open(os.path.join(job.workdir, "b.txt"), "w")).write("b\n")
+        subprocess.run(["git", "-C", job.workdir, "add", "b.txt"], check=True, env=e)
+        subprocess.run(["git", "-C", job.workdir, "commit", "-qm", "agent"], check=True, env=e)
+        subprocess.run(["git", "-C", job.workdir, "push", "-q", gh.origin,
+                        "HEAD:refs/heads/superlite/sessions/login-fix"], check=True, capture_output=True)
+
+    gh.spy.on_agent = agent_pushes
+    t = submit(gh, "Fix the login redirect")
+    r = worker.run_task(t, gh.deps)
+    assert r.status == "done", r.error
+    assert r.result["branch"] == "superlite/sessions/login-fix"
+    assert not [e for e in gh.eng.events(t.id) if e["kind"] == "rename"]
+
+
+def test_agent_commit_in_sandbox_has_factory_committer(gh):
+    connect(gh)
+
+    def agent_commits(job):
+        e = {**os.environ, **job.env}
+        (open(os.path.join(job.workdir, "b.txt"), "w")).write("b\n")
+        subprocess.run(["git", "-C", job.workdir, "add", "b.txt"], check=True, env=e)
+        subprocess.run(["git", "-C", job.workdir, "commit", "-qm", "agent commit"], check=True, env=e)
+
+    gh.spy.on_agent = agent_commits
+    t = submit(gh, "Fix the login redirect")
+    r = worker.run_task(t, gh.deps)
+    assert r.status == "done", r.error
+    out = subprocess.run(["git", "-C", gh.origin, "log", "--format=%s|%an <%ae>|%cn <%ce>", r.result["branch"]],
+                         capture_output=True, text=True, check=True).stdout
+    line = [ln for ln in out.splitlines() if ln.startswith("agent commit|")][0]
+    assert line == "agent commit|Octo Cat <chris@example.com>|superlite <superlite@localhost>"

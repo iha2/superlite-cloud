@@ -31,7 +31,7 @@ class FakeBitbucket:
 @pytest.fixture
 def e2e(env, tmp_path, monkeypatch):  # noqa: F811
     rc = tmp_path / "gitconfig"
-    rc.write_text(f'[url "{env.origin}"]\n\tinsteadOf = {REPO}\n[safe]\n\tbareRepository = all\n')
+    rc.write_text(f'[url "{env.origin}"]\n\tinsteadOf = {REPO}\n\tinsteadOf = {REPO}.git\n[safe]\n\tbareRepository = all\n')
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(rc))
     local = repocache._git
 
