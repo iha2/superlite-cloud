@@ -4,6 +4,8 @@ and hands the branch back through the shared repo cache."""
 from __future__ import annotations
 
 import dataclasses
+import errno
+import fcntl
 import inspect
 import logging
 import os
@@ -12,6 +14,7 @@ import shutil
 import subprocess
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
@@ -510,6 +513,197 @@ def starter_env(deps: Deps, task) -> dict[str, str]:
             "SL_STARTER": f"{rows[0]['handle']} {rows[0]['email']}"}
 
 
+GIT_TOKEN_DIR = "/run/slcloud-git"
+GIT_TOKEN_PATH = GIT_TOKEN_DIR + "/git-token"
+
+
+def _token_dir(deps: Deps, task_id: str) -> str:
+    """The task's dir; every attempt of the task writes its token in its own subdir (_attempt_dir)."""
+    return os.path.join(deps.settings.data_dir, "gitcreds", task_id)
+
+
+def _attempt_dir(deps: Deps, task_id: str) -> str:
+    """A fresh <data_dir>/gitcreds/<task_id>/<attempt-id> (0700): attempts of one task never share
+    a dir, so one attempt's cleanup cannot delete the token of the next (claimed after a pause)."""
+    d = os.path.join(_token_dir(deps, task_id), uuid.uuid4().hex)
+    for _ in range(5):  # a sweep or another attempt may rmdir the empty task dir in between
+        try:
+            os.makedirs(d, mode=0o700)
+            break
+        except FileNotFoundError:
+            continue
+    else:
+        os.makedirs(d, mode=0o700)
+    os.chmod(d, 0o700)
+    return d
+
+
+# Each attempt holds an exclusive flock on <attempt dir>/lock while the dir is in use; the sweep
+# deletes only dirs whose lock it can take. flock assumes every worker sharing data_dir runs on one
+# host kernel (true for compose: one bind mount); it does not work across hosts on a network share.
+_TOKEN_LOCK = "lock"
+_LOCKLESS_AGE = 600  # the sweep never touches a dir younger than this (lock file or not)
+
+
+def _lock_attempt(d: str) -> int:
+    """Create and flock <d>/lock. A sweep may delete the dir between the create and the flock; the
+    lock then sits on an unlinked file, so it is checked against the path: FileNotFoundError when
+    the locked file is no longer <d>/lock."""
+    path = os.path.join(d, _TOKEN_LOCK)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        held, now = os.fstat(fd), os.stat(path)
+        if (held.st_ino, held.st_dev) != (now.st_ino, now.st_dev):
+            raise FileNotFoundError(errno.ENOENT, "attempt lock replaced", path)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _locked_attempt(deps: Deps, task_id: str) -> tuple[str, int]:
+    """A fresh attempt dir and the fd of its held lock; a dir swept before its lock was verified is
+    abandoned for a new one (bounded retries)."""
+    for i in range(5):
+        d = _attempt_dir(deps, task_id)
+        try:
+            return d, _lock_attempt(d)
+        except FileNotFoundError:
+            if i == 4:
+                raise
+    raise AssertionError("unreachable")
+
+
+def _remove_attempt(d: str, fd: int | None) -> None:
+    """Delete the attempt dir (while still holding its lock), then the task dir if now empty."""
+    try:
+        shutil.rmtree(d, ignore_errors=True)
+    finally:
+        if fd is not None:
+            os.close(fd)
+    try:
+        os.rmdir(os.path.dirname(d))
+    except OSError:  # another attempt's dir is there, or it is gone already
+        pass
+
+
+def _commit_email(cred, member_email: str) -> str:
+    """Every host: the member's current cloud email (spec: commit email), so a later email change
+    applies; the credential's saved email is only a fallback when the member has none."""
+    return member_email or (cred.email if cred is not None else None) or ""
+
+
+def _reap_token_dirs(deps: Deps) -> None:
+    """Remove attempt dirs left by a worker killed mid-run (OOM, SIGKILL never reaches _run_task's
+    finally). A live attempt holds its dir's flock, so a dir whose lock this sweep can take is
+    abandoned and deleted under the lock; a held lock means live (any worker): skip. No DB snapshot,
+    so a task claimed between listing and deleting cannot lose its token."""
+    root = os.path.join(deps.settings.data_dir, "gitcreds")
+    try:
+        tasks = os.listdir(root)
+    except OSError:
+        return
+    now = time.time()
+    for name in tasks:
+        tdir = os.path.join(root, name)
+        try:
+            entries = os.listdir(tdir)
+        except OSError:
+            continue
+        for e in entries:
+            d = os.path.join(tdir, e)
+            try:
+                if not os.path.isdir(d) or os.path.islink(d):  # a token file of the old layout
+                    if now - os.lstat(d).st_mtime > _LOCKLESS_AGE:
+                        os.remove(d)
+                    continue
+                if now - os.stat(d).st_mtime <= _LOCKLESS_AGE:
+                    continue  # young: maybe an attempt between creating its lock and taking it
+                try:
+                    fd = os.open(os.path.join(d, _TOKEN_LOCK), os.O_RDWR)
+                except FileNotFoundError:
+                    shutil.rmtree(d, ignore_errors=True)
+                    continue
+                try:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except OSError as exc:
+                        if exc.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
+                            continue  # live attempt
+                        raise
+                    shutil.rmtree(d, ignore_errors=True)
+                finally:
+                    os.close(fd)
+            except OSError:  # gone meanwhile, or unreadable: retry on the next sweep
+                continue
+        try:
+            os.rmdir(tdir)
+        except OSError:
+            pass
+
+
+_HOST_NAMES = {"github": "GitHub", "bitbucket": "Bitbucket"}
+
+
+def _cred_unusable(deps: Deps, task, handle: str, host: str, exc: BaseException, cred) -> None:
+    """Feed notice for a credential the run cannot use; never carries token material."""
+    if isinstance(exc, OSError):
+        why = f"{type(exc).__name__}: {exc.strerror or 'error'}"
+    else:
+        why = str(exc) or type(exc).__name__
+    why = mask(why, [cred.token] if cred is not None and cred.token else [])
+    name = _HOST_NAMES.get(host, host)
+    try:
+        deps.engine.add_live_event(task.id, "notice", {
+            "text": f"Could not use {handle}'s {name} credential ({why[:120]}): using worker credentials."})
+    except Exception:  # noqa: BLE001 - the notice must not fail the run
+        _log.warning("Unable to record the credential notice", exc_info=True)
+
+
+def git_identity(deps: Deps, task, token_dir: str | None = None):
+    """(cred, sandbox git env, host) for one run: the starter's git identity, and their sealed
+    credential for the repo's host when they have one. A credential's token is written to
+    <token_dir>/git-token (file 0400), token_dir being the attempt's dir (a fresh one when not
+    given); the caller removes it."""
+    from slcloud import hostapi, sandboxgit
+    from slcloud.githosts import GitCreds
+    rows = deps.engine.store.query(
+        "SELECT m.id, m.handle, COALESCE(m.email, CASE WHEN m.removed=1 THEN m.removed_email END) AS email "
+        "FROM tasks t JOIN members m ON m.id=COALESCE(t.started_by, t.owner) WHERE t.id=?", (task.id,))
+    member, handle, email = (rows[0]["id"], rows[0]["handle"], rows[0]["email"]) if rows else ("", "", "")
+    host = hostapi.host_for_repo(task.repo)
+    cred, token_path = None, None
+    try:  # C6: an unusable credential (undecryptable, token file not writable) runs unconnected
+        if host and member:
+            creds = getattr(deps, "gitcreds", None) or GitCreds(deps.engine.store, deps.vault, None)
+            cred = creds.for_run(member, host)
+        if cred is not None:
+            if token_dir == "":  # the attempt's credential dir could not be prepared
+                raise OSError("credential dir unavailable")
+            d = token_dir or _attempt_dir(deps, task.id)
+            sandboxgit.write_token_file(d, cred.token)
+            token_path = GIT_TOKEN_PATH
+            for_ = getattr(deps.runner, "workdir_for", None)
+            if for_ is not None and for_("/x") == "/x":  # no container (ProcessRunner): read the host file
+                token_path = os.path.join(d, "git-token")
+    except (Rejected, OSError) as exc:
+        _cred_unusable(deps, task, handle, host, exc, cred)
+        cred, token_path = None, None
+    name = (cred.name or cred.login) if cred is not None else ""
+    # Connected runs push to the hosted repo (the checkout's origin is the read-only cache) and
+    # gh/bkt are told which repo they work on; committer stays the factory (spec: commit identity).
+    env = sandboxgit.git_env(cred, name or handle, _commit_email(cred, email),
+                             token_path, hostapi.push_url(task.repo) if cred is not None else None)
+    if cred is not None:
+        env.update({k: _GIT_ENV[k] for k in ("GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL")})
+        try:  # pin the author too, so an inherited GIT_AUTHOR_* can't override user.name/email
+            env.update(gitops.author_env(name or handle, _commit_email(cred, email)))
+        except Rejected:  # an odd profile name keeps the user.name/user.email config only
+            pass
+    return cred, env, host
+
+
 def _resolve_key(deps: Deps, task, provider: str) -> str | None:
     try:
         from slcloud import keys
@@ -604,8 +798,81 @@ def _pump_nudges(task, deps: Deps, driver, stop: threading.Event, secrets: list[
 
 
 def _run_task(task, deps: Deps, run_dir: str, box: dict | None = None):
-    eng, st = deps.engine, deps.settings
     secrets: list[str] = []
+    tokdir, fd = None, None
+    out = None
+    try:
+        try:
+            tokdir, fd = _locked_attempt(deps, task.id)  # this attempt's own dir, locked before any token
+        except OSError:
+            # C6: no credential dir must not fail a run; "" makes git_identity run it unconnected
+            tokdir, fd = "", None
+        out = _run_task_inner(task, deps, run_dir, box, secrets, tokdir)
+        return out
+    finally:
+        if tokdir:
+            _remove_attempt(tokdir, fd)
+        if getattr(out, "status", None) != "waiting":  # the task's last attempt: drop its state
+            _drop_branch_before(deps, task.id)
+
+
+# The session branch's tip on origin before the task's first attempt started, kept for every attempt
+# of the task (a pause/resume must not re-record it: a branch the agent pushed in attempt 1 would look
+# pre-existing). Worker-only: under data_dir, never in the run_dir checkout the sandbox can write.
+def _branch_before_path(deps: Deps, task_id: str) -> str:
+    return os.path.join(deps.settings.data_dir, "gitstate", task_id, "branch-before")
+
+
+def _load_branch_before(deps: Deps, task_id: str) -> str | None:
+    """The recorded pre-run tip ("" = absent), or None when nothing was recorded (unknown)."""
+    try:
+        with open(_branch_before_path(deps, task_id)) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def _record_branch_before(deps: Deps, task_id: str, value: str) -> None:
+    """Write the pre-run tip atomically, only if no attempt of the task recorded one yet."""
+    path = _branch_before_path(deps, task_id)
+    d = os.path.dirname(path)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    os.chmod(d, 0o700)
+    tmp = f"{path}.{uuid.uuid4().hex}"
+    with open(tmp, "w") as f:
+        f.write(value)
+    try:
+        os.link(tmp, path)  # fails if present: the first attempt's record wins
+    except FileExistsError:
+        pass
+    finally:
+        os.unlink(tmp)
+
+
+def _drop_branch_before(deps: Deps, task_id: str) -> None:
+    shutil.rmtree(os.path.dirname(_branch_before_path(deps, task_id)), ignore_errors=True)
+
+
+def _is_ancestor(repo: str, a: str, b: str) -> bool:
+    return subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", a, b],
+                          capture_output=True, timeout=60).returncode == 0
+
+
+def _owns_pushed_branch(cache, run_dir: str, branch: str, before: str | None, base: str) -> bool:
+    """True when the agent pushed `branch` itself during this run: origin now holds it at a commit the
+    run's checkout contains, and it was absent before the run (`before` == "") or moved during the run
+    to a commit past the run's `base`. A branch already there and unchanged (or `before` unknown,
+    None) is someone else's: the hand back renames instead of advancing it."""
+    tip = cache.tip(branch)
+    if not tip or before is None or tip == before or not _is_ancestor(run_dir, tip, "HEAD"):
+        return False
+    if before == "":
+        return True
+    return bool(base) and tip != base and _is_ancestor(cache.path, base, tip)
+
+
+def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: list[str], tokdir: str):
+    eng, st = deps.engine, deps.settings
     box = box if box is not None else {}
     try:
         try:
@@ -620,16 +887,26 @@ def _run_task(task, deps: Deps, run_dir: str, box: dict | None = None):
                 return _fail(task, deps, f"no key for {adapter.provider}")
             except ImportError:
                 return _fail(task, deps, f"no {adapter.provider} key")
-        secrets = [key]
+        secrets.append(key)
         try:
             _check_repo(deps, task)  # every attempt, resume included: before any fetch or push
         except Rejected as e:
             return _fail(task, deps, str(e))
         cache = repocache.cache_for(st.data_dir, task.ws, task.repo)
+        cred, gitenv, host = git_identity(deps, task, tokdir)
+        if cred is not None:  # the hand-back commit is authored by the host profile name
+            secrets.append(cred.token)
+            nm, em = cred.name or cred.login or who["GIT_AUTHOR_NAME"], _commit_email(cred, who["GIT_AUTHOR_EMAIL"])
+            try:
+                who = {**who, **gitops.author_env(nm, em)}
+            except Rejected:  # an odd profile name must not fail the run: keep the starter's identity
+                pass
         penv = ({"SLCLOUD_PREVIEW_URL": previews.url_template(st).replace("{id}", task.id.removeprefix("t_"))}
                 if getattr(st, "public_url", None) else {})
         sb = _Sandbox(task, deps, run_dir, cache, {
-            **adapter.env, adapter.key_env_for(key): key, **penv})
+            **adapter.env, **gitenv, adapter.key_env_for(key): key, **penv})
+        if cred is not None:
+            sb.mounts.append(Mount(tokdir, GIT_TOKEN_DIR, True))
         box["sandbox"] = sb
         if not task.base or task.base.startswith("-") or any(c.isspace() or ord(c) < 32 for c in task.base):
             return _fail(task, deps, "invalid base")  # never let a base act as a git option
@@ -707,6 +984,17 @@ def _run_task(task, deps: Deps, run_dir: str, box: dict | None = None):
             if rebuild:
                 prompt = reopen.brief(task, eng.events(task.id), task.answer or "", plans)
 
+        # origin's session branch before the task's first attempt ("" = absent, None = unknown):
+        # recorded once per task, so a resumed attempt sees a branch the agent pushed before the pause
+        # as its own; a resumed attempt with no record stays unknown (never adopted)
+        before: str | None = _load_branch_before(deps, task.id)
+        if before is None and not resuming and cred is not None:
+            try:
+                with cache.lock():
+                    before = cache.tip("superlite/sessions/" + names.slug(task.name))
+                _record_branch_before(deps, task.id, before)
+            except Exception:  # noqa: BLE001 - unknown: the branch is never adopted
+                before = None
         if _cancelled(task, deps):
             return _gone(task, deps)
         cap = Capture(task.id, eng.add_live_event, secrets, deps.clock)
@@ -794,18 +1082,65 @@ def _run_task(task, deps: Deps, run_dir: str, box: dict | None = None):
 
         if _cancelled(task, deps):
             return _gone(task, deps)
-        hb = gitops.safe_hand_back(cache, run_dir, task.name, task.id,
-                                   {task.name} if pushed_gate else set(), rename, commit, log,
+        own = {task.name} if pushed_gate else set()
+        push_env = None
+        if cred is not None:
+            from slcloud import sandboxgit
+            from slcloud import hostapi
+            # the HTTPS push URL: an SSH repo's cache origin would push with the worker's SSH key
+            push_env = sandboxgit.git_env(
+                cred, cred.name or cred.login, cred.email or "",
+                os.path.join(tokdir, "git-token"), hostapi.push_url(task.repo))
+            try:  # best effort: an unreachable origin falls through to the bundle hand back
+                with cache.lock():
+                    cache.fetch()  # the agent may have pushed the branch itself
+                base = files._git(cache, ["rev-parse", "--verify", "-q", files.artifact_base_ref(task.id)],
+                                  check=False).stdout.strip()
+                if not pushed_gate and _owns_pushed_branch(
+                        cache, run_dir, "superlite/sessions/" + names.slug(task.name), before, base):
+                    own = own | {task.name}
+            except Exception as exc:  # noqa: BLE001
+                log(f"could not check for an agent-pushed branch: {type(exc).__name__}")
+        notes: list[str] = []
+        member_failed: list[str] = []  # set when the member push was refused (worker retry followed)
+        hb = gitops.safe_hand_back(cache, run_dir, task.name, task.id, own, rename, commit,
+                                   lambda m: (notes.append(m), log(m))[1],
                                    os.path.join(st.data_dir, "bundles"),
-                                   live=lambda: eng.live_names(task.id))
+                                   live=lambda: eng.live_names(task.id), git_env=push_env,
+                                   **({"member_push_failed": member_failed.append} if push_env else {}))
         eng.add_live_event(task.id, "handback", {"text": f"handed back on {hb.branch}"})
         eng.add_live_event(task.id, "result", {"text": final})
         result = {k: mask(v, secrets) if isinstance(v, str) else v
                   for k, v in dataclasses.asdict(hb).items()}
         _keep_final(task, deps, cache, hb, box)
+        for kind, data in _hand_off(task, deps, cred, host, hb, notes, secrets, member_failed):
+            eng.add_live_event(task.id, kind, data)
+            if kind == "pr" and data.get("url"):
+                result["pr_url"] = data["url"]
         return eng.transition(task.id, "done", result=result)
     except Exception as exc:  # noqa: BLE001 - any failure fails the task, masked
         return _fail(task, deps, f"{type(exc).__name__}: {exc}", secrets)
+
+
+def _hand_off(task, deps: Deps, cred, host, hb, notes: list[str], secrets: list[str],
+              member_failed: list[str] | None = None):
+    """The PR (or the fallback notice) for a finished run; never fails the run."""
+    try:
+        from slcloud import hostapi, pullrequest
+        http = getattr(deps, "githost_http", hostapi.urllib_http)
+        starter = deps.engine.store.query(
+            "SELECT COALESCE(started_by, owner) AS m FROM tasks WHERE id=?", (task.id,))
+        handle = _handle(deps, starter[0]["m"]) if starter else ""
+        if member_failed:  # member push refused; hb.pushed says whether the worker retry landed
+            out = pullrequest.hand_off(cred, host, handle, task.repo, hb.branch, task.base, False,
+                                       member_failed[-1], http, worker_pushed=hb.pushed)
+        else:
+            out = pullrequest.hand_off(cred, host, handle, task.repo, hb.branch, task.base, hb.pushed,
+                                       notes[-1] if notes and not hb.pushed else "", http)
+        return [(k, {key: mask(v, secrets) if isinstance(v, str) else v for key, v in d.items()})
+                for k, d in out]
+    except Exception as exc:  # noqa: BLE001 - a PR problem must not fail a handed-back run
+        return [("notice", {"text": mask(f"pull request skipped: {type(exc).__name__}", secrets)})]
 
 
 def _cleanup(deps: Deps) -> None:
@@ -907,6 +1242,7 @@ def loop_once(deps: Deps) -> bool:
             files.sweep_bundle_build_refs(deps.settings.data_dir)
         except Exception:  # noqa: BLE001 - retry abandoned builds on the next sweep
             _log.warning("Unable to sweep abandoned bundle refs", exc_info=True)
+        _reap_token_dirs(deps)
         try:
             _expire_retained(deps)
         except Exception:  # noqa: BLE001 - housekeeping only

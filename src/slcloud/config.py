@@ -18,6 +18,8 @@ class Settings:
     gvisor: bool = False
     web_url: str = "http://web:3000"
     internal_url: str = "http://server:8787"
+    github_client_id: str | None = None
+    github_client_secret: str | None = None
     retain_hours: int = 12
     run_idle_minutes: float = 60  # fail an agent run after this long with no output line; 0 = off
     run_max_hours: float = 0  # optional wall-clock cap on one agent attempt; 0 = no cap
@@ -66,6 +68,8 @@ def load_settings(env: dict[str, str]) -> Settings:
         gvisor=env.get("SLCLOUD_GVISOR", "") in ("1", "true", "yes"),
         web_url=env.get("SLCLOUD_WEB_URL") or "http://web:3000",
         internal_url=env.get("SLCLOUD_INTERNAL_URL") or "http://server:8787",
+        github_client_id=env.get("SLCLOUD_GITHUB_CLIENT_ID") or None,
+        github_client_secret=env.get("SLCLOUD_GITHUB_CLIENT_SECRET") or None,
         retain_hours=retain,
         run_idle_minutes=_limit(env, "SLCLOUD_RUN_IDLE_MINUTES", 60),
         run_max_hours=_limit(env, "SLCLOUD_RUN_MAX_HOURS", 0),

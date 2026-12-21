@@ -1,0 +1,400 @@
+{
+ "projection_note": "projection: fixed forecast saved at lint 2026-12-21T10:05:24 (plan edited since)",
+ "headline": {
+  "wall_min": {
+   "projected": 14.231,
+   "actual": 33.163
+  },
+  "cost_usd_agents": {
+   "projected": 0.560797,
+   "actual": 1.40776
+  },
+  "task_min": {
+   "projected": 76.129,
+   "actual": 81.648
+  },
+  "agents": {
+   "projected": 10,
+   "actual": 13
+  }
+ },
+ "feature": {
+  "topic": "git-host-credentials",
+  "status": "approved",
+  "run_id": "20261221-022252-git-host-credentials",
+  "sandbox": ".superlite/sandboxes/git-host-credentials/git-host-credentials",
+  "prototype": {
+   "wall_min": {
+    "projected": 14.345,
+    "actual": 32.668
+   },
+   "cost_usd": {
+    "projected": 1.325251,
+    "actual": 3.116265
+   }
+  },
+  "integration": {
+   "wall_min": {
+    "projected": 14.231,
+    "actual": 33.163
+   },
+   "cost_usd": {
+    "projected": 0.560797,
+    "actual": 1.40776
+   }
+  },
+  "prototype_tasks": 13,
+  "share_pct": 221.4,
+  "cap_pct": 25
+ },
+ "cost_split": {
+  "agents_usd": 1.372447,
+  "rework_usd": 0.035313,
+  "coordinator_usd": 19.586893,
+  "total_usd": 20.994653
+ },
+ "concurrency": {
+  "peak": 7,
+  "projected_peak": 9
+ },
+ "critical_path": {
+  "actual": [
+   "T8"
+  ],
+  "projected": [
+   "T4",
+   "T9"
+  ],
+  "projected_min": 14.231
+ },
+ "model_mix": {
+  "haiku": {
+   "tasks": 3,
+   "cost_usd": 0.06468299999999999
+  },
+  "sonnet": {
+   "tasks": 6,
+   "cost_usd": 1.3077640000000001
+  },
+  "unknown": {
+   "tasks": 1,
+   "cost_usd": 0.035313
+  }
+ },
+ "coordinator_cost_by_model": {
+  "opus": 19.586893
+ },
+ "quality": {
+  "tests": {
+   "passed": 749,
+   "failed": 0,
+   "skipped": 5,
+   "seconds": 258.2,
+   "mode": "affected",
+   "failures": [],
+   "skipped_tests": [
+    "tests/test_seam_human.py::tests.test_seam_human",
+    "tests/test_deploy.py::test_caddy_validate",
+    "tests/test_e2e.py::test_docker_e2e",
+    "tests/test_e2e.py::test_docker_start_e2e",
+    "tests/test_live_human.py::test_live_human_orchestrated_run"
+   ],
+   "selected": [
+    "tests/regression/test_bootstrap_migration.py",
+    "tests/regression/test_bundle_download.py",
+    "tests/regression/test_cookie_run_threadpool.py",
+    "tests/regression/test_f_r10_masking_webhooks.py",
+    "tests/regression/test_f_r11_runs_list.py",
+    "tests/regression/test_f_r8_starter_email.py",
+    "tests/regression/test_f_r9_repo_urls.py",
+    "tests/regression/test_final_handle_unique.py",
+    "tests/regression/test_operator_invite_race.py",
+    "tests/regression/test_pr10_r1.py",
+    "tests/regression/test_pr10_r7.py",
+    "tests/regression/test_probe_deep_3.py",
+    "tests/regression/test_repo_verification_security.py",
+    "tests/regression/test_round3_security.py",
+    "tests/regression/test_round4_src.py",
+    "tests/regression/test_round5_a.py",
+    "tests/regression/test_round6_p.py",
+    "tests/regression/test_run_artifact_retention.py",
+    "tests/regression/test_runviews_followup.py",
+    "tests/regression/test_sec_review.py",
+    "tests/regression/test_upgrade_from_main.py",
+    "tests/regression/test_worker_inventory.py",
+    "tests/test_adapters.py",
+    "tests/test_artifact_base_pin.py",
+    "tests/test_backup.py",
+    "tests/test_capture.py",
+    "tests/test_ci_workflow.py",
+    "tests/test_cli.py",
+    "tests/test_cli_gittoken.py",
+    "tests/test_cli_security.py",
+    "tests/test_credit.py",
+    "tests/test_deploy.py",
+    "tests/test_docs_githost.py",
+    "tests/test_driver_usage.py",
+    "tests/test_drivers.py",
+    "tests/test_e2e.py",
+    "tests/test_files.py",
+    "tests/test_githost_bitbucket_e2e.py",
+    "tests/test_githost_e2e.py",
+    "tests/test_githost_routes.py",
+    "tests/test_githosts.py",
+    "tests/test_hostapi.py",
+    "tests/test_live_human.py",
+    "tests/test_packaging.py",
+    "tests/test_packaging_gh.py",
+    "tests/test_plan_sync_e2e.py",
+    "tests/test_pullrequest.py",
+    "tests/test_redact_githost.py",
+    "tests/test_runviews.py",
+    "tests/test_runviews_pr.py",
+    "tests/test_sandboxgit.py",
+    "tests/test_seam_human.py",
+    "tests/test_webapi_githosts.py",
+    "tests/test_worker.py",
+    "tests/test_worker_files.py",
+    "tests/test_worker_githosts.py"
+   ],
+   "reason": "changed,mention,related",
+   "changed_count": 36,
+   "untested": [
+    ".gitignore",
+    "docs/plans/2026-12-21-git-host-bitbucket.md",
+    "web/components/GitHosts.tsx",
+    "web/components/RunFeed.tsx",
+    "web/lib/apiWorkspace.ts"
+   ],
+   "tree": "6c2181e60fd9a1ff",
+   "run_id": "20261221T103825-998124-bb27ab"
+  },
+  "first_time_pass": 0,
+  "first_time_n": 0,
+  "rework_dispatches": 1,
+  "open_incidents": 30
+ },
+ "tasks": [
+  {
+   "task": "T8",
+   "model": "sonnet",
+   "pred_min": 13.847,
+   "actual_min": 31.888,
+   "delta": {
+    "abs": 18.0413,
+    "pct": 130.3
+   },
+   "cost_usd": 0.295314,
+   "first_time_pass": null
+  },
+  {
+   "task": "T1",
+   "model": "sonnet",
+   "pred_min": 7.039,
+   "actual_min": 17.772,
+   "delta": {
+    "abs": 10.7327,
+    "pct": 152.5
+   },
+   "cost_usd": 0.518368,
+   "first_time_pass": null
+  },
+  {
+   "task": "T6",
+   "model": null,
+   "pred_min": 6.776,
+   "actual_min": 0.0,
+   "delta": {
+    "abs": -6.776,
+    "pct": -100.0
+   },
+   "cost_usd": 0.035313,
+   "first_time_pass": null
+  },
+  {
+   "task": "T7",
+   "model": "sonnet",
+   "pred_min": 6.776,
+   "actual_min": 0.802,
+   "delta": {
+    "abs": -5.9743,
+    "pct": -88.2
+   },
+   "cost_usd": 0.053151,
+   "first_time_pass": null
+  },
+  {
+   "task": "T9",
+   "model": "sonnet",
+   "pred_min": 7.154,
+   "actual_min": 1.368,
+   "delta": {
+    "abs": -5.7857,
+    "pct": -80.9
+   },
+   "cost_usd": 0.076279,
+   "first_time_pass": null
+  },
+  {
+   "task": "T3",
+   "model": "haiku",
+   "pred_min": 6.796,
+   "actual_min": 1.27,
+   "delta": {
+    "abs": -5.526,
+    "pct": -81.3
+   },
+   "cost_usd": 0.01057,
+   "first_time_pass": null
+  },
+  {
+   "task": "T4",
+   "model": "sonnet",
+   "pred_min": 7.077,
+   "actual_min": 1.707,
+   "delta": {
+    "abs": -5.3703,
+    "pct": -75.9
+   },
+   "cost_usd": 0.172428,
+   "first_time_pass": null
+  },
+  {
+   "task": "T10",
+   "model": "haiku",
+   "pred_min": 6.816,
+   "actual_min": 3.723,
+   "delta": {
+    "abs": -3.0927,
+    "pct": -45.4
+   },
+   "cost_usd": 0.035848,
+   "first_time_pass": null
+  },
+  {
+   "task": "T2",
+   "model": "sonnet",
+   "pred_min": 7.039,
+   "actual_min": 4.0,
+   "delta": {
+    "abs": -3.039,
+    "pct": -43.2
+   },
+   "cost_usd": 0.192224,
+   "first_time_pass": null
+  },
+  {
+   "task": "T0",
+   "model": "haiku",
+   "pred_min": null,
+   "actual_min": 19.118,
+   "delta": {
+    "abs": null,
+    "pct": null
+   },
+   "cost_usd": 0.018265,
+   "first_time_pass": null
+  }
+ ],
+ "trend": "trend (last 7 runs): first-time pass n/a -> n/a -> n/a -> n/a -> n/a -> n/a -> n/a; findings 0 -> 0 -> 0 -> 3 -> 0 -> 1 -> 0; rework+fixer cost 5% -> 15% -> 8% -> 8% -> 32% -> 14% -> 3%",
+ "lessons": "lessons: 15 cached, 0 proven",
+ "cost_table": {
+  "source": "est",
+  "usd": 1.6045,
+  "tokens": 5444827,
+  "wall_min": 179786556.0302,
+  "rows": [
+   {
+    "agent": "a18380a088306752c",
+    "model": "sonnet",
+    "wall_min": 29964364.7822,
+    "tokens": 0,
+    "usd": 0.0
+   },
+   {
+    "agent": "a3057d7437b257a3c",
+    "model": "haiku",
+    "wall_min": 29964430.1973,
+    "tokens": 1308330,
+    "usd": 0.0358
+   },
+   {
+    "agent": "a33739c4866ca45da",
+    "model": "sonnet",
+    "wall_min": 3.9981,
+    "tokens": 327993,
+    "usd": 0.1922
+   },
+   {
+    "agent": "a438183cf3b747c76",
+    "model": "sonnet",
+    "wall_min": 29964442.4351,
+    "tokens": 1217834,
+    "usd": 0.4254
+   },
+   {
+    "agent": "a4c175b4088b98172",
+    "model": "sonnet",
+    "wall_min": 29964411.3632,
+    "tokens": 0,
+    "usd": 0.0
+   },
+   {
+    "agent": "a4f4a957c9daff160",
+    "model": "sonnet",
+    "wall_min": 29964429.3182,
+    "tokens": 375055,
+    "usd": 0.2256
+   },
+   {
+    "agent": "a554e3d71b0e3c30d",
+    "model": "opus",
+    "wall_min": 0.4138,
+    "tokens": 41001,
+    "usd": 0.1968
+   },
+   {
+    "agent": "a668e360224d83a9c",
+    "model": "haiku",
+    "wall_min": 1.2661,
+    "tokens": 212392,
+    "usd": 0.0106
+   },
+   {
+    "agent": "a810ab095c1052ef9",
+    "model": "sonnet",
+    "wall_min": 3.7015,
+    "tokens": 346610,
+    "usd": 0.1692
+   },
+   {
+    "agent": "aaab95568881b9fea",
+    "model": "haiku",
+    "wall_min": 19.1189,
+    "tokens": 678162,
+    "usd": 0.0183
+   },
+   {
+    "agent": "aad56b47bb4db72c6",
+    "model": "sonnet",
+    "wall_min": 31.8856,
+    "tokens": 901173,
+    "usd": 0.2953
+   },
+   {
+    "agent": "aadb9f4d3642416dc",
+    "model": "sonnet",
+    "wall_min": 0.3563,
+    "tokens": 36277,
+    "usd": 0.0353
+   },
+   {
+    "agent": "af3045a090c256243",
+    "model": "sonnet",
+    "wall_min": 29964417.1939,
+    "tokens": 0,
+    "usd": 0.0
+   }
+  ]
+ }
+}

@@ -32,6 +32,9 @@ TABLES = {
                     "updated_by TEXT, updated_at TEXT)",
     "operators": "operators(member TEXT PRIMARY KEY, granted_by TEXT, at TEXT)",
     "run_usage": "run_usage(id INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT NOT NULL, usage TEXT NOT NULL, at TEXT)",
+    "git_credentials": "git_credentials(member TEXT NOT NULL, host TEXT NOT NULL, ciphertext TEXT NOT NULL, "
+                       "last4 TEXT, login TEXT, name TEXT, email TEXT, source TEXT, expires_at TEXT, set_at TEXT, "
+                       "PRIMARY KEY(member, host))",
     "sandboxes": "sandboxes(task TEXT PRIMARY KEY, container TEXT NOT NULL, started TEXT NOT NULL)",
 }
 

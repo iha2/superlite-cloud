@@ -14,9 +14,35 @@ _TIMEOUT = 600
 _SAFE = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor="]
 
 
+def _merge_git_config(base_env: dict, extra: dict) -> dict:
+    """Overlay `extra` on `base_env`; GIT_CONFIG_COUNT/KEY_n/VALUE_n entries in `extra` are appended after
+    those already in `base_env` (renumbered), not allowed to replace them."""
+    out = dict(base_env)
+    try:
+        n = int(out.get("GIT_CONFIG_COUNT") or 0)
+    except ValueError:
+        n = 0
+    try:
+        m = int(extra.get("GIT_CONFIG_COUNT") or 0)
+    except ValueError:
+        m = 0
+    for k, v in extra.items():
+        if k == "GIT_CONFIG_COUNT" or k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
+            continue
+        out[k] = v
+    if m > 0:
+        for i in range(m):
+            out[f"GIT_CONFIG_KEY_{n + i}"] = extra.get(f"GIT_CONFIG_KEY_{i}", "")
+            out[f"GIT_CONFIG_VALUE_{n + i}"] = extra.get(f"GIT_CONFIG_VALUE_{i}", "")
+        out["GIT_CONFIG_COUNT"] = str(n + m)
+    return out
+
+
 def _git(args: list[str], cwd: str | None = None, check: bool = True, *,
-         protocols: str | None = None) -> subprocess.CompletedProcess:
+         protocols: str | None = None, extra_env: dict | None = None) -> subprocess.CompletedProcess:
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    if extra_env:
+        env = _merge_git_config(env, extra_env)
     if protocols is not None:
         env["GIT_ALLOW_PROTOCOL"] = protocols
     try:
@@ -143,12 +169,12 @@ class RepoCache:
                  check=False)
         return p.stdout.strip() if p.returncode == 0 else ""
 
-    def push(self, ref: str, branch: str, expect: str = "") -> bool:
+    def push(self, ref: str, branch: str, expect: str = "", env: dict | None = None) -> bool:
         """Push `ref` to `branch` only if origin's branch is still `expect` ("" = still absent).
 
         A plain push would advance a branch another client created after the clash check; the
         lease makes that a refusal, so the caller renames and retries. An owned branch (expect
-        is a sha) must also stay a fast-forward.
+        is a sha) must also stay a fast-forward. `env` is merged into this push's environment only.
         """
         try:
             if expect and _git(["-C", self.path, "merge-base", "--is-ancestor", expect, ref],
@@ -156,7 +182,8 @@ class RepoCache:
                 return False
             p = _git(["-C", self.path, *_SAFE, "push",
                       f"--force-with-lease=refs/heads/{branch}:{expect}", "origin",
-                      f"{ref}:refs/heads/{branch}"], check=False, protocols="https:ssh")
+                      f"{ref}:refs/heads/{branch}"], check=False, protocols="https:ssh",
+                     **({"extra_env": env} if env else {}))
         except RuntimeError:  # timed out: origin unreachable, the caller falls back to a bundle
             return False
         return p.returncode == 0

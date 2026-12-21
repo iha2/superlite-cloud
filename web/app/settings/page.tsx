@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { Heading } from "@astryxdesign/core/Heading";
@@ -10,6 +10,7 @@ import { Tab, TabList } from "@astryxdesign/core/TabList";
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { VStack } from "@astryxdesign/core/VStack";
+import { GitHosts } from "@/components/GitHosts";
 import { WithMe } from "@/components/AppShell";
 import { ModelKeys } from "@/components/ModelKeys";
 import { useThemeMode, type Mode } from "@/components/ThemeMode";
@@ -17,7 +18,7 @@ import { Webhooks } from "@/components/Webhooks";
 import { api } from "@/lib/api";
 import type { Me } from "@/lib/types";
 
-type TabId = "appearance" | "account" | "keys" | "webhooks";
+type TabId = "appearance" | "account" | "keys" | "git-hosts" | "webhooks";
 
 function EmailForm({ me, onSaved }: { me: Me; onSaved: (m: Me) => void }) {
   const [email, setEmail] = useState(me.email);
@@ -58,6 +59,15 @@ function SettingsBody({ me: initial }: { me: Me }) {
   const { mode, setMode } = useThemeMode();
   const [tab, setTab] = useState<TabId>("appearance");
   const isAdmin = me.role === "admin";
+  const [params, setParams] = useState<{ connected: string | null; error: string | null }>({
+    connected: null,
+    error: null,
+  });
+  useEffect(() => {
+    const q = new URLSearchParams(window.location.search);
+    if (q.get("tab") === "git-hosts") setTab("git-hosts");
+    setParams({ connected: q.get("connected"), error: q.get("error") });
+  }, []);
   const rows: [string, string][] = [
     ["Handle", me.handle],
     ["Role", me.role],
@@ -70,6 +80,7 @@ function SettingsBody({ me: initial }: { me: Me }) {
         <Tab value="appearance" label="Appearance" panelId="panel-appearance" />
         <Tab value="account" label="Account" panelId="panel-account" />
         <Tab value="keys" label="Model keys" panelId="panel-keys" />
+        <Tab value="git-hosts" label="Git hosts" panelId="panel-git-hosts" />
         {isAdmin && <Tab value="webhooks" label="Webhooks" panelId="panel-webhooks" />}
       </TabList>
       {tab === "appearance" && (
@@ -105,6 +116,11 @@ function SettingsBody({ me: initial }: { me: Me }) {
       {tab === "keys" && (
         <VStack id="panel-keys" role="tabpanel">
           <ModelKeys isAdmin={isAdmin} />
+        </VStack>
+      )}
+      {tab === "git-hosts" && (
+        <VStack id="panel-git-hosts" role="tabpanel">
+          <GitHosts connected={params.connected} error={params.error} />
         </VStack>
       )}
       {tab === "webhooks" && isAdmin && (

@@ -233,6 +233,7 @@ def remove(store: Store, member_id: str, by: str) -> None:
             db.execute("DELETE FROM tokens WHERE member=?", (member_id,))
             db.execute("DELETE FROM web_sessions WHERE member=?", (member_id,))
             db.execute("DELETE FROM invites WHERE member=?", (member_id,))
+            db.execute("DELETE FROM git_credentials WHERE member=?", (member_id,))  # GitCreds.delete_all, same txn
             if _has_col(store, "run_shares", "member"):
                 db.execute("DELETE FROM run_shares WHERE member=?", (member_id,))
             # email=NULL frees the UNIQUE address for a re-invite; the handle stays, so history still names them.
