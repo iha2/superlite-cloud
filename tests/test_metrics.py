@@ -80,3 +80,21 @@ def test_set_price_rejects(env, model, i, o):
     with pytest.raises(metrics.BadRequest):
         metrics.set_price(st, model, i, o, "op")
     assert metrics.list_prices(st) == []
+
+
+@pytest.mark.parametrize("usage,source", [
+    ({"model": "x", "input_tokens": 10, "output_tokens": 1, "cost_usd": 0.05}, "reported"),
+    ({"model": "gpt-5", "input_tokens": 1000, "output_tokens": 200}, "price")])
+def test_saved_last_attempt_keeps_its_cost_source(env, usage, source):
+    """The worker saves the last attempt with the terminal transition and passes None: no empty
+    stand-in attempt may turn the source into "mixed"."""
+    st, tid = env
+    metrics.set_price(st, "gpt-5", 2.0, 8.0, "op")
+    metrics.save_usage(st, tid, usage)
+    out = metrics.record_run(st, tid, None)
+    assert out["cost_source"] == source and out["input_tokens"] == usage["input_tokens"]
+
+
+def test_no_usage_at_all_is_none(env):
+    st, tid = env
+    assert metrics.record_run(st, tid, None)["cost_source"] == "none"

@@ -385,7 +385,16 @@ def _save_attempt(task, deps: Deps, status: str | None, box: dict) -> None:
         pass
 
 
-def _retain(task, deps: Deps, status: str | None, box: dict) -> bool:
+def _same_gen(deps: Deps, task_id: str, gen: int) -> bool:
+    """True while no reopen has been claimed since the attempt of generation `gen` started."""
+    try:
+        rows = deps.engine.store.query("SELECT COALESCE(reopens,0) AS n FROM tasks WHERE id=?", (task_id,))
+        return bool(rows) and rows[0]["n"] == gen
+    except Exception:  # noqa: BLE001 - on any doubt, leave the row alone
+        return False
+
+
+def _retain(task, deps: Deps, status: str | None, box: dict, gen: int | None = None) -> bool:
     """Keep the run dir of a done or failed run for retain_hours and save its session; True if kept."""
     hours = getattr(deps.settings, "retain_hours", 12)
     if status not in ("done", "failed") or not hours or hours < 0:
@@ -395,20 +404,21 @@ def _retain(task, deps: Deps, status: str | None, box: dict) -> bool:
         session = getattr(box.get("driver"), "session", None) if box.get("started") else None
         n = deps.engine.store.exec(
             "UPDATE tasks SET session=COALESCE(?, session), retain_until=? "
-            "WHERE id=? AND status IN ('done','failed')", (session, until, task.id))
+            "WHERE id=? AND status IN ('done','failed') AND COALESCE(reopens,0)=COALESCE(?, COALESCE(reopens,0))",
+            (session, until, task.id, gen))
         return n == 1
     except Exception:  # noqa: BLE001 - on any doubt the dir is removed as before
         return False
 
 
-def _forget_unstarted(task, deps: Deps, status: str | None, box: dict) -> None:
+def _forget_unstarted(task, deps: Deps, status: str | None, box: dict, gen: int | None = None) -> None:
     """An attempt whose agent never ran (exec or launch failure) has no real session: drop the one
     the row holds, so the next attempt does not --resume a session the agent never wrote."""
     if status not in ("done", "failed") or "driver" not in box or box.get("started"):
         return
     try:
-        deps.engine.store.exec("UPDATE tasks SET session=NULL WHERE id=? AND status IN ('done','failed')",
-                               (task.id,))
+        deps.engine.store.exec("UPDATE tasks SET session=NULL WHERE id=? AND status IN ('done','failed') "
+                               "AND COALESCE(reopens,0)=COALESCE(?, COALESCE(reopens,0))", (task.id, gen))
     except Exception:  # noqa: BLE001 - bookkeeping must not fail the run
         pass
 
@@ -455,14 +465,19 @@ def run_task(task, deps: Deps):
                 status = None
         if box.get("sandbox") is not None:
             box["sandbox"].clear()
+        # This attempt's reopen generation: a reopen claimed since (by any worker) bumped it, and the
+        # newer attempt's session, usage and dir are then not this finalizer's to touch.
+        gen = getattr(task, "reopens", 0) or 0
         _record_metrics(task, deps, status, box)
-        _save_attempt(task, deps, status, box)
-        _forget_unstarted(task, deps, status, box)
-        if not keep and not _retain(task, deps, status, box):
-            # Detached only while the row is still ended: a reopen claimed since owns the dir.
+        if _same_gen(deps, task.id, gen):
+            _save_attempt(task, deps, status, box)
+        _forget_unstarted(task, deps, status, box, gen)
+        if not keep and not _retain(task, deps, status, box, gen):
+            # Detached only while the row is still ended and still this attempt's.
             try:
                 _remove_if(deps, task.id, "SELECT 1 FROM tasks WHERE id=? AND status NOT IN "
-                                          "('queued','running','waiting')", (task.id,))
+                                          "('queued','running','waiting') AND COALESCE(reopens,0)=?",
+                           (task.id, gen))
             except Exception:  # noqa: BLE001 - housekeeping: the sweep removes it later as an orphan or expiry
                 _log.warning("Unable to remove run dir %s", task.id, exc_info=True)
 
@@ -1116,14 +1131,34 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
         driver.orchestrator = getattr(task, "orchestrator", None) or "ai"
         if hasattr(driver, "background_after"):
             driver.background_after = _num(getattr(st, "nudge_background_seconds", 30))
+        # The limits and cancellation hold from launch: start() writes the prompt (it can block on a full
+        # pipe) and may wait for a handshake, and agent jobs have no timeout of their own.
+        dog = _Watchdog(st, lambda: _kill(driver))
+        launching, gone = threading.Event(), threading.Event()
+
+        def watch_launch() -> None:
+            while not launching.wait(deps.poll):
+                if _cancelled(task, deps):
+                    gone.set()
+                    _kill(driver)
+                    return
+
+        launch = threading.Thread(target=watch_launch, daemon=True)
+        launch.start()
         try:
             driver.start(prompt)
         except BaseException:
+            dog.stop()
             _kill(driver)  # a failed handshake must not leave the sandbox running
+            if gone.is_set() or _cancelled(task, deps):
+                return _gone(task, deps)
+            if dog.why:
+                return _fail(task, deps, dog.why, box=box)
             raise
+        finally:
+            launching.set()
         if driver.handshake:
             box["started"] = True
-        dog = _Watchdog(st, lambda: _kill(driver))
         stop, cancel = threading.Event(), threading.Event()
         pump = threading.Thread(target=_pump_nudges, args=(task, deps, driver, stop, secrets, cancel),
                                 daemon=True)

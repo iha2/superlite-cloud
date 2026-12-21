@@ -281,8 +281,8 @@ def test_terminal_transition_saves_session_retention_and_usage(env, monkeypatch)
         '"usage": {"input_tokens": 100, "output_tokens": 10}'))
     t = submit(env, "Fix the login redirect")
     assert worker.run_task(t, env.deps).status == "done"
-    m = env.store.query("SELECT tokens_in FROM run_metrics WHERE task=?", (t.id,))[0]
-    assert m["tokens_in"] == 100  # the saved attempt is counted once
+    m = env.store.query("SELECT tokens_in, cost_source FROM run_metrics WHERE task=?", (t.id,))[0]
+    assert m["tokens_in"] == 100 and m["cost_source"] == "reported"  # the saved attempt, once
     assert seen["row"]["session"] == "s_abc" and seen["row"]["retain_until"]
     assert seen["usage"] == 1
     assert env.store.query("SELECT COUNT(*) n FROM run_usage WHERE task=?", (t.id,))[0]["n"] == 1
@@ -296,3 +296,23 @@ def test_sweep_drops_stale_agent_state_trash(env):
     worker._expire_retained(env.deps)
     assert not [n for n in os.listdir(agent) if n.startswith(".trash")]
     assert not [n for n in os.listdir(env.deps.settings.work_dir) if n.startswith(".trash")]
+
+
+def test_late_finalizer_leaves_a_newer_attempt_alone(env, monkeypatch):
+    """Another worker reopens, claims and finishes the run before this attempt's finalizer runs: the
+    finalizer must not overwrite the newer session or remove the newer attempt's dir."""
+    real = worker._record_metrics
+
+    def newer_attempt_first(task, deps, status, box):
+        env.eng.reopen(task.id, env.chris, "again")
+        env.eng.claim()
+        env.eng.transition(task.id, "done", session="s_new")
+        env.store.exec("UPDATE tasks SET retain_until=NULL WHERE id=?", (task.id,))
+        real(task, deps, status, box)
+
+    monkeypatch.setattr(worker, "_record_metrics", newer_attempt_first)
+    t = submit(env, "Fix the login redirect")
+    assert worker.run_task(t, env.deps).status == "done"
+    r = row(env, t.id)
+    assert r["session"] == "s_new" and r["retain_until"] is None
+    assert os.path.isdir(run_dir(env, t.id))

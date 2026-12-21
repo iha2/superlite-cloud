@@ -108,3 +108,32 @@ def test_kill_kills_before_closing_a_blocked_stdin():
 
     worker._kill(Driver())
     assert order == ["kill", "close"]
+
+
+def _never_reads(env):
+    claude = env.tmp / "bin" / "claude"
+    head = claude.read_text().split("\n", 1)[0]
+    claude.write_text(head + "\nimport time\ntime.sleep(60)\n")  # never reads stdin, prints nothing
+
+
+def test_limits_hold_while_the_prompt_write_blocks(env):
+    """A prompt bigger than the pipe buffer blocks start() when the agent never reads it."""
+    import time as _t
+    env.deps.settings.run_idle_minutes = 0.02  # 1.2 s
+    _never_reads(env)
+    t0 = _t.monotonic()
+    r = worker.run_task(submit(env, "Fix the login redirect " + "x" * 300_000), env.deps)
+    assert _t.monotonic() - t0 < 30
+    assert r.status == "failed" and r.error == "no output for 0.02 min"
+
+
+def test_cancel_holds_while_the_prompt_write_blocks(env):
+    import threading
+    import time as _t
+    _never_reads(env)
+    t = submit(env, "Fix the login redirect " + "x" * 300_000)
+    threading.Timer(1.5, lambda: env.eng.cancel("w1", t.id)).start()
+    t0 = _t.monotonic()
+    r = worker.run_task(t, env.deps)
+    assert _t.monotonic() - t0 < 30
+    assert r.status == "cancelled"
