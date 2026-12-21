@@ -468,9 +468,10 @@ def run_task(task, deps: Deps):
         # This attempt's reopen generation: a reopen claimed since (by any worker) bumped it, and the
         # newer attempt's session, usage and dir are then not this finalizer's to touch.
         gen = getattr(task, "reopens", 0) or 0
-        _record_metrics(task, deps, status, box)
-        if _same_gen(deps, task.id, gen):
-            _save_attempt(task, deps, status, box)
+        with deps.engine.store._lock:  # in-process writers wait; the check and the writes stay together
+            if _same_gen(deps, task.id, gen):
+                _record_metrics(task, deps, status, box)
+                _save_attempt(task, deps, status, box)
         _forget_unstarted(task, deps, status, box, gen)
         if not keep and not _retain(task, deps, status, box, gen):
             # Detached only while the row is still ended and still this attempt's.
@@ -1123,7 +1124,26 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
         if _cancelled(task, deps):
             return _gone(task, deps)
         cap = Capture(task.id, eng.add_live_event, secrets, deps.clock)
-        driver = get_driver(task.agent, sb.start, session, slug=names.slug(task.name),
+        # Every agent job this attempt launches, and a kill that outlives them: a job started after the
+        # kill (a slow launch, a later turn) is killed as it appears, before any stdin write.
+        jobs, jobs_lock, killing = [], threading.Lock(), threading.Event()
+
+        def start_job(command):
+            p = sb.start(command)
+            with jobs_lock:
+                jobs.append(p)
+                if killing.is_set():
+                    p.kill()
+            return p
+
+        def kill_all() -> None:
+            with jobs_lock:
+                killing.set()
+                for p in jobs:
+                    p.kill()
+            _kill(driver)
+
+        driver = get_driver(task.agent, start_job, session, slug=names.slug(task.name),
                             workdir=sb.workdir)
         box["driver"] = driver
         if session:
@@ -1133,33 +1153,32 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
             driver.background_after = _num(getattr(st, "nudge_background_seconds", 30))
         # The limits and cancellation hold from launch: start() writes the prompt (it can block on a full
         # pipe) and may wait for a handshake, and agent jobs have no timeout of their own.
-        dog = _Watchdog(st, lambda: _kill(driver))
-        launching, gone = threading.Event(), threading.Event()
+        dog = _Watchdog(st, kill_all)
+        stop, cancel, watching = threading.Event(), threading.Event(), threading.Event()
 
-        def watch_launch() -> None:
-            while not launching.wait(deps.poll):
+        def watch_cancel() -> None:
+            # Its own thread for the whole attempt: a nudge write blocked on a full pipe holds the
+            # pump, so the pump's own cancel check alone could miss a cancel.
+            while not watching.wait(deps.poll):
                 if _cancelled(task, deps):
-                    gone.set()
-                    _kill(driver)
+                    cancel.set()
+                    kill_all()
                     return
 
-        launch = threading.Thread(target=watch_launch, daemon=True)
-        launch.start()
+        threading.Thread(target=watch_cancel, daemon=True).start()
         try:
             driver.start(prompt)
         except BaseException:
+            watching.set()
             dog.stop()
-            _kill(driver)  # a failed handshake must not leave the sandbox running
-            if gone.is_set() or _cancelled(task, deps):
+            kill_all()  # a failed handshake must not leave the sandbox running
+            if cancel.is_set() or _cancelled(task, deps):
                 return _gone(task, deps)
             if dog.why:
                 return _fail(task, deps, dog.why, box=box)
             raise
-        finally:
-            launching.set()
         if driver.handshake:
             box["started"] = True
-        stop, cancel = threading.Event(), threading.Event()
         pump = threading.Thread(target=_pump_nudges, args=(task, deps, driver, stop, secrets, cancel),
                                 daemon=True)
         pump.start()
@@ -1188,6 +1207,7 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
             proc = getattr(driver, "proc", None)
             r = proc.wait() if proc is not None else None
         finally:
+            watching.set()
             dog.stop()
         sb.clear()  # the turn's container is gone; the preview is stopped
         if cancel.is_set() or _cancelled(task, deps):

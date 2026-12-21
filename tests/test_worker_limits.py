@@ -137,3 +137,37 @@ def test_cancel_holds_while_the_prompt_write_blocks(env):
     r = worker.run_task(t, env.deps)
     assert _t.monotonic() - t0 < 30
     assert r.status == "cancelled"
+
+
+def test_limits_hold_across_a_slow_launch(env, monkeypatch):
+    """The limit passes before the job exists: the job is killed as it appears, before the write."""
+    import time as _t
+    env.deps.settings.run_idle_minutes = 0.02  # 1.2 s
+    _never_reads(env)
+    real = worker._Sandbox.start
+
+    def slow(self, command):
+        _t.sleep(2.5)
+        return real(self, command)
+
+    monkeypatch.setattr(worker._Sandbox, "start", slow)
+    t0 = _t.monotonic()
+    r = worker.run_task(submit(env, "Fix the login redirect " + "x" * 300_000), env.deps)
+    assert _t.monotonic() - t0 < 30
+    assert r.status == "failed" and r.error == "no output for 0.02 min"
+
+
+def test_cancel_holds_while_a_nudge_write_blocks(env):
+    """The agent keeps printing but never reads stdin; a big nudge blocks the pump's write."""
+    import threading
+    import time as _t
+    set_claude(env, "for _ in range(400):\n"
+                    "    print(json.dumps({'type': 'system', 'session_id': 's_1'}), flush=True)\n"
+                    "    time.sleep(0.1)\n")
+    t = submit(env, "Fix the login redirect")
+    env.eng.add_nudge(t.id, env.chris, "y" * 300_000)
+    threading.Timer(3, lambda: env.eng.cancel("w1", t.id)).start()
+    t0 = _t.monotonic()
+    r = worker.run_task(t, env.deps)
+    assert _t.monotonic() - t0 < 30
+    assert r.status == "cancelled"

@@ -300,19 +300,23 @@ def test_sweep_drops_stale_agent_state_trash(env):
 
 def test_late_finalizer_leaves_a_newer_attempt_alone(env, monkeypatch):
     """Another worker reopens, claims and finishes the run before this attempt's finalizer runs: the
-    finalizer must not overwrite the newer session or remove the newer attempt's dir."""
-    real = worker._record_metrics
+    finalizer must not overwrite the newer session or metrics, or remove the newer attempt's dir."""
+    real_gen, recorded = worker._same_gen, []
 
-    def newer_attempt_first(task, deps, status, box):
-        env.eng.reopen(task.id, env.chris, "again")
-        env.eng.claim()
-        env.eng.transition(task.id, "done", session="s_new")
-        env.store.exec("UPDATE tasks SET retain_until=NULL WHERE id=?", (task.id,))
-        real(task, deps, status, box)
+    def newer_attempt_first(deps, task_id, gen):
+        if not recorded:
+            recorded.append("newer")
+            env.eng.reopen(task_id, env.chris, "again")
+            env.eng.claim()
+            env.eng.transition(task_id, "done", session="s_new")
+            env.store.exec("UPDATE tasks SET retain_until=NULL WHERE id=?", (task_id,))
+        return real_gen(deps, task_id, gen)
 
-    monkeypatch.setattr(worker, "_record_metrics", newer_attempt_first)
+    monkeypatch.setattr(worker, "_same_gen", newer_attempt_first)
+    monkeypatch.setattr(worker, "_record_metrics", lambda *a: recorded.append("metrics"))
     t = submit(env, "Fix the login redirect")
     assert worker.run_task(t, env.deps).status == "done"
     r = row(env, t.id)
     assert r["session"] == "s_new" and r["retain_until"] is None
     assert os.path.isdir(run_dir(env, t.id))
+    assert recorded == ["newer"]  # the old attempt's metrics are not recorded over the newer one's
