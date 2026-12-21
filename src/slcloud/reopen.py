@@ -23,6 +23,11 @@ def brief(task, events: list[dict], message: str, plans: list[str] | None = None
           max_events: int = 20, max_chars: int = 4000, intro: str = INTRO) -> str:
     status = getattr(task, "status", "")
     why = getattr(task, "error", None)
+    # Built after the claim, the row says running with its error cleared: the latest reopened event
+    # holds the status and error the run ended with.
+    last = next((e for e in reversed(events) if e.get("kind") == "reopened"), None)
+    if last is not None and isinstance(last.get("data"), dict) and last["data"].get("from"):
+        status, why = last["data"]["from"], last["data"].get("error")
     if not why and status == "failed":
         for e in reversed(events):
             if e.get("kind") == "error":

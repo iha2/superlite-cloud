@@ -33,7 +33,7 @@ def test_reopen_failed(eng):
     evs = eng.events(t.id)[-2:]
     assert [(e["kind"], e["data"]) for e in evs] == [
         ("status", {"to": "queued"}),
-        ("reopened", {"from": "failed", "by": "m_2", "text": "fix the test"})]
+        ("reopened", {"from": "failed", "by": "m_2", "text": "fix the test", "error": "boom"})]
 
 
 def test_reopen_clears_error(eng):
@@ -114,3 +114,15 @@ def test_reopen_notifies(eng):
     seen.clear()
     eng.reopen(t.id, "m_1", "x")
     assert seen == ["queued"]
+
+
+def test_reopened_event_redacts_text_keeps_answer(eng):
+    """The feed shows the instruction redacted like a nudge; the agent still gets it whole."""
+    t = sub(eng)
+    end(eng, t, "done")
+    key = "sk-ant-api03-" + "A" * 30
+    r = eng.reopen(t.id, "m_1", f"use {key} now")
+    assert r.answer == f"use {key} now"
+    data = eng.events(t.id)[-1]["data"]
+    assert key not in data["text"] and "[redacted]" in data["text"]
+    assert "error" not in data  # a done run had no error to carry

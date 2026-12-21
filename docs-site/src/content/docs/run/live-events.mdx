@@ -35,7 +35,7 @@ Every event has an id, a kind and a JSON body. The worker turns agent output int
 | `text`, `tool`, `file` | a running `step` number and the content |
 | `result` | `text` |
 | `nudge` | `by`, `text` |
-| `reopened` | `from`, `by`, `text` |
+| `reopened` | `from`, `by`, `text` (redacted like a nudge), and `error` when the run had failed with one |
 | `notice` | `text` |
 | `rename` | `from`, `to`, `why` |
 | `handback` | `text` |

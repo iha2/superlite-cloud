@@ -249,8 +249,15 @@ class Engine:
                     raise BadTransition(f"{cur.name} has ended")
                 db.execute("INSERT INTO events(task,kind,data,at) VALUES(?,?,?,?)",
                            (task_id, "status", json.dumps({"to": "queued"}), now))
+                # The feed gets the instruction redacted, like a nudge event; `answer` keeps it whole for
+                # the agent. The error the run ended with is cleared from the row, so the event keeps it
+                # (already masked when it was recorded) for the worker's reopen brief.
+                from slcloud.adapters import redact
+                data = {"from": cur.status, "by": member, "text": redact(text)}
+                if cur.error:
+                    data["error"] = cur.error
                 db.execute("INSERT INTO events(task,kind,data,at) VALUES(?,?,?,?)",
-                           (task_id, "reopened", json.dumps({"from": cur.status, "by": member, "text": text}), now))
+                           (task_id, "reopened", json.dumps(data), now))
                 task = self._load(task_id)
                 db.commit()
             except BaseException:

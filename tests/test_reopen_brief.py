@@ -46,3 +46,14 @@ def test_brief_skips_status_noise():
 def test_brief_json_fallback():
     out = reopen.brief(T(), [ev(1, data={"step": 3})], "go")
     assert 'tool: {"step":3}' in out
+
+
+def test_brief_uses_reopened_snapshot():
+    """The worker builds the brief after the claim: the row says running and its error is cleared.
+    The latest reopened event holds the status and error the run ended with."""
+    events = [ev(1), ev(2, kind="reopened", data={"from": "done", "by": "m", "text": "a"}),
+              ev(3), ev(4, kind="reopened", data={"from": "failed", "by": "m", "text": "b",
+                                                  "error": "pytest failed"})]
+    out = reopen.brief(T(status="running", error=None), events, "b")
+    assert "Final status: failed" in out and "Why it ended: pytest failed" in out
+    assert "running" not in out
