@@ -212,3 +212,33 @@ def test_announce_label_masks_secrets(env):
     assert [d["port"] for d in evs] == [3000, 4000]
     for d in evs:
         assert secret[:8] not in json.dumps(d) and "sk-aaaaaaaa" not in json.dumps(d)
+
+
+def test_sandbox_sweep_repeats_after_runtime_was_unreachable(env):
+    previews.record_sandbox(env.store, "t_stale", "slcloud-dead")
+    _age(env.store, "t_stale")
+    t = [1000.0]
+    env.deps.clock = lambda: t[0]
+    env.deps.runner = Probe(env.deps.runner, error=RuntimeError("daemon down"))
+    worker.loop_once(env.deps)
+    assert previews.live_container(env.store, "t_stale") == "slcloud-dead"
+    env.deps.runner.error = None
+    worker.loop_once(env.deps)  # inside the interval: no new sweep
+    assert previews.live_container(env.store, "t_stale") == "slcloud-dead"
+    t[0] += env.deps.sandbox_sweep_every
+    worker.loop_once(env.deps)
+    assert previews.live_container(env.store, "t_stale") is None
+
+
+def test_sandbox_sweep_clears_row_once_its_grace_has_passed(env):
+    # a worker crashed and restarted within the grace window: its dead row survives the first sweep
+    previews.record_sandbox(env.store, "t_crashed", "slcloud-crashed")
+    t = [1000.0]
+    env.deps.clock = lambda: t[0]
+    env.deps.runner = Probe(env.deps.runner)
+    worker.loop_once(env.deps)
+    assert previews.live_container(env.store, "t_crashed") == "slcloud-crashed"
+    _age(env.store, "t_crashed")
+    t[0] += env.deps.sandbox_sweep_every
+    worker.loop_once(env.deps)
+    assert previews.live_container(env.store, "t_crashed") is None

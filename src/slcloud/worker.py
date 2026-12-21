@@ -52,6 +52,8 @@ class Deps:
     cleanup_every: float = 900.0
     last_cleanup: float | None = None
     started: bool = False  # set once the worker's startup housekeeping has run
+    sandbox_sweep_every: float = 60.0  # seconds between sweeps of dead `sandboxes` rows
+    last_sandbox_sweep: float | None = None
     cli: list[str] = field(default_factory=lambda: [
         "bash", "/opt/superlite/skills/swarm/scripts/superlite-cli"])
 
@@ -640,12 +642,21 @@ def _purge(deps: Deps) -> None:
 
 
 def _start(deps: Deps) -> None:
-    """Worker startup: rows left by a crashed or killed worker would report runs as live. Only dead rows
-    are cleared: the container is absent from the runtime or exited (`DockerRunner.live_names`) and the
-    row is older than `previews.SANDBOX_GRACE_S`, so another worker's live or still-launching sandboxes
-    keep theirs. A runner that cannot list containers, or a runtime that cannot be queried, clears
-    nothing."""
+    """Worker startup housekeeping; the first dead-sandbox sweep runs on this same loop."""
     deps.started = True
+
+
+def _sweep_sandboxes(deps: Deps) -> None:
+    """Rows left by a crashed or killed worker would report runs as live. At start and then every
+    `sandbox_sweep_every` seconds, only dead rows are cleared: the container is absent from the runtime
+    or exited (`DockerRunner.live_names`) and the row is older than `previews.SANDBOX_GRACE_S`, so
+    another worker's live or still-launching sandboxes keep theirs. Repeating the sweep catches rows
+    that were inside the grace window, or a runtime that could not be queried, on an earlier pass. A
+    runner that cannot list containers clears nothing."""
+    now = deps.clock()
+    if deps.last_sandbox_sweep is not None and now - deps.last_sandbox_sweep < deps.sandbox_sweep_every:
+        return
+    deps.last_sandbox_sweep = now
     probe = getattr(deps.runner, "live_names", None)
     if probe is None:
         return
@@ -658,6 +669,7 @@ def _start(deps: Deps) -> None:
 def loop_once(deps: Deps) -> bool:
     if not deps.started:
         _start(deps)
+    _sweep_sandboxes(deps)
     _purge(deps)
     now = deps.clock()
     if deps.last_cleanup is None or now - deps.last_cleanup >= deps.cleanup_every:

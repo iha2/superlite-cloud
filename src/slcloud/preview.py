@@ -191,6 +191,9 @@ AUTH_PATH = "/__slcloud/auth"
 HOP = frozenset({"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te",
                  "trailer", "trailers", "transfer-encoding", "upgrade", "proxy-connection"})
 DROP_IN = HOP | {"host", "forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip"}
+# Clear-Site-Data "cookies" clears cookies for the whole registrable domain, the app's __Host-sid
+# included, so an untrusted dev server must never send it through the preview.
+OUT_DROP = frozenset({"clear-site-data"})
 
 
 def _named_in_connection(headers) -> set[str]:
@@ -417,7 +420,7 @@ def make_preview_app(domain: str, key: bytes, public_url: str,
                 resp = await c.send(req, stream=True)
                 origin = f"{_proto(scope, public)}://{raw_host}"
                 try:
-                    out_drop = HOP | _named_in_connection(resp.headers.raw)
+                    out_drop = HOP | OUT_DROP | _named_in_connection(resp.headers.raw)
                     out = []
                     for k, v in resp.headers.raw:
                         n = k.decode("latin-1").lower()

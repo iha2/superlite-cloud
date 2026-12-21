@@ -51,7 +51,14 @@ async def big(request):
     return StreamingResponse(gen(), media_type="application/octet-stream")
 
 
-UPSTREAM = Starlette(routes=[Route("/", echo), Route("/p", echo), Route("/setc", setc), Route("/big", big)])
+async def clear(request):
+    r = Response("x")
+    r.raw_headers.append((b"clear-site-data", b'"cookies", "storage"'))
+    return r
+
+
+UPSTREAM = Starlette(routes=[Route("/", echo), Route("/p", echo), Route("/setc", setc), Route("/big", big),
+                             Route("/clear", clear)])
 
 
 def build(*, resolve=None, announced=None, can_view=None, upstream=UPSTREAM, run_ref=None, public=PUBLIC):
@@ -171,6 +178,11 @@ def test_set_cookie_domain_dropped():
     r = get(build(), "/setc")
     sc = r.headers.get_list("set-cookie")
     assert sc == ["b=2; Path=/"]
+
+
+def test_clear_site_data_dropped():
+    r = get(build(), "/clear")
+    assert r.status_code == 200 and "clear-site-data" not in r.headers
 
 
 def test_streams_body():
