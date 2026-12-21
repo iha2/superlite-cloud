@@ -4,7 +4,7 @@
 
 Today a cloud run can only use the worker's single, host-wide git login. The agent in the sandbox has no git identity (its commit failed), no host login and no `gh`. Runs hand back by pushing `superlite/sessions/<slug>` and never open a PR. Each run should act as the member who started it: commits, pushes and the PR show that member's name, using the member's own host credential, stored encrypted.
 
-**Scope (2026-12-21, after the prototype try-out):** this change ships **GitHub (github.com) only**. Bitbucket and GitLab follow in a later change through the same host registry. The prototype already proved their API shapes, including Basic `email:token` auth for Bitbucket API tokens. Until then, repos on those hosts get the fallback (Done 5). Items below that name Bitbucket or GitLab apply to that later change.
+**Scope (2026-12-21, after the prototype try-out):** this change ships **GitHub (github.com) and Bitbucket (bitbucket.org)**. Bitbucket connects by API token only (no OAuth until refresh lands, Done 6), uses `bkt` in the sandbox, and stores the Atlassian email for Basic auth (review plan: `2026-12-21-git-host-bitbucket.feature.md`). GitLab follows in a later change through the same host registry. The prototype already proved their API shapes, including Basic `email:token` auth for Bitbucket API tokens. Until then, repos on those hosts get the fallback (Done 5). Items below that name Bitbucket or GitLab apply to that later change.
 
 ## Goals
 
