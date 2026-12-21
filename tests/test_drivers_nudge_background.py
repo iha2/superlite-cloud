@@ -1,0 +1,263 @@
+"""Claude nudges work like Claude Code's own mid-turn messages: a nudge that arrives during a long
+foreground tool call moves that call to the background (it keeps running), the agent reads the nudge
+at once, and the nudge counts as delivered only when claude echoes it back (--replay-user-messages).
+Event shapes are the ones claude 2.1.325 printed in a live probe."""
+import json
+
+from slcloud.drivers import get_driver
+
+
+class FakeProc:
+    def __init__(self):
+        self.written = []
+
+    def write(self, text):
+        self.written.append(text)
+
+    def lines(self):
+        return iter(())
+
+    def close_stdin(self):
+        pass
+
+
+class Clock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+def make(after=30):
+    proc, clock = FakeProc(), Clock()
+    d = get_driver("claude", lambda argv: proc)
+    d._clock = clock
+    d.background_after = after
+    resumed, notices = [], []
+    d.on_resume = resumed.append
+    d.on_notice = notices.append
+    d.start("go")
+    return d, proc, clock, resumed, notices
+
+
+def feed(d, obj):
+    line = json.dumps(obj)
+    d.observe(line)
+    return d.events(line)
+
+
+def tool_use(tid="toolu_1", name="Bash", parent=None):
+    return {"type": "assistant", "parent_tool_use_id": parent, "session_id": "s",
+            "message": {"content": [{"type": "tool_use", "id": tid, "name": name,
+                                     "input": {"command": "sleep 540"}}]}}
+
+
+def task_started(tid="toolu_1", task="b1"):
+    return {"type": "system", "subtype": "task_started", "task_id": task, "tool_use_id": tid,
+            "is_backgrounded": False, "task_type": "local_bash"}
+
+
+def tool_result(tid="toolu_1"):
+    return {"type": "user", "parent_tool_use_id": None,
+            "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tid, "content": "ok"}]}}
+
+
+def replay(text):
+    return {"type": "user", "isReplay": True, "parent_tool_use_id": None,
+            "message": {"role": "user", "content": text}}
+
+
+def controls(proc):
+    return [json.loads(w) for w in proc.written if json.loads(w).get("type") == "control_request"]
+
+
+def backgrounded(req_id, ok=True):
+    return {"type": "control_response",
+            "response": {"subtype": "success", "request_id": req_id, "response": {"backgrounded": ok}}}
+
+
+def result(text="done"):
+    return {"type": "result", "subtype": "success", "result": text, "is_error": False, "session_id": "s"}
+
+
+def test_argv_replays_user_messages():
+    d, proc, *_ = make()
+    assert "--replay-user-messages" in d.argv("x")
+
+
+def test_nudge_is_queued_until_claude_echoes_it():
+    d, proc, clock, resumed, _ = make()
+    assert d.nudge("use v2") == "queued"
+    assert json.loads(proc.written[-1])["message"]["content"] == "use v2"
+    feed(d, replay("go"))  # the prompt's own echo is not a nudge
+    assert resumed == []
+    feed(d, replay("use v2"))
+    assert resumed == [1]
+
+
+def test_two_nudges_echoed_together_count_both():
+    d, proc, clock, resumed, _ = make()
+    d.nudge("one")
+    d.nudge("two")
+    feed(d, replay("one\n\ntwo"))
+    assert resumed == [2]
+
+
+def test_long_tool_is_backgrounded_when_a_nudge_arrives():
+    d, proc, clock, resumed, notices = make()
+    feed(d, tool_use())
+    feed(d, task_started())
+    clock.t += 31
+    d.nudge("stop and read this")
+    [req] = controls(proc)
+    assert req["request"] == {"subtype": "background_tasks", "tool_use_id": "toolu_1"}
+    feed(d, backgrounded(req["request_id"]))
+    assert notices == ["a nudge moved a 31 s Bash call to the background"]
+    feed(d, tool_result())
+    feed(d, replay("stop and read this"))
+    assert resumed == [1]
+
+
+def test_young_tool_waits_then_is_backgrounded_once_it_passes_the_threshold():
+    d, proc, clock, resumed, notices = make()
+    feed(d, tool_use())
+    feed(d, task_started())
+    clock.t += 5
+    d.nudge("hi")
+    assert controls(proc) == []
+    clock.t += 20
+    d.tick()
+    assert controls(proc) == []
+    clock.t += 300
+    d.tick()
+    d.tick()
+    [req] = controls(proc)  # asked once, not on every tick
+    feed(d, backgrounded(req["request_id"]))
+    assert notices == ["a nudge moved a 5 min Bash call to the background"]
+
+
+def test_no_background_after_the_nudge_was_seen():
+    d, proc, clock, *_ = make()
+    feed(d, tool_use())
+    feed(d, task_started())
+    d.nudge("hi")
+    feed(d, replay("hi"))
+    clock.t += 100
+    d.tick()
+    assert controls(proc) == []
+
+
+def test_finished_tool_is_not_backgrounded():
+    d, proc, clock, *_ = make()
+    feed(d, tool_use())
+    feed(d, task_started())
+    feed(d, tool_result())
+    clock.t += 100
+    d.nudge("hi")
+    assert controls(proc) == []
+
+
+def test_tool_without_a_task_waits_as_before():
+    """Only tools claude runs as a task (Bash, subagents) can move to the background."""
+    d, proc, clock, *_ = make()
+    feed(d, tool_use(name="WebFetch"))
+    clock.t += 100
+    d.nudge("hi")
+    assert controls(proc) == []
+
+
+def test_subagent_tool_calls_are_not_backgrounded_directly():
+    d, proc, clock, *_ = make()
+    feed(d, tool_use("toolu_sub", parent="toolu_agent"))
+    feed(d, task_started("toolu_sub", "b9"))
+    clock.t += 100
+    d.nudge("hi")
+    assert controls(proc) == []
+
+
+def test_zero_threshold_never_backgrounds():
+    d, proc, clock, *_ = make(after=0)
+    feed(d, tool_use())
+    feed(d, task_started())
+    clock.t += 1000
+    d.nudge("hi")
+    d.tick()
+    assert controls(proc) == []
+
+
+def test_refused_background_is_quiet():
+    d, proc, clock, resumed, notices = make()
+    feed(d, tool_use())
+    feed(d, task_started())
+    clock.t += 40
+    d.nudge("hi")
+    [req] = controls(proc)
+    assert feed(d, backgrounded(req["request_id"], ok=False)) == []
+    assert notices == []
+    assert feed(d, result()) == [{"kind": "status", "status": "done"}]
+
+
+def _backgrounded_run():
+    d, proc, clock, resumed, notices = make()
+    feed(d, tool_use())
+    feed(d, task_started())
+    clock.t += 60
+    d.nudge("hi")
+    [req] = controls(proc)
+    feed(d, backgrounded(req["request_id"]))
+    feed(d, {"type": "system", "subtype": "task_updated", "task_id": "b1", "patch": {"is_backgrounded": True}})
+    feed(d, tool_result())
+    feed(d, replay("hi"))
+    return d
+
+
+def test_turn_end_waits_for_the_call_the_nudge_backgrounded():
+    """The agent may end its turn while the moved call still runs; claude starts a new turn when it
+    finishes, so that turn end is not the end of the run."""
+    d = _backgrounded_run()
+    assert feed(d, result("PONG")) == []
+    feed(d, {"type": "system", "subtype": "task_notification", "task_id": "b1", "tool_use_id": "toolu_1",
+             "status": "completed"})
+    assert feed(d, result("tests passed")) == [{"kind": "status", "status": "done"}]
+    assert d.result().text == "tests passed"
+
+
+def test_turn_end_waits_until_a_status_patch_ends_the_call():
+    d = _backgrounded_run()
+    feed(d, {"type": "system", "subtype": "task_updated", "task_id": "b1", "patch": {"status": "killed"}})
+    assert feed(d, result()) == [{"kind": "status", "status": "done"}]
+
+
+def test_agent_backgrounded_tasks_do_not_hold_the_run():
+    d, proc, clock, *_ = make()
+    feed(d, {"type": "system", "subtype": "task_started", "task_id": "b5", "tool_use_id": "toolu_5",
+             "is_backgrounded": True, "task_type": "local_bash"})
+    feed(d, {"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_id": "b5"}]})
+    assert feed(d, result()) == [{"kind": "status", "status": "done"}]
+
+
+def test_control_lines_and_replays_emit_no_feed_events():
+    d, proc, clock, *_ = make()
+    assert feed(d, replay("go")) == []
+    assert feed(d, backgrounded("nope")) == []
+
+
+def test_hold_survives_claudes_real_event_order():
+    """claude 2.1.325 prints background_tasks_changed and task_updated {is_backgrounded} before the
+    control_response; the run must still wait for the moved call."""
+    d, proc, clock, resumed, notices = make()
+    feed(d, tool_use())
+    feed(d, task_started())
+    clock.t += 60
+    d.nudge("hi")
+    [req] = controls(proc)
+    feed(d, {"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_id": "b1"}]})
+    feed(d, {"type": "system", "subtype": "task_updated", "task_id": "b1", "patch": {"is_backgrounded": True}})
+    feed(d, backgrounded(req["request_id"]))
+    feed(d, tool_result())
+    feed(d, replay("hi"))
+    assert notices == ["a nudge moved a 1 min Bash call to the background"]
+    assert feed(d, result("PONG")) == []
+    feed(d, {"type": "system", "subtype": "task_notification", "task_id": "b1", "status": "completed"})
+    assert feed(d, result("done")) == [{"kind": "status", "status": "done"}]

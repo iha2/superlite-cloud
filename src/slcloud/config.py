@@ -20,6 +20,7 @@ class Settings:
     retain_hours: int = 12
     run_idle_minutes: float = 60  # fail an agent run after this long with no output line; 0 = off
     run_max_hours: float = 0  # optional wall-clock cap on one agent attempt; 0 = no cap
+    nudge_background_seconds: float = 30  # a nudge moves a tool call this old to the background; 0 = never
 
 
 def _limit(env: dict[str, str], name: str, default: float) -> float:
@@ -62,4 +63,5 @@ def load_settings(env: dict[str, str]) -> Settings:
         retain_hours=retain,
         run_idle_minutes=_limit(env, "SLCLOUD_RUN_IDLE_MINUTES", 60),
         run_max_hours=_limit(env, "SLCLOUD_RUN_MAX_HOURS", 0),
+        nudge_background_seconds=_limit(env, "SLCLOUD_NUDGE_BACKGROUND_SECONDS", 30),
     )

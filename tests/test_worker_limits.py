@@ -63,7 +63,8 @@ def test_run_cap_fails_a_busy_run(env):
 def test_limit_settings():
     base = {"SLCLOUD_MASTER_KEY": "k"}
     s = load_settings(base)
-    assert (s.run_idle_minutes, s.run_max_hours) == (60, 0)
+    assert (s.run_idle_minutes, s.run_max_hours, s.nudge_background_seconds) == (60, 0, 30)
+    assert load_settings({**base, "SLCLOUD_NUDGE_BACKGROUND_SECONDS": "0"}).nudge_background_seconds == 0
     s = load_settings({**base, "SLCLOUD_RUN_IDLE_MINUTES": "90", "SLCLOUD_RUN_MAX_HOURS": "8"})
     assert (s.run_idle_minutes, s.run_max_hours) == (90, 8)
     for k, v in (("SLCLOUD_RUN_IDLE_MINUTES", "-1"), ("SLCLOUD_RUN_MAX_HOURS", "x")):
