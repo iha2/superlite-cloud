@@ -220,14 +220,17 @@ def _hdr(scope: Scope, name: bytes) -> str:
     return ""
 
 
-def _cookie_value(scope: Scope) -> str | None:
+def _cookie_values(scope: Scope) -> list[str]:
+    """Every `slc_preview` value, in order. Preview JS can set one for the parent domain, which the
+    browser sends alongside (often before) the host-only one, so the caller tries each."""
+    out = []
     for k, v in scope["headers"]:
         if k.lower() == b"cookie":
             for part in v.decode("latin-1").split(";"):
                 name, _, val = part.strip().partition("=")
-                if name == COOKIE:
-                    return val
-    return None
+                if name == COOKIE and val:
+                    out.append(val)
+    return out
 
 
 def _strip_cookie(value: bytes) -> bytes:
@@ -338,15 +341,17 @@ def make_preview_app(domain: str, key: bytes, public_url: str,
                 return await deny(scope, send, 404, 4404)
             return await callback(scope, receive, send)
 
-        tok = _cookie_value(scope)
+        toks = _cookie_values(scope)[:8]
 
         def cookie_claims() -> dict | None:
-            c = verify(key, tok, _now()) if tok else None
-            # A cookie without "s" predates session binding and is treated as no cookie.
-            if (not c or c.get("p") != "cookie" or c.get("h") != host or c.get("t") != tid
-                    or not isinstance(c.get("m"), str) or not isinstance(c.get("s"), str) or not c["s"]):
-                return None
-            return c
+            # The first value that verifies for this host wins; a shadowing parent-domain cookie is skipped.
+            for tok in toks:
+                c = verify(key, tok, _now())
+                # A cookie without "s" predates session binding and is treated as no cookie.
+                if (c and c.get("p") == "cookie" and c.get("h") == host and c.get("t") == tid
+                        and isinstance(c.get("m"), str) and isinstance(c.get("s"), str) and c["s"]):
+                    return c
+            return None
 
         async def session_live_(c: dict) -> bool:
             # The resolvers hit SQLite synchronously; keep them off the event loop.

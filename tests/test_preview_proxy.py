@@ -157,6 +157,13 @@ def test_cookie_other_task_or_expired():
     assert get(build(), cookies=cookie(now=time.time() - 7200)).status_code == 302
 
 
+def test_shadowing_parent_domain_cookie_does_not_hide_the_valid_one():
+    # Preview JS can set `slc_preview` for the parent domain; the browser sends it before ours.
+    bad = cookie(host="0123456789ab-4000.preview.localhost")
+    r = get(build(), cookies=None, headers={"cookie": f"slc_preview={bad}; slc_preview=junk; slc_preview={cookie()}"})
+    assert r.status_code == 200
+
+
 def test_handoff_token_is_not_a_cookie():
     assert get(build(), cookies=cookie(purpose="handoff")).status_code == 302
 
