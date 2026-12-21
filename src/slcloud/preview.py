@@ -465,6 +465,7 @@ def make_preview_app(domain: str, key: bytes, public_url: str,
 def store_resolvers(store, settings):
     """(resolve, announced, can_view, run_ref) over the Store; see make_preview_app."""
     from .auth import Principal
+    from .operator import is_operator
     from .runs import get_run
 
     def resolve(task: str, port: int) -> str | None:
@@ -484,7 +485,19 @@ def store_resolvers(store, settings):
                 return False
             r = rows[0]
             who = Principal(workspace=r["workspace"], role=r["role"], member=member, handle=r["handle"])
-            get_run(store, who, task, need="view")
+            try:
+                get_run(store, who, task, need="view")
+                return True
+            except Exception:
+                pass
+            # Operators view any workspace's runs (operator_routes._as_operator), so they open its previews too.
+            if not is_operator(store, member):
+                return False
+            ws = store.query("SELECT workspace FROM tasks WHERE id=?", (task,))
+            if not ws:
+                return False
+            get_run(store, Principal(workspace=ws[0]["workspace"], role="admin", member=member, handle=r["handle"]),
+                    task, need="view")
             return True
         except Exception:
             return False

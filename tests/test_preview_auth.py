@@ -175,3 +175,38 @@ def test_bounce_page_escapes_the_url(env):
     r = client(env).get("/web/api/preview-auth", params={"host": env.host, "to": '/"><script>x</script>'},
                         headers={"sec-fetch-site": "cross-site"})
     assert "<script>x" not in r.text
+
+
+# --- operators open previews of any run they can view (preview access = run view access) ---
+
+def _operator(e, handle="opal", ws="w_op"):
+    m = members.create_member(e.store, ws, handle, f"{handle}@example.com", "member")
+    e.store.exec("INSERT INTO web_sessions(sid_hash, member, expires) VALUES(?,?,?)",
+                 (accounts._sha("sid-" + handle), m, time.time() + 3600))
+    e.store.exec("INSERT INTO operators(member,granted_by,at) VALUES(?,?,?)", (m, m, "now"))
+    return m
+
+
+def test_operator_of_other_workspace_gets_handoff(env):
+    m = _operator(env)
+    r = client(env, "opal").get("/web/api/preview-auth", params={"host": env.host})
+    assert r.status_code == 302
+    u = urlsplit(r.headers["location"])
+    assert f"{u.scheme}://{u.netloc}{u.path}" == f"http://{env.host}/__slcloud/auth"
+    assert verify(preview_key("master"), parse_qs(u.query)["t"][0], time.time())["m"] == m
+
+
+def test_non_operator_of_other_workspace_404(env):
+    members.create_member(env.store, "w_op", "olly", "olly@example.com", "member")
+    mid = env.store.query("SELECT id FROM members WHERE handle='olly'")[0]["id"]
+    env.store.exec("INSERT INTO web_sessions(sid_hash, member, expires) VALUES(?,?,?)",
+                   (accounts._sha("sid-olly"), mid, time.time() + 3600))
+    assert client(env, "olly").get("/web/api/preview-auth", params={"host": env.host}).status_code == 404
+
+
+def test_operator_role_removed_loses_access_next_request(env):
+    m = _operator(env)
+    c = client(env, "opal")
+    assert c.get("/web/api/preview-auth", params={"host": env.host}).status_code == 302
+    env.store.exec("DELETE FROM operators WHERE member=?", (m,))
+    assert c.get("/web/api/preview-auth", params={"host": env.host}).status_code == 404

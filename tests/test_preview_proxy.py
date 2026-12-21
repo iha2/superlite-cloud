@@ -516,6 +516,56 @@ def test_store_resolvers(tmp_path):
     assert run_ref(t.id) == f"chris/{t.name}" and run_ref("t_nope") == "t_nope"
 
 
+def test_store_resolvers_operator_of_other_workspace(tmp_path):
+    from slcloud import members as real_members, repos
+    from slcloud.engine import Engine
+    from slcloud.store import Store
+
+    st = Store(str(tmp_path / "s.db"))
+    owner = real_members.create_member(st, "w_ab12", "chris", "chris@example.com", "member")
+    op = real_members.create_member(st, "w_op", "opal", "opal@example.com", "member")
+    plain = real_members.create_member(st, "w_op", "olly", "olly@example.com", "member")
+    st.exec("INSERT INTO operators(member,granted_by,at) VALUES(?,?,?)", (op, op, "now"))
+    repos.add_repo(st, "w_ab12", "https://github.com/acme/app", owner)
+    t = Engine(st).submit("w_ab12", "https://github.com/acme/app", "Fix it", "claude", "main", owner=owner)
+    can_view = store_resolvers(st, None)[2]
+
+    assert can_view(op, t.id) and not can_view(plain, t.id) and not can_view(op, "t_nope")
+    st.exec("UPDATE members SET locked=1 WHERE id=?", (op,))
+    assert not can_view(op, t.id)  # a locked operator is refused
+    st.exec("UPDATE members SET locked=0 WHERE id=?", (op,))
+    st.exec("DELETE FROM operators WHERE member=?", (op,))
+    assert not can_view(op, t.id)  # rechecked every call: losing the role ends access
+
+
+def test_operator_proxies_other_workspace_preview(tmp_path):
+    import json
+    from slcloud import members as real_members, repos
+    from slcloud.engine import Engine
+    from slcloud.previews import record_sandbox
+    from slcloud.store import Store
+
+    st = Store(str(tmp_path / "s.db"))
+    owner = real_members.create_member(st, "w_ab12", "chris", "chris@example.com", "member")
+    op = real_members.create_member(st, "w_op", "opal", "opal@example.com", "member")
+    plain = real_members.create_member(st, "w_op", "olly", "olly@example.com", "member")
+    st.exec("INSERT INTO operators(member,granted_by,at) VALUES(?,?,?)", (op, op, "now"))
+    repos.add_repo(st, "w_ab12", "https://github.com/acme/app", owner)
+    t = Engine(st).submit("w_ab12", "https://github.com/acme/app", "Fix it", "claude", "main", owner=owner)
+    record_sandbox(st, t.id, "slcloud-abc123")
+    st.exec("INSERT INTO events(task, kind, data, at) VALUES(?,?,?,?)",
+            (t.id, "preview", json.dumps({"port": 3000}), "now"))
+    resolve, announced, can_view, run_ref = store_resolvers(st, None)
+    assert resolve(t.id, 3000) == "slcloud-abc123:3000"
+    host = f"{t.id.removeprefix('t_')}-3000.{DOMAIN}"
+    app = build(resolve=resolve, announced=announced, can_view=can_view, run_ref=run_ref)
+    r = get(app, host=host, cookies=cookie(host=host, member=op, tid=t.id))
+    assert r.status_code == 200 and r.text == "hello"
+    assert get(app, host=host, cookies=cookie(host=host, member=plain, tid=t.id)).status_code == 404
+    st.exec("DELETE FROM operators WHERE member=?", (op,))
+    assert get(app, host=host, cookies=cookie(host=host, member=op, tid=t.id)).status_code == 404
+
+
 # --- upstream cookies never pool across viewers; upstream-local redirects are rewritten ---
 
 def test_upstream_cookie_not_replayed_to_next_viewer():

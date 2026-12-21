@@ -234,7 +234,7 @@ in global Git/SSH configuration are unavailable to these checks.
 
 ### Run previews
 
-An agent can publish a dev server it started in its sandbox by running `superlite-cli preview <port> [label]`. The run then shows a link, `https://<run id>-<port>.preview.<domain>/`, that only people who can view the run can open. A preview is live while the run's sandbox is up; after that the link shows a "Preview stopped" page. The dev server must listen on `0.0.0.0`, not only on `localhost`.
+An agent can publish a dev server it started in its sandbox by running `superlite-cli preview <port> [label]`. The run then shows a link, `https://<run id>-<port>.preview.<domain>/`, that only people who can view the run can open, operators included (they can view any workspace's runs). A preview is live while the run's sandbox is up; after that the link shows a "Preview stopped" page. The dev server must listen on `0.0.0.0`, not only on `localhost`.
 
 Setup:
 
