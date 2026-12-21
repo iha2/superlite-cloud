@@ -1,6 +1,7 @@
-"""Open a GitHub PR on the member's behalf after a run pushed a branch."""
+"""Open a GitHub or Bitbucket PR on the member's behalf after a run pushed a branch."""
 from __future__ import annotations
 
+import base64
 import re
 from urllib.parse import quote
 
@@ -17,28 +18,55 @@ class PRError(Rejected):
         self.status = status
 
 
-def _split(repo_url: str) -> tuple[str, str]:
+_HOSTS = {"github.com": "github", "bitbucket.org": "bitbucket"}
+_NAMES = {"github": "GitHub", "bitbucket": "Bitbucket"}
+
+
+def _split(repo_url: str) -> tuple[str, str, str]:
     m = _URL.match(repo_url.strip())
-    if not m or m.group(1).lower() != "github.com":
+    host = _HOSTS.get(m.group(1).lower()) if m else None
+    if not host:
         raise Rejected("unsupported repo url")
     path = m.group(2).strip("/")
     if path.count("/") != 1:
         raise Rejected("unsupported repo url")
-    return path.split("/", 1)[0], path
+    return host, path.split("/", 1)[0], path
 
 
 def _call(http, method: str, url: str, cred: RunCred, body: dict | None = None):
-    headers = {"Authorization": f"Bearer {cred.token}", "Accept": "application/vnd.github+json"}
+    if cred.host == "bitbucket":
+        basic = base64.b64encode(f"{cred.email or ''}:{cred.token}".encode()).decode()
+        headers = {"Authorization": f"Basic {basic}", "Accept": "application/json"}
+    else:
+        headers = {"Authorization": f"Bearer {cred.token}", "Accept": "application/vnd.github+json"}
     status, data = http(method, url, headers, body)
     if status >= 400:
         raise PRError(status)
     return data
 
 
+def _open_bitbucket(cred: RunCred, path: str, branch: str, base: str, title: str, body: str, http) -> PR:
+    api = f"https://api.bitbucket.org/2.0/repositories/{path}"
+    esc = branch.replace("\\", "\\\\").replace('"', '\\"')
+    q = quote(f'source.branch.name="{esc}" AND state="OPEN"', safe="")
+    found = _call(http, "GET", f"{api}/pullrequests?q={q}", cred).get("values") or []
+    if found:
+        return PR("bitbucket", found[0]["links"]["html"]["href"], int(found[0]["id"]), True)
+    if base == "HEAD":
+        base = _call(http, "GET", api, cred)["mainbranch"]["name"]
+    d = _call(http, "POST", f"{api}/pullrequests", cred, {
+        "title": title, "description": body,
+        "source": {"branch": {"name": branch}}, "destination": {"branch": {"name": base}},
+    })
+    return PR("bitbucket", d["links"]["html"]["href"], int(d["id"]), False)
+
+
 def open_pr(cred: RunCred, repo_url: str, branch: str, base: str, title: str, body: str, http) -> PR:
-    owner, path = _split(repo_url)
-    if cred.host != "github":
+    host, owner, path = _split(repo_url)
+    if cred.host != host:
         raise Rejected("credential host does not match repo host")
+    if host == "bitbucket":
+        return _open_bitbucket(cred, path, branch, base, title, body, http)
     api = f"https://api.github.com/repos/{path}"
     head = f"{quote(owner, safe='')}:{quote(branch, safe='')}"
     found = _call(http, "GET", f"{api}/pulls?state=open&head={head}", cred)
@@ -56,17 +84,18 @@ def _notice(text: str) -> list[tuple[str, dict]]:
 
 def hand_off(cred: RunCred | None, host: str | None, handle: str, repo_url: str, branch: str, base: str,
              pushed: bool, push_msg: str, http) -> list[tuple[str, dict]]:
-    if host != "github":
+    if host not in _NAMES:
         return _notice("Repo host not supported for PRs yet: pushed with worker credentials, no PR opened.")
+    name = _NAMES[host]
     if cred is None:
         return _notice(
-            f"No GitHub credential for {handle}: pushed with worker credentials, no PR opened. "
+            f"No {name} credential for {handle}: pushed with worker credentials, no PR opened. "
             "Connect it in Settings \u2192 Git hosts."
         )
     if not pushed:
         detail = mask(push_msg, [cred.token]).strip()
         return _notice(
-            f"Push with {handle}'s GitHub credential failed ({detail}): "
+            f"Push with {handle}'s {name} credential failed ({detail}): "
             "pushed with worker credentials, no PR opened."
         )
     try:
@@ -74,7 +103,7 @@ def hand_off(cred: RunCred | None, host: str | None, handle: str, repo_url: str,
                      f"Opened by superlite-cloud for {handle}.", http)
     except PRError as e:
         if e.status == 401:
-            return _notice(f"GitHub rejected {handle}'s token: no PR opened. "
+            return _notice(f"{name} rejected {handle}'s token: no PR opened. "
                            "Reconnect it in Settings \u2192 Git hosts.")
         return _notice(f"Pushed as {handle}, but opening the PR failed (HTTP {e.status}).")
     except Exception:

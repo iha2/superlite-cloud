@@ -8,6 +8,7 @@ import time
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 from .auth import Principal
 from . import files, filestore, migrate, repocache, repos, runs
@@ -57,6 +58,17 @@ def _progress(store: Store, task_id: str) -> tuple[str, str]:
     return "", ""
 
 
+_PR_HOSTS = ("github.com", "bitbucket.org")
+
+
+def _pr_origin(url: str) -> bool:
+    try:
+        u = urlsplit(url)
+    except ValueError:
+        return False
+    return u.scheme == "https" and u.netloc in _PR_HOSTS and url.startswith(f"https://{u.netloc}/")
+
+
 def _pr_result(raw: object) -> dict | None:
     """Only the PR link of a run's result, for the list rows."""
     try:
@@ -64,7 +76,7 @@ def _pr_result(raw: object) -> dict | None:
     except ValueError:
         return None
     url = res.get("pr_url") if isinstance(res, dict) else None
-    return {"pr_url": url} if isinstance(url, str) and url.startswith("https://github.com/") else None
+    return {"pr_url": url} if isinstance(url, str) and _pr_origin(url) else None
 
 
 def _summary(store: Store, who: Principal, row: dict, handles: dict[str, str], shares: dict[str, str] | None = None) -> dict:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import Callable
 
-from slcloud.adapters import _GITHUB_TOKEN, _SECRET, redact
+from slcloud.adapters import _ATLASSIAN_TOKEN, _LAST4_TOKENS, _SECRET, redact
 from slcloud.vault import mask
 
 MAX_TEXT = 4000
@@ -20,12 +20,18 @@ def rel(path):
 _KINDS = {"text", "thinking", "tool", "file", "status", "agent"}
 _TEXTY = ("text", "thinking")
 # A trailing key that may still grow, or a trailing start of a key marker.
-_OPEN_KEY = re.compile(r"\b(?:sk-|key-|AIza|ghp_|github_pat_|gho_|ghu_|ghs_|ghr_)[A-Za-z0-9_\-]*\Z")
-# Proper prefixes of the GitHub markers, so a marker split across chunks is held back.
+_OPEN_KEY = re.compile(
+    r"\b(?:sk-|key-|AIza|ghp_|github_pat_|gho_|ghu_|ghs_|ghr_)[A-Za-z0-9_\-]*\Z"
+    r"|\bATATT[A-Za-z0-9_=\-]*\Z"
+)
+# Proper prefixes of the GitHub and Atlassian markers, so a marker split across chunks is held back.
 _GITHUB_MARKS = ("github_pat_", "gho_", "ghu_", "ghs_", "ghr_")
 _GITHUB_PARTIALS = sorted({m[:k] for m in _GITHUB_MARKS for k in range(1, len(m))})
+_ATLASSIAN_MARK = "ATATT"
+_ATLASSIAN_PARTIALS = sorted({_ATLASSIAN_MARK[:k] for k in range(1, len(_ATLASSIAN_MARK))})
 _OPEN_MARK = re.compile(
-    r"\b(?:s|sk|k|ke|key|A|AI|AIz|g|gh|ghp|" + "|".join(_GITHUB_PARTIALS) + r")\Z"
+    r"\b(?:s|sk|k|ke|key|A|AI|AIz|g|gh|ghp|"
+    + "|".join(_GITHUB_PARTIALS + _ATLASSIAN_PARTIALS) + r")\Z"
 )
 
 
@@ -67,6 +73,7 @@ class Capture:
 
     def _spans(self, joined: str) -> list[tuple[int, int]]:
         spans = [m.span() for m in _SECRET.finditer(joined)]
+        spans.extend(m.span() for m in _ATLASSIAN_TOKEN.finditer(joined))
         for sec in self.secrets:
             if not sec:
                 continue
@@ -110,7 +117,7 @@ class Capture:
             for start, stop in crossing:
                 if raw and start < end and stop > offset:
                     pieces.extend((joined[cursor:max(start, offset)], "***"))
-                    if stop <= end and _GITHUB_TOKEN.fullmatch(joined[start:stop]):
+                    if stop <= end and any(rx.fullmatch(joined[start:stop]) for rx in _LAST4_TOKENS):
                         pieces.append(joined[stop - 4:stop])  # token fully known: ***last4
                     cursor = min(stop, end)
             pieces.append(joined[cursor:end])

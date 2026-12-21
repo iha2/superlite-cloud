@@ -317,6 +317,14 @@ def _token_dir(deps: Deps, task_id: str) -> str:
     return os.path.join(deps.settings.data_dir, "gitcreds", task_id)
 
 
+def _commit_email(cred, member_email: str) -> str:
+    """Bitbucket: the member's cloud email first (the Atlassian email is only for API auth).
+    GitHub is unchanged: the credential's own email, else the member's."""
+    if cred is None or cred.host == "bitbucket":
+        return member_email or (cred.email if cred is not None else None) or ""
+    return cred.email or member_email
+
+
 def git_identity(deps: Deps, task):
     """(cred, sandbox git env, host) for one run: the starter's git identity, and their sealed
     credential for the repo's host when they have one. A credential's token is written to
@@ -343,7 +351,7 @@ def git_identity(deps: Deps, task):
         if for_ is not None and for_("/x") == "/x":  # no container (ProcessRunner): read the host file
             token_path = os.path.join(d, "git-token")
     name = (cred.name or cred.login) if cred is not None else ""
-    env = sandboxgit.git_env(cred, name or handle, (cred.email if cred is not None else None) or email,
+    env = sandboxgit.git_env(cred, name or handle, _commit_email(cred, email),
                              token_path)
     return cred, env, host
 
@@ -468,7 +476,7 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
         cred, gitenv, host = git_identity(deps, task)
         if cred is not None:  # the hand-back commit is authored by the host profile name
             secrets.append(cred.token)
-            nm, em = cred.name or cred.login or who["GIT_AUTHOR_NAME"], cred.email or who["GIT_AUTHOR_EMAIL"]
+            nm, em = cred.name or cred.login or who["GIT_AUTHOR_NAME"], _commit_email(cred, who["GIT_AUTHOR_EMAIL"])
             try:
                 who = {**who, **gitops.author_env(nm, em)}
             except Rejected:  # an odd profile name must not fail the run: keep the starter's identity

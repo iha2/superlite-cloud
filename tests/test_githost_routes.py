@@ -130,3 +130,17 @@ def test_real_app_wiring_isolates_members(tmp_path, monkeypatch):
         assert len(c.get("/api/git-hosts", headers=h[bob]).json()) == 1
         raw = a.state.store.query("SELECT ciphertext FROM git_credentials")[0]["ciphertext"]
         assert GOOD not in raw
+
+
+def test_bearer_put_bitbucket_passes_email():
+    c, creds = client()
+    r = c.put("/api/git-hosts/bitbucket", json={"token": GOOD, "email": "atl@x.io"})
+    assert r.status_code == 200 and r.json()["host"] == "bitbucket"
+    assert creds.rows[("m1", "bitbucket")]["email"] == "atl@x.io"
+    assert GOOD not in r.text
+
+
+def test_bearer_delete_bitbucket():
+    c, creds = client()
+    c.put("/api/git-hosts/bitbucket", json={"token": GOOD, "email": "atl@x.io"})
+    assert c.delete("/api/git-hosts/bitbucket").status_code == 200

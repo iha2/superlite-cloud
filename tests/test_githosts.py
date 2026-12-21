@@ -116,3 +116,26 @@ def test_migrate_creates_git_credentials(tmp_path):
     from slcloud import migrate
     migrate.apply(st, str(tmp_path), "9.9.9")
     assert st.query("SELECT name FROM sqlite_master WHERE name='git_credentials'")
+
+
+def test_save_bitbucket_stores_email(env):
+    st, gc = env
+    out = gc.save("m1", "bitbucket", "ATATTgood9012", email="ada@x.io")
+    assert out["host"] == "bitbucket"
+    assert st.query("SELECT email FROM git_credentials WHERE member='m1' AND host='bitbucket'")[0]["email"] == "ada@x.io"
+
+
+def test_for_run_bitbucket_username(env):
+    st, gc = env
+    mid = members.create_member(st, "w1", "pat", "pat@example.com", "member")
+    gc.save(mid, "bitbucket", "ATATTgood9012", email="ada@x.io")
+    c = gc.for_run(mid, "bitbucket")
+    assert (c.host, c.token, c.username, c.email) == (
+        "bitbucket", "ATATTgood9012", "x-bitbucket-api-token-auth", "ada@x.io")
+    assert gc.for_run(mid, "github") is None
+
+
+def test_bitbucket_cross_member_isolation(env):
+    _, gc = env
+    gc.save("m1", "bitbucket", "ATATTgood9012", email="ada@x.io")
+    assert gc.for_run("m2", "bitbucket") is None and gc.list("m2") == []

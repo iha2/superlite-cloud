@@ -12,8 +12,15 @@ import { Confirm } from "@/components/Confirm";
 import { wsApi } from "@/lib/apiWorkspace";
 import type { GitHost } from "@/lib/types";
 
-const LABELS: Record<string, string> = { github: "GitHub" };
+const LABELS: Record<string, string> = { github: "GitHub", bitbucket: "Bitbucket" };
 const label = (h: string) => LABELS[h] ?? h;
+const NEEDS_EMAIL = new Set(["bitbucket"]);
+const HINTS: Record<string, string> = {
+  github:
+    "Paste a fine-grained personal access token with these repository permissions: Contents read and write, Pull requests read and write, Metadata read.",
+  bitbucket:
+    "Paste a Bitbucket API token with your Atlassian account email. Scopes: read:user:bitbucket, read:repository:bitbucket, write:repository:bitbucket, read:pullrequest:bitbucket, write:pullrequest:bitbucket.",
+};
 const ERRORS: Record<string, string> = {
   access_denied: "GitHub access was denied",
   exchange_failed: "GitHub sign-in failed, try again",
@@ -23,6 +30,7 @@ const ERRORS: Record<string, string> = {
 export function GitHosts({ connected = null, error: urlError = null }: { connected?: string | null; error?: string | null }) {
   const [hosts, setHosts] = useState<GitHost[]>([]);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [emails, setEmails] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(urlError ? (ERRORS[urlError] ?? "GitHub sign-in failed") : null);
   const [notice, setNotice] = useState<string | null>(connected ? `Connected to ${label(connected)}` : null);
   const [removing, setRemoving] = useState<GitHost | null>(null);
@@ -34,7 +42,9 @@ export function GitHosts({ connected = null, error: urlError = null }: { connect
 
   async function save(host: string) {
     const token = drafts[host] ?? "";
-    const r = await wsApi.putGitHost(host, token);
+    const r = NEEDS_EMAIL.has(host)
+      ? await wsApi.putGitHost(host, token, (emails[host] ?? "").trim())
+      : await wsApi.putGitHost(host, token);
     setDrafts((d) => ({ ...d, [host]: "" }));
     setNotice(null);
     if ("error" in r) {
@@ -88,6 +98,14 @@ export function GitHosts({ connected = null, error: urlError = null }: { connect
             )}
           </HStack>
           <HStack gap={3} align="end">
+            {NEEDS_EMAIL.has(h.host) && (
+              <TextInput
+                label={`${label(h.host)} Atlassian email`}
+                type="email"
+                value={emails[h.host] ?? ""}
+                onChange={(v) => setEmails((d) => ({ ...d, [h.host]: v }))}
+              />
+            )}
             <TextInput
               label={`${label(h.host)} token`}
               type="password"
@@ -96,10 +114,7 @@ export function GitHosts({ connected = null, error: urlError = null }: { connect
             />
             <Button label={`Save ${label(h.host)} token`} clickAction={() => save(h.host)} />
           </HStack>
-          <Text color="secondary">
-            Paste a fine-grained personal access token with these repository permissions: Contents read and write,
-            Pull requests read and write, Metadata read.
-          </Text>
+          <Text color="secondary">{HINTS[h.host] ?? "Paste an access token."}</Text>
         </VStack>
       ))}
       <Confirm

@@ -5,7 +5,7 @@ import subprocess
 
 import pytest
 
-from slcloud import githosts, gitops, pullrequest, worker
+from slcloud import githosts, gitops, hostapi, pullrequest, worker
 from slcloud.githost_types import Account
 from slcloud.sandbox import ProcessRunner
 from test_worker import env, submit  # noqa: F401 - fixtures and helpers shared with test_worker
@@ -252,3 +252,74 @@ def test_odd_profile_name_does_not_fail_run(gh, monkeypatch):
     t = submit(gh, "Fix the login redirect")
     r = worker.run_task(t, gh.deps)
     assert r.status == "done", r.error
+
+
+BB_TOKEN = "ATATTbbsecret1234567890abcd"
+
+
+def bb_connect(env, atlassian="ada@atlassian.io"):
+    env.creds.save(env.chris, "bitbucket", BB_TOKEN, atlassian)
+
+
+def bb_task(env):
+    t = submit(env, "Fix the login redirect")
+    t.repo = "https://bitbucket.org/acme/web"
+    return t
+
+
+def test_bitbucket_run_gets_cred_and_env(gh):
+    bb_connect(gh)
+    t = bb_task(gh)
+    cred, e, host = worker.git_identity(gh.deps, t)
+    assert host == "bitbucket" and cred.host == "bitbucket" and cred.username == "x-bitbucket-api-token-auth"
+    assert e["BKT_TOKEN"] == BB_TOKEN and e["BKT_USERNAME"] == "ada@atlassian.io"
+    assert e["BKT_HOST"] == "https://bitbucket.org"
+    n = int(e["GIT_CONFIG_COUNT"])
+    c = {e[f"GIT_CONFIG_KEY_{i}"]: e[f"GIT_CONFIG_VALUE_{i}"] for i in range(n)}
+    helper = c["credential.https://bitbucket.org.helper"]
+    assert BB_TOKEN not in helper and "x-bitbucket-api-token-auth" in helper
+    import shutil
+    shutil.rmtree(tokdir(gh, t), ignore_errors=True)
+
+
+def test_commit_email_is_member_email_for_bitbucket(gh):
+    bb_connect(gh)
+    t = bb_task(gh)
+    cred, e, _ = worker.git_identity(gh.deps, t)
+    n = int(e["GIT_CONFIG_COUNT"])
+    c = {e[f"GIT_CONFIG_KEY_{i}"]: e[f"GIT_CONFIG_VALUE_{i}"] for i in range(n)}
+    assert c["user.email"] == "chris@example.com" and cred.email == "ada@atlassian.io"
+    import shutil
+    shutil.rmtree(tokdir(gh, t), ignore_errors=True)
+
+
+def test_bitbucket_author_override_keeps_factory_committer(gh, monkeypatch):
+    bb_connect(gh)
+    t = submit(gh, "Fix the login redirect")
+    monkeypatch.setattr(hostapi, "host_for_repo", lambda url: "bitbucket")
+    r = worker.run_task(t, gh.deps)
+    assert r.status == "done", r.error
+    out = subprocess.run(["git", "-C", gh.origin, "log", "-1", "--format=%an <%ae>|%cn <%ce>", r.result["branch"]],
+                         capture_output=True, text=True, check=True).stdout.strip()
+    assert out.endswith("<chris@example.com>|superlite <superlite@localhost>"), out
+
+
+def test_github_commit_email_unchanged(gh):
+    connect(gh, email="other@example.com")
+    t = submit(gh, "Fix the login redirect")
+    r = worker.run_task(t, gh.deps)
+    assert r.status == "done", r.error
+    out = subprocess.run(["git", "-C", gh.origin, "log", "-1", "--format=%ae|%ce", r.result["branch"]],
+                         capture_output=True, text=True, check=True).stdout.strip()
+    assert out == "other@example.com|superlite@localhost"
+
+
+def test_bitbucket_token_in_secrets(gh, monkeypatch):
+    bb_connect(gh)
+    t = submit(gh, "Fix the login redirect")
+    monkeypatch.setattr(hostapi, "host_for_repo", lambda url: "bitbucket")
+    monkeypatch.setattr(gitops, "safe_hand_back",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError(f"denied {BB_TOKEN}")))
+    r = worker.run_task(t, gh.deps)
+    assert r.status == "failed" and BB_TOKEN not in r.error and "denied" in r.error
+    assert not os.path.exists(tokdir(gh, t))

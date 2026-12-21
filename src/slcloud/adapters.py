@@ -36,10 +36,14 @@ _SECRET = re.compile(
     r"|\b(?:github_pat_|gho_|ghu_|ghs_|ghr_)[A-Za-z0-9_]{8,}"
 )
 _GITHUB_TOKEN = re.compile(r"\b(?:github_pat_|gho_|ghu_|ghs_|ghr_)[A-Za-z0-9_]{8,}")
+_ATLASSIAN_TOKEN = re.compile(r"\bATATT[A-Za-z0-9_=\-]{20,}")
+# Tokens that show as ***last4 rather than [redacted].
+_LAST4_TOKENS = (_GITHUB_TOKEN, _ATLASSIAN_TOKEN)
 
 
 def redact(text: str) -> str:
-    text = _GITHUB_TOKEN.sub(lambda m: "***" + m.group(0)[-4:], text)
+    for rx in _LAST4_TOKENS:
+        text = rx.sub(lambda m: "***" + m.group(0)[-4:], text)
     return _SECRET.sub("[redacted]", text)
 
 

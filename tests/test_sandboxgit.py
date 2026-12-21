@@ -76,3 +76,63 @@ def test_push_url_sets_origin_pushurl(tmp_path):
     run_env(env, "remote", "add", "origin", "https://github.com/o/r", cwd=tmp_path)
     assert run_env(env, "remote", "get-url", "--push", "origin",
                    cwd=tmp_path).stdout.strip() == "https://github.com/o/r.git"
+
+
+BB_TOKEN = "ATATTgood9012"
+
+
+def bb_cred(email="ada@x.io"):
+    return RunCred("bitbucket", BB_TOKEN, "bb", "Bee Bee", "x-bitbucket-api-token-auth", email)
+
+
+def config_pairs(env):
+    return {env[f"GIT_CONFIG_KEY_{i}"]: env[f"GIT_CONFIG_VALUE_{i}"]
+            for i in range(int(env["GIT_CONFIG_COUNT"]))}
+
+
+def test_bitbucket_helper_scoped_to_host(tmp_path):
+    p = sandboxgit.write_token_file(str(tmp_path), BB_TOKEN)
+    env = sandboxgit.git_env(bb_cred(), "Bee Bee", "ada@cloud.io", p)
+    assert "credential.https://bitbucket.org.helper" in config_pairs(env)
+    assert all(BB_TOKEN not in v for k, v in env.items() if k.startswith("GIT_CONFIG_VALUE"))
+    ok = run_env(env, "credential", "fill", inp="protocol=https\nhost=bitbucket.org\n\n")
+    assert "username=x-bitbucket-api-token-auth" in ok.stdout
+    assert f"password={BB_TOKEN}" in ok.stdout
+    for host in ("evil.example", "github.com"):
+        r = run_env(env, "credential", "fill", inp=f"protocol=https\nhost={host}\n\n")
+        assert BB_TOKEN not in r.stdout and BB_TOKEN not in r.stderr
+
+
+def test_bitbucket_bkt_env(tmp_path):
+    p = sandboxgit.write_token_file(str(tmp_path), BB_TOKEN)
+    env = sandboxgit.git_env(bb_cred(), "Bee Bee", "ada@cloud.io", p)
+    assert env["BKT_HOST"] == "https://bitbucket.org"
+    assert env["BKT_TOKEN"] == BB_TOKEN
+    assert env["BKT_USERNAME"] == "ada@x.io"
+
+
+def test_bitbucket_no_gh_token(tmp_path):
+    p = sandboxgit.write_token_file(str(tmp_path), BB_TOKEN)
+    env = sandboxgit.git_env(bb_cred(), "Bee Bee", "ada@cloud.io", p)
+    assert "GH_TOKEN" not in env
+
+
+def test_bitbucket_no_bkt_username_without_email(tmp_path):
+    p = sandboxgit.write_token_file(str(tmp_path), BB_TOKEN)
+    env = sandboxgit.git_env(bb_cred(email=None), "Bee Bee", "ada@cloud.io", p)
+    assert "BKT_USERNAME" not in env
+    assert env["BKT_HOST"] == "https://bitbucket.org"
+    assert env["BKT_TOKEN"] == BB_TOKEN
+
+
+def test_github_env_unchanged(tmp_path):
+    p = sandboxgit.write_token_file(str(tmp_path), TOKEN)
+    env = sandboxgit.git_env(cred(), "Octo Cat", "ada@cloud.io", p)
+    assert set(env) == {"GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0",
+                        "GIT_CONFIG_KEY_1", "GIT_CONFIG_VALUE_1", "GIT_CONFIG_KEY_2",
+                        "GIT_CONFIG_VALUE_2", "GH_TOKEN"}
+    assert env["GIT_CONFIG_COUNT"] == "3"
+    assert env["GIT_CONFIG_VALUE_0"] == "Octo Cat"
+    assert env["GIT_CONFIG_VALUE_1"] == "ada@cloud.io"
+    assert env["GIT_CONFIG_KEY_2"] == "credential.https://github.com.helper"
+    assert env["GH_TOKEN"] == TOKEN

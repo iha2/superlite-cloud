@@ -66,3 +66,89 @@ def test_urllib_http_unreachable(monkeypatch):
     with pytest.raises(Rejected) as e:
         hostapi.urllib_http("GET", "https://api.github.com/user", {"Authorization": f"Bearer {GOOD}"}, None)
     assert str(e.value) == "cannot reach api.github.com"
+
+
+BB = "ATATTgood9012"
+
+
+def bb_fake(code=200, data=None, seen=None):
+    def http(method, url, headers, body):
+        if seen is not None:
+            seen.append((method, url, headers, body))
+        return code, {"username": "bb", "display_name": "Bee Bee"} if data is None else data
+    return http
+
+
+def test_bitbucket_needs_email():
+    for email in (None, ""):
+        with pytest.raises(Rejected) as e:
+            hostapi.validate("bitbucket", BB, email, bb_fake())
+        assert str(e.value) == "Bitbucket needs your Atlassian account email"
+
+
+def test_bitbucket_basic_auth_header():
+    import base64
+    seen = []
+    a = hostapi.validate("bitbucket", BB, "ada@x.io", bb_fake(seen=seen))
+    assert a == Account("bb", "Bee Bee", [], None)
+    assert seen[0][:2] == ("GET", "https://api.bitbucket.org/2.0/user")
+    assert seen[0][2]["Authorization"] == "Basic " + base64.b64encode(f"ada@x.io:{BB}".encode()).decode()
+
+
+def test_bitbucket_scope_403_message():
+    with pytest.raises(Rejected) as e:
+        hostapi.validate("bitbucket", BB, "ada@x.io", bb_fake(403, {"error": {"message": "Your credentials lack one or more required privilege scopes."}}))
+    assert str(e.value) == ("bitbucket: token lacks a required scope (read:user:bitbucket, "
+                            "read:repository:bitbucket, write:repository:bitbucket, "
+                            "read:pullrequest:bitbucket, write:pullrequest:bitbucket)")
+
+
+def test_bitbucket_401_rejected():
+    with pytest.raises(Rejected) as e:
+        hostapi.validate("bitbucket", BB, "ada@x.io", bb_fake(401, {}))
+    assert str(e.value) == "bitbucket rejected the token (HTTP 401)"
+
+
+def test_bitbucket_plain_403_rejected():
+    with pytest.raises(Rejected) as e:
+        hostapi.validate("bitbucket", BB, "ada@x.io", bb_fake(403, {}))
+    assert str(e.value) == "bitbucket rejected the token (HTTP 403)"
+
+
+def test_bitbucket_message_has_no_token():
+    for code, data in ((401, {}), (403, {"error": {"message": f"scope {BB}"}}), (500, {})):
+        with pytest.raises(Rejected) as e:
+            hostapi.validate("bitbucket", BB, "ada@x.io", bb_fake(code, data))
+        assert BB not in str(e.value)
+
+
+def test_bitbucket_name_falls_back():
+    a = hostapi.validate("bitbucket", BB, "ada@x.io", bb_fake(data={"username": "bb"}))
+    assert a == Account("bb", "bb", [], None)
+    a = hostapi.validate("bitbucket", BB, "ada@x.io", bb_fake(data={"nickname": "nn"}))
+    assert a.login == "nn"
+
+
+def test_host_for_repo_bitbucket():
+    assert hostapi.host_for_repo("https://bitbucket.org/ws/r.git") == "bitbucket"
+    assert hostapi.host_for_repo("git@bitbucket.org:ws/r.git") == "bitbucket"
+
+
+def test_gitlab_still_unsupported():
+    assert hostapi.host_for_repo("https://gitlab.com/o/r") is None
+    with pytest.raises(Rejected, match="unsupported host: gitlab"):
+        hostapi.validate("gitlab", BB, "ada@x.io", bb_fake())
+
+
+def test_urllib_http_authorization_not_redirect_forwarded(monkeypatch):
+    seen = {}
+
+    def fake(req, timeout=None):
+        seen["redirected"] = dict(req.headers)
+        seen["unredirected"] = dict(req.unredirected_hdrs)
+        raise urllib.error.URLError("stop")
+    monkeypatch.setattr(hostapi.urllib.request, "urlopen", fake)
+    with pytest.raises(Rejected):
+        hostapi.urllib_http("GET", "https://api.bitbucket.org/2.0/user", {"Authorization": "Basic abc"}, None)
+    assert "Authorization" not in seen["redirected"]
+    assert seen["unredirected"] == {"Authorization": "Basic abc"}

@@ -6,7 +6,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException
 from .errors import Rejected
 from .vault import mask
 
-HOSTS = ("github",)
+HOSTS = ("github", "bitbucket")
 
 
 def make_router(creds, whoami) -> APIRouter:

@@ -15,7 +15,7 @@ from slcloud.errors import Conflict, HandleTaken, Rejected
 
 USAGE = ("usage: slcloud init [name] --member H [--email E]|operator add <handle>|token create <ws> <role> --member H [--email E]|member list|rename|email|role"
          "|invite H [--email E]|backup FILE|restore FILE|key set <provider>|connect <agent>|sync|serve|worker"
-         "|git-token set|list|remove <host>")
+         "|git-token set <host> [--email E]|list|remove <host>")
 
 
 def _http(method: str, url: str, token: str, body: dict | None):
@@ -128,7 +128,7 @@ def _masked(text: str, secrets: list[str]) -> str:
     return mask(text, secrets)
 
 
-def _git_set(host, env, http, stdin, out, err) -> int:
+def _git_set(host, email, env, http, stdin, out, err) -> int:
     c = _client(env, err)
     if not c:
         return 1
@@ -137,7 +137,8 @@ def _git_set(host, env, http, stdin, out, err) -> int:
     if not git_token:
         err.write("no token on stdin\n")
         return 1
-    status, data = http("PUT", f"{url}/api/git-hosts/{host}", token, {"token": git_token})
+    body = {"token": git_token} if email is None else {"token": git_token, "email": email}
+    status, data = http("PUT", f"{url}/api/git-hosts/{host}", token, body)
     secrets = [git_token, token]
     data = data if isinstance(data, dict) else {}
     if status == 200 and data.get("works"):
@@ -193,14 +194,23 @@ def _git_token(args: list[str], env, http, stdin, out, err) -> int:
     sub, rest = (args[0] if args else ""), args[1:]
     if sub == "list" and not rest:
         return _git_list(env, http, out, err)
-    if sub in ("set", "remove") and len(rest) == 1 and not rest[0].startswith("--"):
-        host = rest[0]
+    if sub in ("set", "remove"):
+        parsed = _opts(rest, ("email",) if sub == "set" else ())
+        if parsed is None or len(parsed[0]) != 1:
+            return _usage(err)
+        host, email = parsed[0][0], parsed[1].get("email")
         if host not in HOSTS:
             err.write(f"unsupported host: {host}\n")
             return 1
-        if sub == "set":
-            return _git_set(host, env, http, stdin, out, err)
-        return _git_remove(host, env, http, out, err)
+        if sub == "remove":
+            return _git_remove(host, env, http, out, err)
+        if host == "bitbucket" and not email:
+            err.write("git-token set bitbucket needs --email <atlassian email>\n")
+            return 2
+        if host != "bitbucket" and email is not None:
+            err.write("--email is only for bitbucket\n")
+            return 2
+        return _git_set(host, email, env, http, stdin, out, err)
     return _usage(err)
 
 

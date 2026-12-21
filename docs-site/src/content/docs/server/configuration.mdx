@@ -48,6 +48,8 @@ Keep `.env` out of version control. If you lose `SLCLOUD_MASTER_KEY`, the stored
 
 Register an OAuth App on GitHub with the callback `${SLCLOUD_URL}/web/api/git-hosts/github/callback` (locally `http://localhost:8787/web/api/git-hosts/github/callback`). Members authorise the scope `repo read:user`.
 
+Bitbucket has no OAuth App here. Members paste an API token with their Atlassian email instead, so there is no Bitbucket variable to set. See [the sandbox](/superlite-cloud/run/sandbox-and-keys/).
+
 ## Example: the first `.env`
 
 ```sh

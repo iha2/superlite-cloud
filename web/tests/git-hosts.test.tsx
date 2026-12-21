@@ -27,6 +27,10 @@ const wrap = (n: React.ReactNode) =>
     </Theme>,
   );
 const off = (oauth: boolean) => [{ host: "github", connected: false, oauth }];
+const bb = (connected: boolean) =>
+  connected
+    ? { host: "bitbucket", connected: true, login: "bob", last4: "9876", source: "pat", oauth: false }
+    : { host: "bitbucket", connected: false, oauth: false };
 const on = { host: "github", connected: true, login: "octo", last4: "1234", source: "pat", oauth: true };
 
 beforeEach(() => vi.clearAllMocks());
@@ -119,5 +123,44 @@ describe("git hosts tab", () => {
     cleanup();
     wrap(<GitHosts error="access_denied" />);
     expect(await screen.findByText("GitHub access was denied")).toBeTruthy();
+  });
+
+  it("bitbucket paste asks for email and token", async () => {
+    w.gitHosts.mockResolvedValueOnce([bb(false)]).mockResolvedValue([bb(true)]);
+    w.putGitHost.mockResolvedValue({ host: "bitbucket", login: "bob", last4: "9876", works: true, message: "connected as bob" });
+    wrap(<GitHosts />);
+    await screen.findByText("Not connected");
+    fireEvent.change(screen.getByLabelText("Bitbucket Atlassian email"), { target: { value: "bob@x.io" } });
+    fireEvent.change(screen.getByLabelText("Bitbucket token"), { target: { value: "ATATTsecret9876" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save Bitbucket token" }));
+    expect(await screen.findByText(/Connected as bob/)).toBeTruthy();
+    expect(w.putGitHost).toHaveBeenCalledWith("bitbucket", "ATATTsecret9876", "bob@x.io");
+    expect(document.body.textContent).not.toContain("ATATTsecret9876");
+    expect((screen.getByLabelText("Bitbucket token") as HTMLInputElement).value).toBe("");
+  });
+
+  it("bitbucket row has no Connect button", async () => {
+    w.gitHosts.mockResolvedValue([bb(false)]);
+    wrap(<GitHosts />);
+    await screen.findByText("Not connected");
+    expect(screen.queryByRole("link", { name: /Connect/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Connect Bitbucket/ })).toBeNull();
+  });
+
+  it("bitbucket connected shows login and last4", async () => {
+    w.gitHosts.mockResolvedValue([bb(true)]);
+    wrap(<GitHosts />);
+    expect(await screen.findByText(/Connected as bob/)).toBeTruthy();
+    expect(screen.getByText(/\u20269876/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Disconnect Bitbucket" })).toBeTruthy();
+  });
+
+  it("github row unchanged", async () => {
+    w.gitHosts.mockResolvedValue([...off(true), bb(false)]);
+    wrap(<GitHosts />);
+    await screen.findByText("GitHub");
+    expect(screen.getByRole("link", { name: "Connect GitHub" })).toBeTruthy();
+    expect(screen.queryByLabelText("GitHub Atlassian email")).toBeNull();
+    expect(screen.getByLabelText("GitHub token")).toBeTruthy();
   });
 });

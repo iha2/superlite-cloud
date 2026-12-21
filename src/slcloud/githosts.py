@@ -7,8 +7,8 @@ from slcloud.errors import Rejected
 from slcloud.githost_types import RunCred
 from slcloud.vault import _tail, mask
 
-HOSTS = ("github",)
-USERNAMES = {"github": "x-access-token"}
+HOSTS = ("github", "bitbucket")
+USERNAMES = {"github": "x-access-token", "bitbucket": "x-bitbucket-api-token-auth"}
 
 
 class GitCreds:

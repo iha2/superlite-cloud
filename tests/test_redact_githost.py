@@ -82,3 +82,52 @@ def test_capture_split_token_shows_last4():
     text = "".join(e[2]["text"] for e in ev)
     assert tok not in text and "Zq8Xw3Lm" not in text and "9Pv2Rt5Yu" not in text
     assert "***HFOu" in text and "done" in text
+
+
+ATATT = "ATATTsynthetic0abcdefghijklmnopqrstu=Z9Q8W7E6"
+
+
+def test_atatt_last4():
+    out = redact("token ATATTsynthetic0abcdefghijklmnopqrstu=Z9Q8W7E6 end")
+    assert out == "token ***W7E6 end"
+    _no_leak(out, ATATT, "W7E6")
+
+
+def test_atatt_split_chunk_capture():
+    # Every two-chunk split of the token must hide the body and keep the last 4.
+    for split in range(1, len(ATATT)):
+        c, ev = make()
+        for chunk in ("tok " + ATATT[:split], ATATT[split:] + " done"):
+            c.feed({"kind": "text", "text": chunk})
+        c.flush()
+        text = "".join(e[2]["text"] for e in ev)
+        assert ATATT not in text, split
+        assert "***W7E6" in text and "done" in text, split
+        body = ATATT[5:-4]
+        assert all(body[i:i + 5] not in text for i in range(len(body) - 4)), split
+
+
+def test_echo_bkt_token():
+    out = redact(f"$ echo $BKT_TOKEN\n{ATATT}\n")
+    assert out == "$ echo $BKT_TOKEN\n***W7E6\n"
+    _no_leak(out, ATATT, "W7E6")
+
+
+def test_no_5char_run_of_atatt_body():
+    body = ATATT[5:]
+    out = redact(f"x {ATATT} y")
+    assert all(body[i:i + 5] not in out for i in range(len(body) - 4))
+    c, ev = make()
+    for chunk in (ATATT[:3], ATATT[3:12], ATATT[12:]):
+        c.feed({"kind": "text", "text": chunk})
+    c.flush()
+    text = "".join(e[2]["text"] for e in ev)
+    assert all(body[i:i + 5] not in text for i in range(len(body) - 4))
+
+
+def test_github_rules_unchanged():
+    assert redact(f"tok {PAT} done") == "tok ***HFOu done"
+    assert redact("x gho_AbCdEf123456 y") == "x ***3456 y"
+    assert redact("x ghp_AbCdEf1234567890abcd y") == "x [redacted] y"
+    assert redact("x sk-AbCdEf1234567890abcd y") == "x [redacted] y"
+    assert _OPEN_KEY.search("tok ATATT3xF") is not None

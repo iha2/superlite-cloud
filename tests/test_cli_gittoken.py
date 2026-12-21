@@ -68,9 +68,9 @@ def test_set_no_token_on_stdin():
 
 def test_set_unsupported_host():
     post = Poster(200, {"works": True})
-    code, out, err = run(["git-token", "set", "bitbucket"], post, stdin=GIT + "\n")
+    code, out, err = run(["git-token", "set", "gitlab"], post, stdin=GIT + "\n")
     assert code == 1
-    assert err == "unsupported host: bitbucket\n"
+    assert err == "unsupported host: gitlab\n"
     assert post.calls == []
 
 
@@ -126,12 +126,68 @@ def test_remove_unsupported_host():
 
 
 def test_usage_lists_git_token():
-    assert "git-token set|list|remove <host>" in cli.USAGE
+    assert "git-token set <host> [--email E]|list|remove <host>" in cli.USAGE
 
 
 def test_bad_git_token_args_print_usage():
     for argv in (["git-token"], ["git-token", "set"], ["git-token", "list", "x"],
-                 ["git-token", "set", "github", "--email", "a@b"], ["git-token", "nope", "github"]):
+                 ["git-token", "remove", "github", "--email", "a@b"], ["git-token", "nope", "github"]):
         code, out, err = run(argv)
         assert code == 2, argv
         assert err == cli.USAGE + "\n" and out == "", argv
+
+
+# --- bitbucket ---------------------------------------------------------------
+
+import pytest
+
+from slcloud import githosts
+
+ATT = "ATATTgood9012"
+
+
+@pytest.fixture
+def bb(monkeypatch):
+    monkeypatch.setattr(githosts, "HOSTS", ("github", "bitbucket"))
+
+
+def test_set_bitbucket_sends_email(bb):
+    post = Poster(200, {"works": True, "last4": "9012", "login": "bb"})
+    code, out, err = run(["git-token", "set", "bitbucket", "--email", "ada@x.io"], post, stdin=ATT)
+    assert code == 0
+    assert post.calls == [("PUT", f"{URL}/api/git-hosts/bitbucket", TOKEN,
+                           {"token": ATT, "email": "ada@x.io"})]
+    assert out == "bitbucket: saved (…9012, login bb)\n"
+    assert ATT not in out + err
+
+
+def test_set_bitbucket_email_before_host(bb):
+    post = Poster(200, {"works": True, "last4": "9012", "login": "bb"})
+    code, _, _ = run(["git-token", "set", "--email", "ada@x.io", "bitbucket"], post, stdin=ATT)
+    assert code == 0 and post.calls[0][3]["email"] == "ada@x.io"
+
+
+def test_set_bitbucket_without_email_exits_2(bb):
+    post = Poster()
+    code, out, err = run(["git-token", "set", "bitbucket"], post, stdin=ATT)
+    assert code == 2 and post.calls == []
+    assert err == "git-token set bitbucket needs --email <atlassian email>\n"
+    assert ATT not in out + err
+
+
+def test_email_rejected_for_github(bb):
+    post = Poster()
+    code, _, err = run(["git-token", "set", "github", "--email", "a@x.io"], post, stdin=GIT)
+    assert code == 2 and post.calls == []
+    assert err == "--email is only for bitbucket\n"
+
+
+def test_remove_bitbucket_and_no_email_flag_on_remove(bb):
+    post = Poster(200, {})
+    assert run(["git-token", "remove", "bitbucket"], post)[0] == 0
+    assert run(["git-token", "remove", "bitbucket", "--email", "a@x.io"], post)[0] == 2
+
+
+def test_usage_shows_email():
+    code, _, err = run(["git-token"])
+    assert code == 2 and "git-token set <host> [--email E]" in err

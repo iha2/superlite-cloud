@@ -34,8 +34,8 @@ export const wsApi = {
     return errOf(await call("DELETE", `/provider-keys/${enc(provider)}`));
   },
   gitHosts: () => list<GitHost>("/git-hosts"),
-  async putGitHost(host: string, token: string): Promise<GitHostSaved | { error: string }> {
-    const r = await call("PUT", `/git-hosts/${enc(host)}`, { token });
+  async putGitHost(host: string, token: string, email?: string): Promise<GitHostSaved | { error: string }> {
+    const r = await call("PUT", `/git-hosts/${enc(host)}`, email ? { token, email } : { token });
     return r.ok ? (r.json as GitHostSaved) : { error: errOf(r).error ?? "request failed" };
   },
   async deleteGitHost(host: string): Promise<Err> {

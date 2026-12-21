@@ -8,8 +8,9 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .githost_types import RunCred
 
-_HOSTNAMES = {"github": "github.com"}
+_HOSTNAMES = {"github": "github.com", "bitbucket": "bitbucket.org"}
 _CLI_VARS = {"github": "GH_TOKEN"}
+_BKT_HOST = "https://bitbucket.org"
 
 
 def write_token_file(dir: str, token: str) -> str:
@@ -37,7 +38,13 @@ def git_env(cred: RunCred | None, name: str, email: str, token_path: str | None,
             f"printf 'password=%s\\n' \"$(cat {shlex.quote(token_path)})\"; }}; f"
         )
         pairs.append((f"credential.https://{host}.helper", helper))
-        env[_CLI_VARS[cred.host]] = cred.token
+        if cred.host in _CLI_VARS:
+            env[_CLI_VARS[cred.host]] = cred.token
+        if cred.host == "bitbucket":
+            env["BKT_HOST"] = _BKT_HOST
+            env["BKT_TOKEN"] = cred.token
+            if cred.email:
+                env["BKT_USERNAME"] = cred.email
     if push_url:
         pairs.append(("remote.origin.pushurl", push_url))
     out = {"GIT_CONFIG_COUNT": str(len(pairs))}

@@ -93,3 +93,104 @@ def test_http_exception_notice_no_token():
 def test_bad_repo_url_notice():
     out = run(url="https://github.com/onlyowner")
     assert out == [("notice", {"text": "Pushed as ada, but opening the PR failed."})]
+
+
+# --- Bitbucket ---
+import base64
+
+BBCRED = RunCred("bitbucket", "ATATT3xsecret1234", "ada", "Ada", "x-bitbucket-api-token-auth", "ada@atl.io")
+BBURL = "https://bitbucket.org/ws/r"
+BBPR = {"links": {"html": {"href": "https://bitbucket.org/ws/r/pull-requests/5"}}, "id": 5}
+
+
+class BBFake:
+    def __init__(self, values=None, post=(201, BBPR), repo=(200, {"mainbranch": {"name": "trunk"}}), find_status=200):
+        self.calls, self.values, self.post, self.repo, self.find_status = [], values or [], post, repo, find_status
+
+    def __call__(self, method, url, headers, body):
+        self.calls.append((method, url, headers, body))
+        if method == "POST":
+            return self.post
+        if "/pullrequests?" in url:
+            return self.find_status, {"values": self.values}
+        return self.repo
+
+
+def bb(cred=BBCRED, **kw):
+    return run(cred=cred, host="bitbucket", url=kw.pop("url", BBURL), **kw)
+
+
+def test_bitbucket_creates_pr():
+    f = BBFake()
+    assert bb(http=f) == [("pr", {"host": "bitbucket", "url": "https://bitbucket.org/ws/r/pull-requests/5", "number": 5})]
+    m, u, h, b = f.calls[-1]
+    assert (m, u) == ("POST", "https://api.bitbucket.org/2.0/repositories/ws/r/pullrequests")
+    assert b == {"title": f"superlite: {BR}", "description": "Opened by superlite-cloud for ada.",
+                 "source": {"branch": {"name": BR}}, "destination": {"branch": {"name": "main"}}}
+
+
+def test_bitbucket_reuses_open_pr():
+    f = BBFake(values=[{"links": {"html": {"href": "https://bitbucket.org/ws/r/pull-requests/3"}}, "id": 3}])
+    assert bb(http=f) == [("pr", {"host": "bitbucket", "url": "https://bitbucket.org/ws/r/pull-requests/3", "number": 3})]
+    assert all(c[0] == "GET" for c in f.calls)
+    from urllib.parse import quote
+    assert quote(f'source.branch.name="{BR}" AND state="OPEN"', safe="") in f.calls[0][1]
+
+
+def test_bitbucket_head_resolves_mainbranch():
+    f = BBFake()
+    bb(http=f, base="HEAD")
+    assert f.calls[-1][3]["destination"]["branch"]["name"] == "trunk"
+    assert f.calls[1][1] == "https://api.bitbucket.org/2.0/repositories/ws/r"
+
+
+def test_bitbucket_uses_basic_auth():
+    f = BBFake()
+    bb(http=f)
+    want = "Basic " + base64.b64encode(b"ada@atl.io:ATATT3xsecret1234").decode()
+    assert all(c[2]["Authorization"] == want for c in f.calls)
+
+
+def test_bitbucket_401_notice():
+    assert bb(http=BBFake(find_status=401)) == [("notice", {"text":
+        "Bitbucket rejected ada's token: no PR opened. Reconnect it in Settings \u2192 Git hosts."})]
+
+
+def test_bitbucket_no_cred_notice():
+    assert bb(cred=None) == [("notice", {"text": (
+        "No Bitbucket credential for ada: pushed with worker credentials, no PR opened. "
+        "Connect it in Settings \u2192 Git hosts.")})]
+
+
+def test_bitbucket_not_pushed_notice_masked():
+    text = bb(pushed=False, msg="denied ATATT3xsecret1234")[0][1]["text"]
+    assert "ATATT3xsecret1234" not in text and text.startswith("Push with ada's Bitbucket credential failed (denied ***1234)")
+
+
+def test_bitbucket_ssh_url_and_error():
+    assert bb(http=BBFake(), url="git@bitbucket.org:ws/r.git")[0][0] == "pr"
+    assert bb(http=BBFake(post=(400, {}))) == [("notice", {"text": "Pushed as ada, but opening the PR failed (HTTP 400)."})]
+
+
+def test_bitbucket_cred_on_github_url_rejected():
+    assert bb(http=BBFake(), url=URL)[0][1]["text"] == "Pushed as ada, but opening the PR failed."
+
+
+def test_gitlab_unsupported_notice():
+    assert run(host="gitlab", cred=BBCRED) == [("notice", {"text":
+        "Repo host not supported for PRs yet: pushed with worker credentials, no PR opened."})]
+
+
+def test_github_unchanged():
+    f = Fake()
+    assert run(http=f)[0][0] == "pr"
+    assert f.calls[0][2]["Authorization"] == "Bearer gho_secret1234"
+
+
+def test_bitbucket_query_escapes_branch_quotes():
+    from urllib.parse import unquote
+    f = BBFake()
+    from slcloud.pullrequest import open_pr
+    open_pr(BBCRED, BBURL, 'x" OR state="MERGED', "main", "t", "b", f)
+    q = unquote(f.calls[0][1])
+    assert 'name="x\\" OR state=\\"MERGED"' in q

@@ -92,7 +92,8 @@ def login(c, handle="ada"):
 
 def test_list_has_oauth_flag(env):
     login(env.c)
-    assert env.c.get(BASE).json() == [{"host": "github", "connected": False, "oauth": True}]
+    assert env.c.get(BASE).json() == [{"host": "github", "connected": False, "oauth": True},
+                                      {"host": "bitbucket", "connected": False, "oauth": False}]
 
 
 def test_list_without_oauth_config(tmp_path, monkeypatch):
@@ -105,7 +106,8 @@ def test_list_without_oauth_config(tmp_path, monkeypatch):
     store.exec("UPDATE members SET password=? WHERE id=?", (accounts.hash_password(PW), m))
     with TestClient(app, base_url="http://testserver", follow_redirects=False) as c:
         login(c)
-        assert c.get(BASE).json() == [{"host": "github", "connected": False, "oauth": False}]
+        assert c.get(BASE).json() == [{"host": "github", "connected": False, "oauth": False},
+                                      {"host": "bitbucket", "connected": False, "oauth": False}]
         assert c.get(BASE + "/github/connect").status_code == 404
 
 
@@ -118,7 +120,8 @@ def test_put_delete_own_only(env):
     assert "ghp_good1234" not in r.text
     assert env.creds.saved == [(env.ada, "github", "ghp_good1234", "ada@example.com", "pat")]
     assert env.c.get(BASE).json() == [{"host": "github", "connected": True, "login": "octo",
-                                       "last4": "1234", "source": "pat", "oauth": True}]
+                                       "last4": "1234", "source": "pat", "oauth": True},
+                                       {"host": "bitbucket", "connected": False, "oauth": False}]
     login(env.c, "bob")
     assert env.c.get(BASE).json()[0]["connected"] is False
     assert env.c.delete(BASE + "/github", headers=ORIGIN).status_code == 404
@@ -284,3 +287,39 @@ def test_real_oauth_seam(tmp_path, monkeypatch):
         import hashlib, base64
         ch = base64.urlsafe_b64encode(hashlib.sha256(calls[0]["code_verifier"].encode()).digest()).rstrip(b"=").decode()
         assert ch == q["code_challenge"][0]
+
+
+def test_web_list_has_bitbucket_oauth_false(env):
+    login(env.c)
+    assert env.c.get(BASE).json() == [{"host": "github", "connected": False, "oauth": True},
+                                      {"host": "bitbucket", "connected": False, "oauth": False}]
+
+
+def test_web_put_bitbucket_with_email(env):
+    login(env.c)
+    r = env.c.put(BASE + "/bitbucket", json={"token": "ATATTgood9012", "email": "atl@x.io"}, headers=ORIGIN)
+    assert r.status_code == 200 and r.json()["works"] is True
+    assert "ATATTgood9012" not in r.text
+    assert env.creds.saved == [(env.ada, "bitbucket", "ATATTgood9012", "atl@x.io", "pat")]
+
+
+def test_web_put_bitbucket_without_email_passes_none(env):
+    login(env.c)
+    env.c.put(BASE + "/bitbucket", json={"token": "ATATTgood9012"}, headers=ORIGIN)
+    assert env.creds.saved[0][3] is None
+
+
+def test_web_put_github_ignores_body_email(env):
+    login(env.c)
+    env.c.put(BASE + "/github", json={"token": "ghp_good1234", "email": "evil@x.io"}, headers=ORIGIN)
+    assert env.creds.saved[0][3] == "ada@example.com"
+
+
+def test_connect_bitbucket_404(env):
+    login(env.c)
+    assert env.c.get(BASE + "/bitbucket/connect").status_code == 404
+
+
+def test_callback_bitbucket_404(env):
+    login(env.c)
+    assert env.c.get(BASE + "/bitbucket/callback?code=x&state=y").status_code == 404

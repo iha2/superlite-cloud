@@ -17,7 +17,7 @@ from slcloud.vault import mask
 from .common import COOKIE, ApiError, audit, deps_of, err, need_session
 
 router = APIRouter()
-HOSTS = ("github",)
+HOSTS = ("github", "bitbucket")
 VERIFIER_COOKIE = "slc_oauth"
 COOKIE_PATH = "/web/api/git-hosts"
 COOKIE_AGE = 600
@@ -45,8 +45,8 @@ def _client(request: Request) -> tuple[str, str] | None:
     return (cid, sec) if cid and sec else None
 
 
-def _check(host: str) -> None:
-    if host not in HOSTS:
+def _check(host: str, oauth: bool = False) -> None:
+    if host not in HOSTS or (oauth and host != "github"):
         raise ApiError(404, f"unsupported host: {host}")
 
 
@@ -67,9 +67,10 @@ def _back(error: str | None = None) -> RedirectResponse:
 def list_hosts(request: Request):
     who = need_session(request)
     have = {r["host"]: r for r in _creds(request).list(who.member)}
-    oauth = _client(request) is not None
+    client = _client(request) is not None
     out = []
     for h in HOSTS:
+        oauth = client and h == "github"
         r = have.get(h)
         if r is None:
             out.append({"host": h, "connected": False, "oauth": oauth})
@@ -87,8 +88,13 @@ def put_host(request: Request, host: str, body: dict = Body(...)):
     if not isinstance(token, str) or not token.strip():
         raise ApiError(422, "token is required")
     token = token.strip()
+    if host == "bitbucket":  # the Atlassian email comes from the form, not the cloud account
+        email = body.get("email")
+        email = email.strip() if isinstance(email, str) else None
+    else:
+        email = _email(request, who.member)
     try:
-        r = _creds(request).save(who.member, host, token, _email(request, who.member), "pat")
+        r = _creds(request).save(who.member, host, token, email or None, "pat")
     except Rejected as e:
         return JSONResponse({"host": host, "login": None, "last4": None, "works": False,
                              "message": mask(str(e), [token])}, headers={"Cache-Control": "no-store"})
@@ -110,7 +116,7 @@ def delete_host(request: Request, host: str):
 @router.get("/git-hosts/{host}/connect")
 def connect(request: Request, host: str):
     need_session(request)
-    _check(host)
+    _check(host, oauth=True)
     client = _client(request)
     if client is None:
         raise ApiError(404, "oauth is not configured")
@@ -131,7 +137,7 @@ def connect(request: Request, host: str):
 @router.get("/git-hosts/{host}/callback")
 def callback(request: Request, host: str):
     who = need_session(request)
-    _check(host)
+    _check(host, oauth=True)
     client = _client(request)
     if client is None:
         raise ApiError(404, "oauth is not configured")

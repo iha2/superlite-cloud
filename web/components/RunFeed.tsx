@@ -4,11 +4,15 @@ import { Stack } from "@astryxdesign/core/Stack";
 import { Text } from "@astryxdesign/core/Text";
 import type { RunEvent } from "@/lib/types";
 
-/** Only https://github.com/ URLs become links; anything else (javascript:, other hosts) renders as text. */
+const PR_ORIGINS = ["https://github.com", "https://bitbucket.org"];
+
+/** Only https://github.com/ and https://bitbucket.org/ URLs become links; anything else renders as text. */
 export function safePrUrl(u: unknown): string | null {
-  if (typeof u !== "string" || !u.startsWith("https://github.com/")) return null;
+  if (typeof u !== "string") return null;
+  const origin = PR_ORIGINS.find((o) => u.startsWith(o + "/"));
+  if (!origin) return null;
   try {
-    return new URL(u).origin === "https://github.com" ? u : null;
+    return new URL(u).origin === origin ? u : null;
   } catch {
     return null;
   }

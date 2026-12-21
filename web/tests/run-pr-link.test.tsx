@@ -43,6 +43,32 @@ describe("pr link", () => {
     expect(a.getAttribute("rel")).toBe("noopener noreferrer");
   });
 
+  it("safePrUrl allows https://bitbucket.org/", () => {
+    wrap(<RunFeed open events={[pr({ host: "bitbucket", url: "https://bitbucket.org/ws/r/pull-requests/3", number: 3 })]} />);
+    expect(screen.getByRole("link", { name: "Pull request #3" }).getAttribute("href")).toBe(
+      "https://bitbucket.org/ws/r/pull-requests/3",
+    );
+  });
+
+  it("RunsTable shows bitbucket PR link", () => {
+    wrap(<RunsTable runs={[run({ pr_url: "https://bitbucket.org/ws/r/pull-requests/3" })]} />);
+    const a = screen.getByRole("link", { name: "PR" });
+    expect(a.getAttribute("href")).toBe("https://bitbucket.org/ws/r/pull-requests/3");
+    expect(a.getAttribute("rel")).toBe("noopener noreferrer");
+  });
+
+  it("rejects other hosts", () => {
+    for (const bad of ["https://gitlab.com/o/r/-/merge_requests/1", "https://bitbucket.org.evil.com/x",
+      "https://bitbucket.org@evil.com/x", "http://bitbucket.org/a/b"]) {
+      wrap(<RunFeed open events={[pr({ url: bad, number: 1 })]} />);
+      expect(screen.queryByRole("link")).toBeNull();
+      cleanup();
+      wrap(<RunsTable runs={[run({ pr_url: bad })]} />);
+      expect(document.querySelector(`a[href="${bad}"]`)).toBeNull();
+      cleanup();
+    }
+  });
+
   it("no_pr_url_no_link", () => {
     wrap(<RunsTable runs={[run({}), run(null), run()]} />);
     expect(screen.queryByRole("link", { name: "PR" })).toBeNull();

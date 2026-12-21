@@ -38,6 +38,21 @@ RUN install -m 0755 -d /etc/apt/keyrings \
  && rm -rf /var/lib/apt/lists/*
 RUN gh --version
 
+# Bitbucket CLI (bkt), pinned and checksum-verified. Runs use it with BKT_HOST, BKT_TOKEN and BKT_USERNAME.
+ARG BKT_VERSION=0.43.1
+RUN ARCH="$(dpkg --print-architecture)" \
+ && case "$ARCH" in \
+      amd64) BKT_SHA=555dad2d3062a46e85b58b1a6bfc7842f8eda3ec2f3032faf59e4986db78d741 ;; \
+      arm64) BKT_SHA=adc9abe21975cf0b01dde35b4211dfb220bf45ed3b1fcf0c93dabff4118503d5 ;; \
+      *) echo "unsupported arch: $ARCH" >&2; exit 1 ;; \
+    esac \
+ && curl -fsSL --retry 3 --connect-timeout 20 https://github.com/avivsinai/bitbucket-cli/releases/download/v${BKT_VERSION}/bkt_${BKT_VERSION}_${ARCH}.deb -o /tmp/bkt.deb \
+ && echo "${BKT_SHA}  /tmp/bkt.deb" | sha256sum -c - \
+ && apt-get install -y /tmp/bkt.deb \
+ && rm -f /tmp/bkt.deb \
+ && rm -rf /var/lib/apt/lists/*
+RUN bkt --version
+
 # Agent CLIs, pinned by the ARGs above.
 RUN npm install -g \
       @anthropic-ai/claude-code@${CLAUDE_VERSION} \
