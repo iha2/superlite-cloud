@@ -5,7 +5,7 @@ import subprocess
 import pytest
 
 from repo_helpers import register_repo
-from slcloud import filestore, members, migrate, repocache, runs, runviews
+from slcloud import files, filestore, members, migrate, repocache, runs, runviews
 from slcloud.auth import Principal
 from slcloud.engine import Engine
 from slcloud.errors import NotFound
@@ -194,3 +194,57 @@ def test_delete_needs_owner_or_admin(env):
     assert not st.query("SELECT 1 FROM tasks WHERE id=?", (t.id,))
     with pytest.raises(NotFound):
         runviews.delete_run(st, who["root"], "chris/login_fix")
+
+
+BASE_PLANS = {"docs/plans/2026-12-10-old.md": "# old", "docs/plans/2026-12-14-mid.md": "# mid",
+              "docs/plans/2026-12-15-other.md": "# other",
+              "docs/plans/2026-12-16-defect-dashboard.feature.md": f"# Feature {KEY}",
+              "docs/plans/2026-12-16-defect-dashboard.spec.md": "# Spec", "docs/plans/notes.md": "# undated",
+              "docs/plans/sub/2026-12-17-nested.md": "# nested", "src/a.py": "x"}
+
+
+def _waiting_on_plan(env, plan_text, prompt="Build the defect dashboard"):
+    """A run whose plan docs were committed to its base; its gate commit adds no plan doc."""
+    st, eng, ids, who, data = env
+    t = sub(eng, ids["chris"], prompt=prompt)
+    base = _bare_commit(data, t, BASE_PLANS)
+    cache = repocache.cache_for(data, t.ws, t.repo)
+    subprocess.run(["git", "-C", cache.path, "update-ref", files.artifact_base_ref(t.id), base], check=True)
+    gate = _edit_commit(data, t, base, "src/a.py", "y")
+    filestore.set_gate_sha(st, t.id, gate, [])
+    setstatus(st, t, "waiting", waiting_on="plan", plan=plan_text)
+    return t
+
+
+def test_plan_docs_from_base_mentioned(env):
+    st, eng, ids, who, data = env
+    _waiting_on_plan(env, "Plan ready: see docs/plans/2026-12-16-defect-dashboard.feature.md and "
+                          "2026-12-16-defect-dashboard.spec.md. Reply approve to start")
+    docs = runviews.plan_docs(st, data, who["chris"], "login_fix")
+    assert [d["path"] for d in docs] == ["docs/plans/2026-12-16-defect-dashboard.feature.md",
+                                         "docs/plans/2026-12-16-defect-dashboard.spec.md"]
+    assert KEY not in docs[0]["markdown"] and docs[0]["markdown"].startswith("# Feature")
+    assert set(docs[0]) == {"path", "markdown", "kind"} and docs[0]["kind"] == "feature"
+
+
+def test_plan_docs_from_base_prompt_mention(env):
+    st, eng, ids, who, data = env
+    _waiting_on_plan(env, "Plan ready. Reply approve to start",
+                     prompt="Build docs/plans/2026-12-14-mid.md")
+    assert [d["path"] for d in runviews.plan_docs(st, data, who["chris"], "login_fix")] == [
+        "docs/plans/2026-12-14-mid.md"]
+
+
+def test_plan_docs_from_base_newest_fallback(env):
+    st, eng, ids, who, data = env
+    _waiting_on_plan(env, "Plan ready. Reply approve to start")
+    paths = [d["path"] for d in runviews.plan_docs(st, data, who["chris"], "login_fix")]
+    assert paths == ["docs/plans/2026-12-16-defect-dashboard.feature.md",
+                     "docs/plans/2026-12-16-defect-dashboard.spec.md", "docs/plans/2026-12-15-other.md"]
+
+
+def test_plan_docs_base_only_while_waiting_on_plan(env):
+    st, eng, ids, who, data = env
+    t = _waiting_on_plan(env, "see docs/plans/2026-12-14-mid.md")
+    setstatus(st, t, "waiting", waiting_on="question")
+    assert runviews.plan_docs(st, data, who["chris"], "login_fix") == []
