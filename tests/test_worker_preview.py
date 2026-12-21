@@ -126,3 +126,13 @@ def test_stale_rows_cleared_only_once_per_worker(env):
     previews.record_sandbox(env.store, "t_live", "slcloud-live")
     worker.loop_once(env.deps)
     assert previews.live_container(env.store, "t_live") == "slcloud-live"
+
+
+def test_one_bash_call_announces_two_ports(env):
+    env.deps.settings.preview_domain = "preview.localhost"
+    env.deps.settings.public_url = "http://main.localhost:8787"
+    t = submit(env, "go")
+    worker._announce(t, env.deps, {"kind": "tool", "tool": "Bash",
+                                   "target": "superlite-cli preview 3000; superlite-cli preview 4000 api"})
+    evs = [e["data"] for e in env.deps.engine.events(t.id) if e["kind"] == "preview"]
+    assert [(d["port"], d["label"]) for d in evs] == [(3000, ""), (4000, "api")]

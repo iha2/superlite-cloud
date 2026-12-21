@@ -53,3 +53,8 @@ def test_caddy_has_no_dead_sandbox_matcher():
     """Caddy is not on the sandbox network: a sandbox reaches it NATed through the host, so a remote_ip
     matcher on the sandbox subnet never matches. The server refuses that subnet itself (app._Front)."""
     assert "@sandbox" not in (ROOT / "Caddyfile").read_text()
+
+
+def test_security_names_sandbox_to_sandbox_reach():
+    text = (ROOT / "SECURITY.md").read_text()
+    assert "reach each other" in text

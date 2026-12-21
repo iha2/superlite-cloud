@@ -86,9 +86,10 @@ def url_template(settings) -> str:
 # Matches `superlite-cli preview <port> [label]` and the plugin's quoted-path form
 # `bash "$SUPERLITE/.../superlite-cli" preview <port> [label]`, on any line. A CLI path held
 # in a variable (`bash "$CLI" preview 3000`) is not recognised. The label ends at a shell separator
-# or a redirect, including its file-descriptor digit (`dashboard 2>&1` -> "dashboard").
+# or a redirect, including a file-descriptor digit after a space (`dashboard 2>&1` -> "dashboard",
+# `v2>log` -> "v2"). The end is a lookahead, so `a;b` leaves `;` for the next announce.
 _PATTERN = re.compile(
-    r"(?:^|[\s;&|/])superlite-cli[\"']?\s+preview\s+([1-9]\d{0,4})(?:\s+(.*?))??\s*(?:$|[;&|]|\d*[<>])",
+    r"(?:^|[\s;&|/])superlite-cli[\"']?\s+preview\s+([1-9]\d{0,4})(?:\s+(.*?))??\s*(?=$|[;&|<>]|\s\d+[<>])",
     re.M,
 )
 _BASH_TOOLS = {"bash", "shell", "run_shell_command", "command_execution"}

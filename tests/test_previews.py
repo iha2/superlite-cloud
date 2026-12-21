@@ -238,3 +238,15 @@ def test_chained_command_announces_every_port():
     assert previews.detect_previews(_bash(cmd)) == [(3000, ""), (4000, "api")]
     assert previews.detect_preview(_bash(cmd)) == (3000, "")
     assert previews.detect_previews(_bash("echo hi")) == []
+
+
+def test_back_to_back_announces_without_spaces():
+    assert previews.detect_previews(_bash("superlite-cli preview 3000;superlite-cli preview 4000")) == [
+        (3000, ""), (4000, "")]
+    assert previews.detect_previews(_bash("superlite-cli preview 3000 dash&superlite-cli preview 4000")) == [
+        (3000, "dash"), (4000, "")]
+
+
+def test_digit_glued_to_label_is_not_an_fd():
+    assert previews.detect_preview(_bash("superlite-cli preview 3000 v2>log")) == (3000, "v2")
+    assert previews.detect_preview(_bash("superlite-cli preview 3000 app1 2>&1")) == (3000, "app1")

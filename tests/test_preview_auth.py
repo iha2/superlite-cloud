@@ -153,3 +153,25 @@ def test_ask_refuses_proxied(env):
     r = client(env).get("/internal/preview-ask", params={"domain": env.host.split(":")[0]},
                         headers={"x-forwarded-for": "1.2.3.4"})
     assert r.status_code == 403
+
+
+@pytest.mark.parametrize("site", ["cross-site", "same-site"])
+def test_outside_link_without_cookie_bounces_once_instead_of_signin(env, site):
+    """A Strict session cookie is withheld on a redirect chain that began on another site (Slack, email):
+    a same-origin re-navigation from a tiny page lets the browser send it."""
+    r = client(env).get("/web/api/preview-auth", params={"host": env.host}, headers={"sec-fetch-site": site})
+    assert r.status_code == 200
+    assert "signin" not in r.headers.get("location", "")
+    assert 'http-equiv="refresh"' in r.text and "/web/api/preview-auth?" in r.text
+    assert r.headers["cache-control"] == "no-store"
+
+
+def test_same_origin_without_cookie_goes_to_signin(env):
+    r = client(env).get("/web/api/preview-auth", params={"host": env.host}, headers={"sec-fetch-site": "same-origin"})
+    assert r.status_code == 302 and "/signin?next=" in r.headers["location"]
+
+
+def test_bounce_page_escapes_the_url(env):
+    r = client(env).get("/web/api/preview-auth", params={"host": env.host, "to": '/"><script>x</script>'},
+                        headers={"sec-fetch-site": "cross-site"})
+    assert "<script>x" not in r.text

@@ -1,11 +1,12 @@
 """Main-host side of run previews: the auth handoff redirect and Caddy's on-demand TLS `ask` check."""
 from __future__ import annotations
 
+import html
 import time
 from urllib.parse import quote, urlencode, urlsplit
 
 from starlette.requests import Request
-from starlette.responses import PlainTextResponse, RedirectResponse, Response
+from starlette.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
 from starlette.routing import Route
 
 from slcloud import webauth
@@ -15,6 +16,12 @@ from slcloud.previews import (announced_ports, bare_host, parse_preview_host, pr
 
 HANDOFF_TTL = 60
 _now = time.time
+# The session cookie is SameSite=Strict, so a browser withholds it on a redirect chain that began on another
+# site (a preview link in Slack or email). One re-navigation from this page starts on the main host, where the
+# cookie is sent; if that same-origin request still has no session, it goes to sign-in.
+_BOUNCE = ('<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer">'
+           '<meta http-equiv="refresh" content="0;url={u}"><title>Opening preview</title>'
+           '<p><a href="{u}">Continue to the preview</a></p>')
 
 
 def routes(store, settings) -> list[Route]:
@@ -34,6 +41,9 @@ def routes(store, settings) -> list[Route]:
         principal = who(request)
         if principal is None:
             here = request.url.path + ("?" + request.url.query if request.url.query else "")
+            if request.headers.get("sec-fetch-site", "").lower() in ("cross-site", "same-site"):
+                return HTMLResponse(_BOUNCE.format(u=html.escape(here, quote=True)),
+                                    headers={"cache-control": "no-store"})
             return RedirectResponse(f"{public}/signin?next={quote(here, safe='')}", 302)
         if not can_view(principal.member, task_id):
             return PlainTextResponse("Preview not found", status_code=404)
