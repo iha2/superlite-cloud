@@ -207,8 +207,9 @@ export function RunView({ ws }: { ws?: string }) {
   const canSee = !!run && run.access !== "none";
   const { events, open } = useRunFeed(ref, canSee, ws);
 
+  // A status change or a preview announce (new or relabelled) changes the header, so either refetches the run.
   const last = events[events.length - 1];
-  const lastId = last?.kind === "status" ? last.id : null;
+  const lastId = last?.kind === "status" || last?.kind === "preview" ? last.id : null;
   useEffect(() => {
     if (lastId !== null) void load();
   }, [lastId, load]);

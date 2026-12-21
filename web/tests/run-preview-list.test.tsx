@@ -62,6 +62,25 @@ describe("run previews list", () => {
     expect(screen.getAllByText("stopped").length).toBeGreaterThan(0);
     expect(screen.queryByRole("link", { name: /javascript/ })).toBeNull();
   });
+  it("refetches the run when a preview event arrives", async () => {
+    const view = setup({ previews: [] });
+    await screen.findByText(/Started by/);
+    expect(screen.queryByTestId("run-previews")).toBeNull();
+    m(api.run).mockResolvedValue({
+      ...base,
+      previews: [{ port: 3000, label: "web", url: "https://a-3000.p.test/", live: true }],
+    });
+    m(useRunFeed).mockReturnValue({
+      events: [{ id: 7, kind: "preview", data: { port: 3000, label: "web" }, at: "" }],
+      open: true,
+    });
+    view.rerender(
+      <Theme theme={themes.neutral}>
+        <RunPage />
+      </Theme>,
+    );
+    expect(await screen.findByRole("link", { name: "https://a-3000.p.test/" })).toBeTruthy();
+  });
   it("renders nothing when empty or absent", async () => {
     for (const previews of [undefined, []]) {
       setup({ previews });
