@@ -61,6 +61,7 @@ flowchart LR
   T7 --> T15
   T15 --> T10
   T5 --> T16
+  T12 --> T17
 ```
 
 ## Section: foundation
@@ -238,6 +239,16 @@ e.g. one `preview` event (3000, "web") plus a `sandboxes` row -> [{"port":3000,"
 **Produces:** after sign-in, a `safeNext(next)` target under `/web/api/` uses `window.location.assign` (full page load, so the Python 302 chain to the preview host runs); other targets keep `router.push`.
 **Review Focus:** both branches tested; signin-page.test.tsx and login-seam.test.tsx stay green.
 
+### T17 probe entry (fix F-FR-1) · Complexity 2 · Est. context 20k
+**Owns:** tests/probe_entry.py, tests/test_probe_entry.py
+**Components:** 1
+**LOC owned:** 90
+**Tests:** fast
+**Model:** sonnet
+**Consumes:** `_Front` routing (T12)
+**Produces:** tests.probe_entry.build() -> a probe server over the real app, seeded with a member, a run, a `preview` event and a `sandboxes` row.
+**Review Focus:** no stubs in `src/`; smoke test builds it.
+
 ## Section: seam
 
 ### T10 worker-to-proxy end-to-end · Complexity 5 · Est. context 30k
@@ -253,7 +264,7 @@ e.g. one `preview` event (3000, "web") plus a `sandboxes` row -> [{"port":3000,"
 ## Review Focus
 
 - Auth and routing: open redirect, cookie tossing, token replay across hosts, Host-header SSRF (only announced ports on the recorded container), subnet refusal on every scope.
-- **Probe entry:** serve=slcloud.app.build
+- **Probe entry:** serve=tests.probe_entry.build
 
 ## After this plan
 
