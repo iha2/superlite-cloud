@@ -318,11 +318,27 @@ def _token_dir(deps: Deps, task_id: str) -> str:
 
 
 def _commit_email(cred, member_email: str) -> str:
-    """Bitbucket: the member's cloud email first (the Atlassian email is only for API auth).
-    GitHub is unchanged: the credential's own email, else the member's."""
-    if cred is None or cred.host == "bitbucket":
-        return member_email or (cred.email if cred is not None else None) or ""
-    return cred.email or member_email
+    """Every host: the member's current cloud email (spec: commit email), so a later email change
+    applies; the credential's saved email is only a fallback when the member has none."""
+    return member_email or (cred.email if cred is not None else None) or ""
+
+
+def _reap_token_dirs(deps: Deps) -> None:
+    """Remove <data_dir>/gitcreds/<task_id> dirs left by a worker killed mid-run (OOM, SIGKILL never
+    reaches _run_task's finally). Called between tasks, so none is this worker's; a dir is kept only
+    while its task is running in the DB (another worker sharing data_dir may own it)."""
+    root = os.path.join(deps.settings.data_dir, "gitcreds")
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return
+    try:
+        running = {r["id"] for r in deps.engine.store.query("SELECT id FROM tasks WHERE status='running'")}
+    except Exception:  # noqa: BLE001 - without the DB, keep everything until the next sweep
+        return
+    for name in names:
+        if name not in running:
+            shutil.rmtree(os.path.join(root, name), ignore_errors=True)
 
 
 def git_identity(deps: Deps, task):
@@ -734,6 +750,7 @@ def loop_once(deps: Deps) -> bool:
             files.sweep_bundle_build_refs(deps.settings.data_dir)
         except Exception:  # noqa: BLE001 - retry abandoned builds on the next sweep
             _log.warning("Unable to sweep abandoned bundle refs", exc_info=True)
+        _reap_token_dirs(deps)
         _cleanup(deps)
     try:
         if publish_pending(deps):

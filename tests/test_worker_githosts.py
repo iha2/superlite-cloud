@@ -304,14 +304,59 @@ def test_bitbucket_author_override_keeps_factory_committer(gh, monkeypatch):
     assert out.endswith("<chris@example.com>|superlite <superlite@localhost>"), out
 
 
-def test_github_commit_email_unchanged(gh):
+def test_github_commit_email_is_member_email(gh):
+    """Spec: the commit email is the member's cloud email for every host, not the credential's."""
     connect(gh, email="other@example.com")
     t = submit(gh, "Fix the login redirect")
     r = worker.run_task(t, gh.deps)
     assert r.status == "done", r.error
     out = subprocess.run(["git", "-C", gh.origin, "log", "-1", "--format=%ae|%ce", r.result["branch"]],
                          capture_output=True, text=True, check=True).stdout.strip()
-    assert out == "other@example.com|superlite@localhost"
+    assert out == "chris@example.com|superlite@localhost"
+
+
+def test_commit_email_follows_member_email_change(gh):
+    from slcloud import members
+    connect(gh, email="other@example.com")
+    members.set_email(gh.store, gh.chris, "chris.new@example.com")
+    t = submit(gh, "Fix the login redirect")
+    r = worker.run_task(t, gh.deps)
+    assert r.status == "done", r.error
+    out = subprocess.run(["git", "-C", gh.origin, "log", "-1", "--format=%ae|%ce", r.result["branch"]],
+                         capture_output=True, text=True, check=True).stdout.strip()
+    assert out == "chris.new@example.com|superlite@localhost"
+
+
+def test_commit_email_falls_back_to_credential_email():
+    class C:
+        host, email = "github", "cred@example.com"
+    assert worker._commit_email(C(), "") == "cred@example.com"
+    assert worker._commit_email(C(), "m@example.com") == "m@example.com"
+    assert worker._commit_email(None, "m@example.com") == "m@example.com"
+
+
+def _stale(env, task_id):
+    d = os.path.join(env.deps.settings.data_dir, "gitcreds", task_id)
+    os.makedirs(d, mode=0o700)
+    with open(os.path.join(d, "git-token"), "w") as f:
+        f.write(TOKEN)
+    os.chmod(os.path.join(d, "git-token"), 0o400)
+    return d
+
+
+def test_worker_start_reaps_abandoned_token_dirs(gh):
+    """A worker killed mid-run (OOM, SIGKILL) never reaches _run_task's finally: the next start
+    removes every token dir whose task is not running, and keeps a running task's dir."""
+    running = submit(gh, "Still going")  # claimed: status running (another worker's run)
+    assert running.status == "running"
+    finished = submit(gh, "Done earlier")
+    gh.eng.transition(finished.id, "cancelled")
+    keep, gone, orphan = _stale(gh, running.id), _stale(gh, finished.id), _stale(gh, "no-such-task")
+    assert worker.loop_once(gh.deps) is False  # first loop: housekeeping, nothing queued
+    assert not os.path.exists(gone) and not os.path.exists(orphan)
+    assert os.path.exists(os.path.join(keep, "git-token"))
+    assert stat.S_IMODE(os.stat(keep).st_mode) == 0o700
+    assert stat.S_IMODE(os.stat(os.path.join(keep, "git-token")).st_mode) == 0o400
 
 
 def test_bitbucket_token_in_secrets(gh, monkeypatch):

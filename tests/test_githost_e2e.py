@@ -66,9 +66,20 @@ def test_connected_member_run_opens_pr(e2e):
     assert r.result["pushed"] is True and r.result["pr_url"] == PR_URL
     prs = [ev for ev in e2e.eng.events(t.id) if ev["kind"] == "pr"]
     assert prs and prs[0]["data"] == {"host": "github", "url": PR_URL, "number": 7}
-    assert last_commit(e2e.origin, r.result["branch"]) == "Octo Cat <ada@x.io>|superlite <superlite@localhost>"
+    # the member's cloud email, not the credential's snapshot email (spec: commit email)
+    assert last_commit(e2e.origin, r.result["branch"]) == "Octo Cat <chris@example.com>|superlite <superlite@localhost>"
     post = [c for c in e2e.http.calls if c[0] == "POST"][0]
     assert post[2]["Authorization"] == f"Bearer {TOKEN}" and post[3]["head"] == r.result["branch"]
+
+
+def test_member_email_change_after_save_is_commit_author(e2e):
+    from slcloud import members, worker
+    e2e.creds.save(e2e.chris, "github", TOKEN, "ada@x.io")
+    members.set_email(e2e.store, e2e.chris, "chris.new@example.com")
+    t = submit(e2e, "Fix the login redirect")
+    r = worker.run_task(t, e2e.deps)
+    assert r.status == "done", r.error
+    assert last_commit(e2e.origin, r.result["branch"]) == "Octo Cat <chris.new@example.com>|superlite <superlite@localhost>"
 
 
 def test_unconnected_member_fallback_notice(e2e):
