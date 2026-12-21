@@ -130,9 +130,41 @@ def test_github_env_unchanged(tmp_path):
     env = sandboxgit.git_env(cred(), "Octo Cat", "ada@cloud.io", p)
     assert set(env) == {"GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0",
                         "GIT_CONFIG_KEY_1", "GIT_CONFIG_VALUE_1", "GIT_CONFIG_KEY_2",
-                        "GIT_CONFIG_VALUE_2", "GH_TOKEN"}
-    assert env["GIT_CONFIG_COUNT"] == "3"
+                        "GIT_CONFIG_VALUE_2", "GIT_CONFIG_KEY_3", "GIT_CONFIG_VALUE_3",
+                        "GH_TOKEN"}
+    assert env["GIT_CONFIG_COUNT"] == "4"
     assert env["GIT_CONFIG_VALUE_0"] == "Octo Cat"
-    assert env["GIT_CONFIG_VALUE_1"] == "ada@cloud.io"
+    assert (env["GIT_CONFIG_KEY_1"], env["GIT_CONFIG_VALUE_1"]) == ("credential.helper", "")
     assert env["GIT_CONFIG_KEY_2"] == "credential.https://github.com.helper"
+    assert (env["GIT_CONFIG_KEY_3"], env["GIT_CONFIG_VALUE_3"]) == ("user.email", "ada@cloud.io")
     assert env["GH_TOKEN"] == TOKEN
+
+
+def _worker_global(tmp_path, host):
+    """A global git config whose helpers (generic and host-scoped) answer as the worker."""
+    script = tmp_path / "worker-helper.sh"
+    script.write_text("#!/bin/sh\ntest \"$1\" = get || exit 0\n"
+                      "echo username=worker\necho password=WORKERTOKEN\n")
+    script.chmod(0o755)
+    cfg = tmp_path / "global.gitconfig"
+    cfg.write_text(f'[credential]\n\thelper = "{script}"\n'
+                   f'[credential "https://{host}"]\n\thelper = "{script}"\n')
+    return str(cfg)
+
+
+def test_member_helper_beats_inherited_github_helper(tmp_path):
+    p = sandboxgit.write_token_file(str(tmp_path), TOKEN)
+    env = sandboxgit.git_env(cred(), "Octo Cat", "ada@x.io", p)
+    env["GIT_CONFIG_GLOBAL"] = _worker_global(tmp_path, "github.com")
+    r = run_env(env, "credential", "fill", inp="protocol=https\nhost=github.com\n\n")
+    assert f"password={TOKEN}" in r.stdout and "username=x-access-token" in r.stdout
+    assert "WORKERTOKEN" not in r.stdout
+
+
+def test_member_helper_beats_inherited_bitbucket_helper(tmp_path):
+    p = sandboxgit.write_token_file(str(tmp_path), BB_TOKEN)
+    env = sandboxgit.git_env(bb_cred(), "Bee Bee", "ada@cloud.io", p)
+    env["GIT_CONFIG_GLOBAL"] = _worker_global(tmp_path, "bitbucket.org")
+    r = run_env(env, "credential", "fill", inp="protocol=https\nhost=bitbucket.org\n\n")
+    assert f"password={BB_TOKEN}" in r.stdout and "username=x-bitbucket-api-token-auth" in r.stdout
+    assert "WORKERTOKEN" not in r.stdout

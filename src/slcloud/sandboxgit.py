@@ -28,7 +28,7 @@ def write_token_file(dir: str, token: str) -> str:
 
 def git_env(cred: RunCred | None, name: str, email: str, token_path: str | None,
             push_url: str | None = None) -> dict[str, str]:
-    pairs = [("user.name", name), ("user.email", email)]
+    pairs = [("user.name", name)]
     env: dict[str, str] = {}
     if cred is not None and token_path and cred.host in _HOSTNAMES:
         host = _HOSTNAMES[cred.host]
@@ -37,6 +37,10 @@ def git_env(cred: RunCred | None, name: str, email: str, token_path: str | None,
             f"echo username={shlex.quote(cred.username)}; "
             f"printf 'password=%s\\n' \"$(cat {shlex.quote(token_path)})\"; }}; f"
         )
+        # An empty credential.helper resets the helper list, so helpers from global/system config
+        # (e.g. the worker's own login) cannot answer before the member's. Order: user.name,
+        # reset, host helper, user.email (callers read the helper at index 2).
+        pairs.append(("credential.helper", ""))
         pairs.append((f"credential.https://{host}.helper", helper))
         if cred.host in _CLI_VARS:
             env[_CLI_VARS[cred.host]] = cred.token
@@ -45,6 +49,7 @@ def git_env(cred: RunCred | None, name: str, email: str, token_path: str | None,
             env["BKT_TOKEN"] = cred.token
             if cred.email:
                 env["BKT_USERNAME"] = cred.email
+    pairs.append(("user.email", email))
     if push_url:
         pairs.append(("remote.origin.pushurl", push_url))
     out = {"GIT_CONFIG_COUNT": str(len(pairs))}
