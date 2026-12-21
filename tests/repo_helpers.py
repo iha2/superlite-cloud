@@ -32,8 +32,8 @@ def serve_remote(monkeypatch, bare, url=REPO):
     monkeypatch.setenv("GIT_CONFIG_COUNT", str(n + 2))
     real = repocache._git
 
-    def local_git(args, cwd=None, check=True, *, protocols=None):
-        return real(args, cwd, check, protocols=None)
+    def local_git(args, cwd=None, check=True, *, protocols=None, extra_env=None):
+        return real(args, cwd, check, protocols=None, extra_env=extra_env)
 
     monkeypatch.setattr(repocache, "_git", local_git)
     return url

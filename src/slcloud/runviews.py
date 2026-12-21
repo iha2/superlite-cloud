@@ -8,9 +8,9 @@ import time
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 from .auth import Principal
-from urllib.parse import urlsplit
 
 from . import files, filestore, migrate, previews, repocache, repos, runs
 from .adapters import redact
@@ -59,16 +59,40 @@ def _progress(store: Store, task_id: str) -> tuple[str, str]:
     return "", ""
 
 
+_PR_HOSTS = ("github.com", "bitbucket.org")
+
+
+def _pr_origin(url: str) -> bool:
+    try:
+        u = urlsplit(url)
+    except ValueError:
+        return False
+    return u.scheme == "https" and u.netloc in _PR_HOSTS and url.startswith(f"https://{u.netloc}/")
+
+
+def _pr_result(raw: object) -> dict | None:
+    """Only the PR link of a run's result, for the list rows."""
+    try:
+        res = json.loads(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        return None
+    url = res.get("pr_url") if isinstance(res, dict) else None
+    return {"pr_url": url} if isinstance(url, str) and _pr_origin(url) else None
+
+
 def _summary(store: Store, who: Principal, row: dict, handles: dict[str, str], shares: dict[str, str] | None = None) -> dict:
     """`shares` maps task id to the caller's explicit share level; given, access needs no extra query."""
     owner = handles.get(row["owner"], "")
     live = row["status"] not in DEAD
     step, doing = _progress(store, row["id"]) if live else ("", "")
+    access = runs._level(store, who, row) if shares is None else runs._level_of(who, row, shares)
+    # the PR link is detail: like view_run, it needs view or more
+    pr = _pr_result(row.get("result")) if access != "none" else None
     return {"id": row["id"], "name": row["name"], "ref": f"{owner}/{row['name']}", "owner_handle": owner,
             "started_by": handles.get(row.get("started_by") or row["owner"], ""),
             "repo": repos.display_url(row["repo"] or ""), "agent": row["agent"] or "", "status": row["status"],
             "step": step, "doing": doing, "created": row["created"] or "", "updated": row["updated"] or "",
-            "access": runs._level(store, who, row) if shares is None else runs._level_of(who, row, shares)}
+            "access": access, **({"result": pr} if pr else {})}
 
 
 def team_runs(store: Store, who: Principal, scope: str) -> list[dict]:
@@ -128,7 +152,11 @@ def _question(store: Store, row: dict) -> str | None:
 def _clean_result(res: object) -> dict | None:
     if not isinstance(res, dict):
         return None
-    return {k: redact(str(res[k])) for k in ("fetch", "author", "committer", "pr_note") if res.get(k) is not None}
+    out = {k: redact(str(res[k])) for k in ("fetch", "author", "committer", "pr_note") if res.get(k) is not None}
+    url = res.get("pr_url")
+    if isinstance(url, str) and _pr_origin(url):  # same origin check as the list rows
+        out["pr_url"] = redact(url)
+    return out
 
 
 def run_previews(store: Store, settings, task_id: str) -> list[dict]:

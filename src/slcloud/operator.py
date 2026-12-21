@@ -207,6 +207,7 @@ def purge_due(store, now: str, data_dir: str | None = None) -> list[str]:
                         store.exec(f"DELETE FROM web_sessions WHERE member IN {mem}", (w,))
                         store.exec(f"DELETE FROM learn_rows WHERE member IN {mem}", (w,))
                         store.exec(f"DELETE FROM operators WHERE member IN {mem}", (w,))
+                        store.exec(f"DELETE FROM git_credentials WHERE member IN {mem}", (w,))  # sealed tokens
                         for t in ("tasks", "tokens", "invites", "keys", "webhooks", "lessons", "repos",
                                   "learn_rows", "members"):
                             store.exec(f"DELETE FROM {t} WHERE workspace=?", (w,))

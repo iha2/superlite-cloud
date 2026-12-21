@@ -1,5 +1,5 @@
 import { errOf, send, type Err } from "./http";
-import type { Lesson, ProviderKey, Repo, RepoCheck, Stats, Webhook, WebhookEvent } from "./types";
+import type { GitHost, GitHostSaved, Lesson, ProviderKey, Repo, RepoCheck, Stats, Webhook, WebhookEvent } from "./types";
 
 const BASE = "/web/api";
 const call = (method: string, path: string, body?: unknown) => send(BASE + path, method, body);
@@ -32,6 +32,14 @@ export const wsApi = {
   },
   async removeProviderKey(provider: string): Promise<Err> {
     return errOf(await call("DELETE", `/provider-keys/${enc(provider)}`));
+  },
+  gitHosts: () => list<GitHost>("/git-hosts"),
+  async putGitHost(host: string, token: string, email?: string): Promise<GitHostSaved | { error: string }> {
+    const r = await call("PUT", `/git-hosts/${enc(host)}`, email ? { token, email } : { token });
+    return r.ok ? (r.json as GitHostSaved) : { error: errOf(r).error ?? "request failed" };
+  },
+  async deleteGitHost(host: string): Promise<Err> {
+    return errOf(await call("DELETE", `/git-hosts/${enc(host)}`));
   },
   webhooks: () => list<Webhook>("/webhooks"),
   async addWebhook(url: string, secret: string, events: WebhookEvent[]): Promise<Err> {

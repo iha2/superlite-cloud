@@ -7,6 +7,7 @@ import { Link } from "@astryxdesign/core/Link";
 import { Table, pixel, proportional } from "@astryxdesign/core/Table";
 import { useMediaQuery } from "@astryxdesign/core/hooks";
 import { VStack } from "@astryxdesign/core/VStack";
+import { safePrUrl } from "@/components/RunFeed";
 import { Empty } from "@/components/Empty";
 import { Text } from "@astryxdesign/core/Text";
 import type { RunSummary, Status } from "@/lib/types";
@@ -37,11 +38,22 @@ export function RunsTable({ runs, hrefFor }: { runs: RunSummary[]; hrefFor?: (r:
       key: "name",
       header: "Run",
       width: proportional(1, { minWidth: narrow ? 80 : 120 }),
-      renderCell: (r: RunSummary) => (
-        <span className={cells.name}>
-          <Link href={hrefFor ? hrefFor(r) : `/runs/${encodeURIComponent(r.id)}`}>{r.name}</Link>
-        </span>
-      ),
+      renderCell: (r: RunSummary) => {
+        const pr = safePrUrl((r as RunSummary & { result?: { pr_url?: string } | null }).result?.pr_url);
+        return (
+          <span className={cells.name}>
+            <Link href={hrefFor ? hrefFor(r) : `/runs/${encodeURIComponent(r.id)}`}>{r.name}</Link>
+            {pr && (
+              <>
+                {" "}
+                <a href={pr} target="_blank" rel="noopener noreferrer">
+                  PR
+                </a>
+              </>
+            )}
+          </span>
+        );
+      },
     },
     {
       key: "started_by",

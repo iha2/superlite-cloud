@@ -4,6 +4,28 @@ import { Stack } from "@astryxdesign/core/Stack";
 import { Text } from "@astryxdesign/core/Text";
 import type { PreviewEvent, RunEvent } from "@/lib/types";
 
+const PR_ORIGINS = ["https://github.com", "https://bitbucket.org"];
+
+/** Only https://github.com/ and https://bitbucket.org/ URLs become links; anything else renders as text. */
+export function safePrUrl(u: unknown): string | null {
+  if (typeof u !== "string") return null;
+  const origin = PR_ORIGINS.find((o) => u.startsWith(o + "/"));
+  if (!origin) return null;
+  try {
+    return new URL(u).origin === origin ? u : null;
+  } catch {
+    return null;
+  }
+}
+
+function PrLink({ href, children }: { href: string; children: React.ReactNode }) {
+  return (
+    <a href={href} target="_blank" rel="noopener noreferrer">
+      {children}
+    </a>
+  );
+}
+
 function line(ev: RunEvent): string {
   const d = ev.data;
   const s = (v: unknown) => (typeof v === "string" ? v : v == null ? "" : JSON.stringify(v));
@@ -52,6 +74,17 @@ export function RunFeed({ events, open }: { events: RunEvent[]; open: boolean })
       <Text type="supporting">{open ? "Live" : "Feed closed"}</Text>
       <Stack ref={box} gap={1} isScrollable maxWidth="100%" height={360}>
         {events.map((ev) => {
+          if (ev.kind === "pr") {
+            const url = safePrUrl(ev.data.url);
+            const n = typeof ev.data.number === "number" ? ev.data.number : null;
+            if (url) {
+              return (
+                <Text key={ev.id} type="code">
+                  <PrLink href={url}>{n != null ? `Pull request #${n}` : "Pull request"}</PrLink>
+                </Text>
+              );
+            }
+          }
           const pv = ev.kind === "preview" ? previewOf(ev) : null;
           if (pv) {
             return (

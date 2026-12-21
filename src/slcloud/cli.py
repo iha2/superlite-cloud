@@ -14,7 +14,8 @@ from slcloud.connect import AGENTS, connect_command
 from slcloud.errors import Conflict, HandleTaken, Rejected
 
 USAGE = ("usage: slcloud init [name] --member H [--email E]|operator add <handle>|token create <ws> <role> --member H [--email E]|member list|rename|email|role"
-         "|invite H [--email E]|backup FILE|restore FILE|key set <provider>|connect <agent>|sync|serve|worker")
+         "|invite H [--email E]|backup FILE|restore FILE|key set <provider>|connect <agent>|sync|serve|worker"
+         "|git-token set <host> [--email E]|list|remove <host>")
 
 
 def _http(method: str, url: str, token: str, body: dict | None):
@@ -119,6 +120,98 @@ def _key_set(provider, env, http, stdin, out, err) -> int:
         return 1
     out.write(f"{provider} key ending {data.get('last4')} stored; works: {data.get('works')}\n")
     return 0
+
+
+def _masked(text: str, secrets: list[str]) -> str:
+    from slcloud.vault import mask  # lazy: keeps the crypto import off the other commands
+
+    return mask(text, secrets)
+
+
+def _git_set(host, email, env, http, stdin, out, err) -> int:
+    c = _client(env, err)
+    if not c:
+        return 1
+    url, token = c
+    git_token = stdin.read().strip()
+    if not git_token:
+        err.write("no token on stdin\n")
+        return 1
+    body = {"token": git_token} if email is None else {"token": git_token, "email": email}
+    status, data = http("PUT", f"{url}/api/git-hosts/{host}", token, body)
+    secrets = [git_token, token]
+    data = data if isinstance(data, dict) else {}
+    if status == 200 and data.get("works"):
+        out.write(_masked(f"{host}: saved (…{data.get('last4')}, login {data.get('login')})\n", secrets))
+        return 0
+    if data.get("works") is False:
+        err.write(_masked(f"rejected: {data.get('message') or host + ' rejected the token'}\n", secrets))
+        return 1
+    if status in (401, 403):
+        err.write(_masked(f"not saved: HTTP {status} from SLCLOUD_URL\n", secrets))
+        return 1
+    err.write(_masked(f"{host}: not saved (HTTP {status})\n", secrets))
+    return 1
+
+
+def _git_list(env, http, out, err) -> int:
+    c = _client(env, err)
+    if not c:
+        return 1
+    url, token = c
+    status, data = http("GET", f"{url}/api/git-hosts", token, None)
+    if status != 200 or not isinstance(data, list):
+        err.write(_masked(f"list failed: HTTP {status}\n", [token]))
+        return 1
+    if not data:
+        out.write("no git hosts connected\n")
+        return 0
+    for r in data:
+        line = f"{r.get('host')}  {r.get('login')}  …{r.get('last4')}  {r.get('source')}  {r.get('expires_at') or '-'}\n"
+        out.write(_masked(line, [token]))
+    return 0
+
+
+def _git_remove(host, env, http, out, err) -> int:
+    c = _client(env, err)
+    if not c:
+        return 1
+    url, token = c
+    status, _ = http("DELETE", f"{url}/api/git-hosts/{host}", token, None)
+    if status == 200:
+        out.write(f"{host}: removed\n")
+        return 0
+    if status == 404:
+        err.write(f"{host}: not connected\n")
+        return 1
+    err.write(_masked(f"{host}: not removed (HTTP {status})\n", [token]))
+    return 1
+
+
+def _git_token(args: list[str], env, http, stdin, out, err) -> int:
+    from slcloud.githosts import HOSTS  # lazy: keeps the vault and crypto imports off the other commands
+
+    sub, rest = (args[0] if args else ""), args[1:]
+    if sub == "list" and not rest:
+        return _git_list(env, http, out, err)
+    if sub in ("set", "remove"):
+        parsed = _opts(rest, ("email",) if sub == "set" else ())
+        if parsed is None or len(parsed[0]) != 1:
+            return _usage(err)
+        host, email = parsed[0][0], parsed[1].get("email")
+        if host not in HOSTS:
+            err.write(f"unsupported host: {host}\n")
+            return 1
+        if sub == "remove":
+            return _git_remove(host, env, http, out, err)
+        if host == "bitbucket" and not email:
+            err.write("git-token set bitbucket needs --email <atlassian email>\n")
+            return 2
+        if host != "bitbucket" and email is not None:
+            err.write("--email is only for bitbucket\n")
+            return 2
+        return _git_set(host, email, env, http, stdin, out, err)
+    return _usage(err)
 
 
 def _opts(args: list[str], allowed: tuple[str, ...]) -> tuple[list[str], dict] | None:
@@ -387,6 +480,8 @@ def main(argv=None, *, http=None, env=None, stdin=None, out=None, err=None, serv
             return _sync(env, http, out, err)
         if cmd == "key" and len(argv) == 3 and argv[1] == "set":
             return _key_set(argv[2], env, http, stdin, out, err)
+        if cmd == "git-token":
+            return _git_token(argv[1:], env, http, stdin, out, err)
         if cmd in ("init", "operator", "member", "invite", "backup", "restore") or (cmd == "token" and argv[1:2] == ["create"]):
             return _admin(argv, env, out, err, server_running or _port_open, stdin)
         if cmd in ("serve", "worker") and len(argv) == 1:

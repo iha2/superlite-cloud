@@ -106,12 +106,17 @@ def _taken(cache) -> set[str]:
 def safe_hand_back(cache, run_dir: str, name: str, task_id: str, own: set[str],
                    rename: Callable[[str, str], str | None], commit: Callable[[], None],
                    log: Callable[[str], None], bundle_dir: str,
-                   live: Callable[[], set[str]] | None = None) -> HandBack:
+                   live: Callable[[], set[str]] | None = None,
+                   git_env: dict | None = None,
+                   member_push_failed: Callable[[str], None] | None = None) -> HandBack:
     """Hand a run back through the shared repo cache without clobbering others.
 
     `live` returns the names of the other live runs: a replacement name avoids those as well as
     origin's branches. `rename` may return the name it actually reserved; that name is used.
     An origin outage never skips recovery: the run is still committed, imported and bundled.
+    With `git_env` (the member's credential) a refused push is retried once without it (the
+    worker's own login, today's push) before the bundle; `member_push_failed(detail)` is then
+    called so the caller can say the member push failed and open no PR.
     """
     from slcloud.names import free_name, slug
 
@@ -133,19 +138,24 @@ def safe_hand_back(cache, run_dir: str, name: str, task_id: str, own: set[str],
             log(f"origin unreachable, keeping {cur} locally: {str(exc)[:200]}")
             return cur
 
+    pk = {"env": git_env} if git_env else {}  # push only; never fetched with, never logged
     try:
         with cache.lock():
             name = clash_or_keep(name)
             commit()
             branch = _PREFIX + slug(name)
             sha = cache.fetch_from(run_dir, branch, into=ref)
-            ok = cache.push(ref, branch, cache.tip(branch) if name in own else "")
+            ok = cache.push(ref, branch, cache.tip(branch) if name in own else "", **pk)
             if not ok:
                 new = clash_or_keep(name)
                 if new != name:
                     name = new
                     branch = _PREFIX + slug(name)
                     sha = cache.fetch_from(run_dir, branch, into=ref)
+                ok = cache.push(ref, branch, cache.tip(branch) if name in own else "", **pk)
+            if not ok and pk:  # member credential refused (revoked/expired): the worker push
+                if member_push_failed:
+                    member_push_failed("refused by origin")
                 ok = cache.push(ref, branch, cache.tip(branch) if name in own else "")
             if ok:
                 return HandBack(branch, sha, True, None, f"git fetch origin {branch}")

@@ -119,6 +119,19 @@ def test_purge_keeps_metrics(env):
     assert st.query("SELECT 1 FROM audit WHERE action='workspace.purge'")
 
 
+def test_purge_deletes_git_credentials(env):
+    st, ws, op, m2 = env
+    other = auth.create_workspace(st, "keep")
+    sam = _enrolled(st, members.create_member(st, other, "sam", "s@x.io", "admin"))
+    for mid in (op, m2, sam):
+        st.exec("INSERT INTO git_credentials(member,host,ciphertext,last4,email,source,set_at) "
+                "VALUES(?,'bitbucket','sealed','1234','a@x.io','pat','2020-01-01')", (mid,))
+    operator.grant(st, sam, op)
+    d = operator.delete_workspace(st, ws, sam)
+    assert operator.purge_due(st, d["purge_at"]) == ["demo"]
+    assert [r["member"] for r in st.query("SELECT member FROM git_credentials")] == [sam]
+
+
 def test_deleted_ws_locked(env):
     st, ws, op, m2 = env
     tok = auth.create_token(st, ws, "admin", op, "t")

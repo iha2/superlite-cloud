@@ -36,11 +36,19 @@ The server and the worker read their settings from the environment. Compose copi
 | `SLCLOUD_GVISOR` | off | `1`, `true` or `yes` runs sandboxes under gVisor (`runsc`). |
 | `SLCLOUD_DOCKER_BIN` | `docker` | The container CLI for sandboxes: `docker` or `podman`. See [Podman](/superlite-cloud/server/podman/). |
 | `SLCLOUD_WORKER_IMAGE` | `slcloud-worker:0.1.0` | The sandbox image. |
+| `SLCLOUD_GITHUB_CLIENT_ID` | none | The GitHub OAuth App client id. With the secret it turns on the Connect GitHub button; without them members use a token. |
+| `SLCLOUD_GITHUB_CLIENT_SECRET` | none | The OAuth App client secret. |
 | `SLCLOUD_OUTBOX` | `~/.superlite/learning/outbox.jsonl` | Client only: the learning outbox that `sync` reads. |
 
 <Aside type="caution">
 Keep `.env` out of version control. If you lose `SLCLOUD_MASTER_KEY`, the stored provider keys cannot be decrypted and you set them again.
 </Aside>
+
+### GitHub OAuth App
+
+Register an OAuth App on GitHub with the callback `${SLCLOUD_URL}/web/api/git-hosts/github/callback` (locally `http://localhost:8787/web/api/git-hosts/github/callback`). Members authorise the scope `repo read:user`.
+
+Bitbucket has no OAuth App here. Members paste an API token with their Atlassian email instead, so there is no Bitbucket variable to set. See [the sandbox](/superlite-cloud/run/sandbox-and-keys/).
 
 ## Example: the first `.env`
 

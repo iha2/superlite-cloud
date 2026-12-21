@@ -46,6 +46,40 @@ A key belongs to a workspace and a provider. Only an admin can store one.
 
 Keys are encrypted at rest with a key derived from `SLCLOUD_MASTER_KEY`. The worker passes the one key for the run's agent by name (`-e NAME`), so the value never appears on a command line. It is the only secret the sandbox gets.
 
+### Git identity and pull requests
+
+A run acts as the member who started it. If you connected GitHub, a run on a `github.com` repo gets:
+
+- **Identity.** `user.name` is your GitHub profile name (else your login, else your handle) and `user.email` is your member email.
+- **Credential helper.** A git helper for `github.com` reads your token from a file in the run folder, so it is never on a command line.
+- **`GH_TOKEN`.** The `gh` CLI in the image uses it.
+- **`GH_REPO`.** Set to the repo's `owner/name`, so `gh` acts on the hosted repo.
+- **Pushes.** A `git push` from the sandbox goes to the hosted repo on `github.com`, as you.
+- **Pull request.** When the run ends `done` and the branch is pushed, the server opens a pull request. A `pr` event carries the link and `result.pr_url` holds it.
+
+If you connected Bitbucket, a run on a `bitbucket.org` repo gets the same identity and pull request behaviour:
+
+- **Identity.** `user.name` is your Bitbucket display name (else your username, else your handle) and `user.email` is your member email.
+- **Credential helper.** A git helper for `bitbucket.org` uses the username `x-bitbucket-api-token-auth` and reads your token from the run folder file.
+- **`BKT_HOST`, `BKT_TOKEN` and `BKT_USERNAME`.** The `bkt` CLI in the image uses them. `BKT_HOST` is `https://bitbucket.org`, and `BKT_USERNAME` is your Atlassian account email.
+- **`BKT_WORKSPACE` and `BKT_REPO`.** Set to the repo's workspace and name, so `bkt` acts on the hosted repo.
+- **Pushes.** A `git push` from the sandbox goes to the hosted repo on `bitbucket.org`, as you.
+- **Pull request.** Opened on `done`, as for GitHub.
+
+With no token, or a repo on another host, the run pushes as before and a notice says why no pull request was opened. GitLab comes later and gets the fallback today.
+
+Connect GitHub with a fine-grained personal access token (`slcloud git-token set github`) with Contents (read and write), Pull requests (read and write) and Metadata (read). Or use the OAuth App sign-in in settings; see [Settings](/superlite-cloud/server/configuration/).
+
+Connect Bitbucket with an API token, not OAuth. In your Atlassian account, go to Security → API tokens → **Create API token with scopes**, choose the app Bitbucket, and grant these scopes:
+
+- `read:user:bitbucket`
+- `read:repository:bitbucket`
+- `write:repository:bitbucket`
+- `read:pullrequest:bitbucket`
+- `write:pullrequest:bitbucket`
+
+Then store it with your Atlassian email: `slcloud git-token set bitbucket --email <email>`. Bitbucket needs the email, and a token missing a scope is rejected with a message that names the required scopes.
+
 ## Example: store a key
 
 ```text frame="terminal" title="server shell"
@@ -59,7 +93,7 @@ The server tests the key with the provider first. If the provider refuses it, yo
 ## Good to know
 
 - **Last 4 only.** Anything that shows a key shows `***` and its last 4 characters. A key of 4 characters or fewer shows none.
-- **Masked everywhere.** Events and errors are masked with the run's key. Strings that look like `sk-`, `key-`, `AIza` or `ghp_` keys become `[redacted]`.
+- **Masked everywhere.** Events and errors are masked with the run's key. Strings that look like `sk-`, `key-`, `AIza` or `ghp_` keys become `[redacted]`. Atlassian API tokens (`ATATT…`) and GitHub tokens that start with `github_pat_`, `gho_`, `ghu_`, `ghs_` or `ghr_` show as `***` and their last 4 characters.
 - **No key, no run.** If the workspace has no key for the agent's provider, the run fails with `no <provider> key` before any container starts.
 - **Lost master key.** Without `SLCLOUD_MASTER_KEY`, stored keys cannot be read: `cannot decrypt key: wrong master key`. Set them again.
 

@@ -108,10 +108,31 @@ class _Front:
         await self.api(scope, receive, send)
 
 
+def _git_host_router(store, vault):
+    from . import githost_routes, hostapi
+    from .githosts import GitCreds
+
+    creds = GitCreds(store, vault, lambda host, token, email: hostapi.validate(
+        host, token, email, hostapi.urllib_http))
+
+    def whoami() -> dict:
+        p = auth.current_principal()
+        rows = store.query("SELECT email FROM members WHERE id=?", (p.member,))
+        return {"member": p.member, "role": p.role, "workspace": p.workspace,
+                "email": rows[0]["email"] if rows else None}
+
+    def record(member, workspace, action, host):
+        from .webapi.common import audit
+        audit(store, member, workspace, action, host)
+
+    return githost_routes.make_router(creds, whoami, record)
+
+
 def build(settings: Settings, runner=None) -> _Front:
     store, vault, engine, deps = _parts(settings, runner)
     app = create_app(settings, store, engine, auth.current_principal)
     app.include_router(setup.make_router(vault, settings, auth.current_principal))
+    app.include_router(_git_host_router(store, vault))
 
     mcp = build_mcp(engine, store, settings)
     # Bearer auth guards every request; host-header rebinding checks would only reject proxies.
