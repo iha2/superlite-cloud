@@ -603,6 +603,28 @@ def test_token_file_write_failure_falls_back_to_worker_push(gh, monkeypatch):
     _assert_worker_fallback(gh, t, worker.run_task(t, gh.deps))
 
 
+def _no_attempt_dir(deps, task_id):
+    raise OSError(13, "Permission denied")
+
+
+def test_credential_dir_failure_falls_back_to_worker_push(gh, monkeypatch):
+    """C6: when the attempt's credential dir can't be created or locked, a connected run still
+    succeeds unconnected with a notice."""
+    connect(gh)
+    monkeypatch.setattr(worker, "_locked_attempt", _no_attempt_dir)
+    t = submit(gh, "Fix the login redirect")
+    _assert_worker_fallback(gh, t, worker.run_task(t, gh.deps))
+
+
+def test_credential_dir_failure_does_not_touch_unconnected_runs(gh, monkeypatch):
+    """A run with no member credential never depends on the credential dir."""
+    monkeypatch.setattr(worker, "_locked_attempt", _no_attempt_dir)
+    t = submit(gh, "Fix the login redirect")
+    r = worker.run_task(t, gh.deps)
+    assert r.status == "done", r.error
+    assert not any("Could not use" in n for n in _notices(gh, t))
+
+
 def test_reaper_racing_attempt_lock_ends_with_valid_locked_dir(gh, monkeypatch):
     """C9: a sweep that deletes the attempt dir between creating its lock file and taking the flock
     (no age guard) must not leave the attempt holding a lock on an unlinked file."""

@@ -531,6 +531,8 @@ def git_identity(deps: Deps, task, token_dir: str | None = None):
             creds = getattr(deps, "gitcreds", None) or GitCreds(deps.engine.store, deps.vault, None)
             cred = creds.for_run(member, host)
         if cred is not None:
+            if token_dir == "":  # the attempt's credential dir could not be prepared
+                raise OSError("credential dir unavailable")
             d = token_dir or _attempt_dir(deps, task.id)
             sandboxgit.write_token_file(d, cred.token)
             token_path = GIT_TOKEN_PATH
@@ -636,11 +638,12 @@ def _run_task(task, deps: Deps, run_dir: str, box: dict | None = None):
     try:
         try:
             tokdir, fd = _locked_attempt(deps, task.id)  # this attempt's own dir, locked before any token
-        except OSError as exc:
-            return _fail(task, deps, f"could not prepare the git credential dir: {type(exc).__name__}")
+        except OSError:
+            # C6: no credential dir must not fail a run; "" makes git_identity run it unconnected
+            tokdir, fd = "", None
         return _run_task_inner(task, deps, run_dir, box, secrets, tokdir)
     finally:
-        if tokdir is not None:
+        if tokdir:
             _remove_attempt(tokdir, fd)
 
 
