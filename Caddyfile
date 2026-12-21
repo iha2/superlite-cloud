@@ -1,3 +1,16 @@
+{
+	on_demand_tls {
+		ask http://server:8787/internal/preview-ask
+	}
+}
+
 {$SLCLOUD_DOMAIN} {
+	reverse_proxy server:8787
+}
+
+*.{$SLCLOUD_PREVIEW_DOMAIN} {
+	tls {
+		on_demand
+	}
 	reverse_proxy server:8787
 }

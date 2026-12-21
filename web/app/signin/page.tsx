@@ -31,7 +31,11 @@ export default function SignInPage() {
         return;
       }
       const next = new URLSearchParams(window.location.search).get("next");
-      router.push(safeNext(next));
+      const target = safeNext(next);
+      // A /web/api/ target is a Python route (e.g. the preview handoff) that 302s, possibly to another
+      // host. router.push is a client-side navigation and would not follow that, so load the page fully.
+      if (target.startsWith("/web/api/")) window.location.assign(target);
+      else router.push(target);
     } finally {
       inFlight.current = false;
       setPending(false);

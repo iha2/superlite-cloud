@@ -2,7 +2,7 @@
 import { useEffect, useRef } from "react";
 import { Stack } from "@astryxdesign/core/Stack";
 import { Text } from "@astryxdesign/core/Text";
-import type { RunEvent } from "@/lib/types";
+import type { PreviewEvent, RunEvent } from "@/lib/types";
 
 function line(ev: RunEvent): string {
   const d = ev.data;
@@ -19,6 +19,13 @@ function line(ev: RunEvent): string {
     default:
       return s(d.text ?? d);
   }
+}
+
+function previewOf(ev: RunEvent): PreviewEvent | null {
+  const d = ev.data;
+  if (typeof d.url !== "string" || !/^https?:\/\//i.test(d.url)) return null;
+  const port = Number(d.port);
+  return { port, label: typeof d.label === "string" ? d.label : "", url: d.url };
 }
 
 export function RunFeed({ events, open }: { events: RunEvent[]; open: boolean }) {
@@ -44,11 +51,24 @@ export function RunFeed({ events, open }: { events: RunEvent[]; open: boolean })
     <Stack gap={1}>
       <Text type="supporting">{open ? "Live" : "Feed closed"}</Text>
       <Stack ref={box} gap={1} isScrollable maxWidth="100%" height={360}>
-        {events.map((ev) => (
-          <Text key={ev.id} type="code">
-            {`${ev.kind} ${line(ev)}`}
-          </Text>
-        ))}
+        {events.map((ev) => {
+          const pv = ev.kind === "preview" ? previewOf(ev) : null;
+          if (pv) {
+            return (
+              <Text key={ev.id} type="code">
+                {`Preview: ${pv.label || pv.port} \u2192 `}
+                <a href={pv.url} target="_blank" rel="noopener">
+                  {pv.url}
+                </a>
+              </Text>
+            );
+          }
+          return (
+            <Text key={ev.id} type="code">
+              {`${ev.kind} ${line(ev)}`}
+            </Text>
+          );
+        })}
       </Stack>
     </Stack>
   );

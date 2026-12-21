@@ -52,6 +52,34 @@ def test_signin_json_lockout(env):
     assert me["operator"] is False
 
 
+def _sessions(store, member):
+    return store.query("SELECT sid_hash FROM web_sessions WHERE member=?", (member,))
+
+
+def test_signin_revokes_the_session_the_browser_had(env):
+    c, store, ws, admin, bob = env
+    assert login(c, "ada").status_code == 200
+    assert len(_sessions(store, admin)) == 1
+    assert login(c, "bob").status_code == 200  # same browser, still carrying ada's cookie
+    assert _sessions(store, admin) == [] and len(_sessions(store, bob)) == 1
+    assert c.get("/web/api/me").json()["handle"] == "bob"
+
+
+def test_fresh_signin_keeps_other_sessions(env):
+    c, store, ws, admin, bob = env
+    assert login(c, "ada").status_code == 200
+    c.cookies.clear()
+    assert login(c, "ada").status_code == 200  # another browser: no prior cookie
+    assert len(_sessions(store, admin)) == 2
+
+
+def test_failed_signin_keeps_the_current_session(env):
+    c, store, ws, admin, bob = env
+    assert login(c, "ada").status_code == 200
+    assert login(c, "bob", "wrong password!!").status_code == 401
+    assert len(_sessions(store, admin)) == 1
+
+
 def test_origin_required(env):
     c, *_ = env
     assert c.post("/web/api/signin", json={"handle": "ada", "password": PW}).status_code == 403

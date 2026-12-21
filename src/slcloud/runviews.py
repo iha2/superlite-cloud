@@ -11,7 +11,9 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 from .auth import Principal
-from . import files, filestore, migrate, repocache, repos, runs
+from urllib.parse import urlsplit
+
+from . import files, filestore, migrate, previews, repocache, repos, runs
 from .adapters import redact
 from .errors import BadTransition, NotFound
 
@@ -132,7 +134,23 @@ def _clean_result(res: object) -> dict | None:
     return {k: redact(str(res[k])) for k in ("fetch", "author", "committer", "pr_note") if res.get(k) is not None}
 
 
-def view_run(store: Store, who: Principal, ref: str) -> dict:
+def run_previews(store: Store, settings, task_id: str) -> list[dict]:
+    """The run's announced previews: [{port,label,url,live}], live while a sandbox container is up."""
+    events = [{"kind": r["kind"], "data": _json(r["data"])} for r in store.query(
+        "SELECT kind, data FROM events WHERE task=? AND kind='preview' ORDER BY id", (task_id,))]
+    u = urlsplit(settings.public_url)
+    return previews.previews_for(task_id, events, previews.live_container(store, task_id) is not None,
+                                 previews.preview_domain(settings), u.scheme or "http", u.port)
+
+
+def _json(raw):
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def view_run(store: Store, who: Principal, ref: str, settings=None) -> dict:
     """Summary for anyone in the workspace; prompt, plan, events-derived fields and shares need view or more."""
     row = _find(store, who, ref)
     out = _summary(store, who, row, _handles(store, who.workspace))
@@ -145,6 +163,8 @@ def view_run(store: Store, who: Principal, ref: str) -> dict:
                question=_question(store, row))
     if out["access"] == "owner":
         out["shares"] = runs.shares_of(store, row["id"])
+    if settings is not None:
+        out["previews"] = run_previews(store, settings, row["id"])
     return out
 
 

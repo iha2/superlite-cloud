@@ -10,7 +10,7 @@ const FINAL: Status[] = ["done", "failed", "cancelled"];
 export const KINDS = [
   "status", "text", "thinking", "tool", "file", "agent",
   "plan", "published", "nudge", "notice", "result", "question", "rename", "handback", "given",
-  "answer", "approve", "error", "share", "message",
+  "answer", "approve", "error", "share", "message", "preview",
 ];
 
 // The workspace stream only announces status changes, so progress inside a running run (step, doing,
