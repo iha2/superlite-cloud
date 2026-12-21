@@ -1,0 +1,428 @@
+{
+ "projection_note": "projection: fixed forecast saved at lint 2026-12-20T20:33:37 (plan edited since)",
+ "headline": {
+  "wall_min": {
+   "projected": 50.388,
+   "actual": 171.632
+  },
+  "cost_usd_agents": {
+   "projected": 1.225132,
+   "actual": 3.540446
+  },
+  "task_min": {
+   "projected": 106.045,
+   "actual": 55.328
+  },
+  "agents": {
+   "projected": 11,
+   "actual": 23
+  }
+ },
+ "feature": {
+  "topic": "run-preview-urls",
+  "status": "approved",
+  "run_id": "20261217-161804-run-preview-urls",
+  "sandbox": ".superlite/sandboxes/run-preview-urls/run-preview-urls",
+  "prototype": {
+   "wall_min": {
+    "projected": 21.093,
+    "actual": 8.242
+   },
+   "cost_usd": {
+    "projected": 0.64458,
+    "actual": 0.866331
+   }
+  },
+  "integration": {
+   "wall_min": {
+    "projected": 50.388,
+    "actual": 171.632
+   },
+   "cost_usd": {
+    "projected": 1.225132,
+    "actual": 3.540446
+   }
+  },
+  "prototype_tasks": 8,
+  "share_pct": 24.5,
+  "cap_pct": 25
+ },
+ "cost_split": {
+  "agents_usd": 3.252353,
+  "rework_usd": 0.288093,
+  "coordinator_usd": 18.422875,
+  "total_usd": 21.963321
+ },
+ "concurrency": {
+  "peak": 5,
+  "projected_peak": 4
+ },
+ "critical_path": {
+  "actual": [
+   "T0",
+   "T2",
+   "T4"
+  ],
+  "projected": [
+   "T0",
+   "T2",
+   "T3",
+   "T5",
+   "T9"
+  ],
+  "projected_min": 50.388
+ },
+ "model_mix": {
+  "sonnet": {
+   "tasks": 11,
+   "cost_usd": 3.451245
+  },
+  "unknown": {
+   "tasks": 1,
+   "cost_usd": 0.089201
+  }
+ },
+ "coordinator_cost_by_model": {
+  "opus": 18.422655,
+  "sonnet": 0.00022
+ },
+ "quality": {
+  "tests": {
+   "passed": 1490,
+   "failed": 0,
+   "skipped": 5,
+   "seconds": 369.2,
+   "mode": "affected",
+   "failures": [],
+   "skipped_tests": [],
+   "selected": [],
+   "reason": "full: pyproject.toml",
+   "changed_count": 51,
+   "untested": [],
+   "tree": "bdb84aa1947bbf09",
+   "run_id": "20261220T232604-49060-0d0674",
+   "superlite_run": "20261220-203328-run-preview-urls"
+  },
+  "first_time_pass": 0,
+  "first_time_n": 0,
+  "rework_dispatches": 4,
+  "open_incidents": 108
+ },
+ "tasks": [
+  {
+   "task": "T9",
+   "model": "sonnet",
+   "pred_min": 13.847,
+   "actual_min": 1.368,
+   "delta": {
+    "abs": -12.4787,
+    "pct": -90.1
+   },
+   "cost_usd": 0.125158,
+   "first_time_pass": null
+  },
+  {
+   "task": "T5",
+   "model": "sonnet",
+   "pred_min": 14.077,
+   "actual_min": 1.817,
+   "delta": {
+    "abs": -12.2603,
+    "pct": -87.1
+   },
+   "cost_usd": 0.24841,
+   "first_time_pass": null
+  },
+  {
+   "task": "T7",
+   "model": null,
+   "pred_min": 6.885,
+   "actual_min": 0.0,
+   "delta": {
+    "abs": -6.885,
+    "pct": -100.0
+   },
+   "cost_usd": 0.089201,
+   "first_time_pass": null
+  },
+  {
+   "task": "T3",
+   "model": "sonnet",
+   "pred_min": 7.958,
+   "actual_min": 2.5,
+   "delta": {
+    "abs": -5.458,
+    "pct": -68.6
+   },
+   "cost_usd": 0.283941,
+   "first_time_pass": null
+  },
+  {
+   "task": "T2",
+   "model": "sonnet",
+   "pred_min": 7.69,
+   "actual_min": 2.537,
+   "delta": {
+    "abs": -5.1533,
+    "pct": -67.0
+   },
+   "cost_usd": 0.292644,
+   "first_time_pass": null
+  },
+  {
+   "task": "T0",
+   "model": "sonnet",
+   "pred_min": 6.816,
+   "actual_min": 11.612,
+   "delta": {
+    "abs": 4.7957,
+    "pct": 70.4
+   },
+   "cost_usd": 0.280938,
+   "first_time_pass": null
+  },
+  {
+   "task": "T10",
+   "model": "sonnet",
+   "pred_min": 7.46,
+   "actual_min": 3.243,
+   "delta": {
+    "abs": -4.2167,
+    "pct": -56.5
+   },
+   "cost_usd": 0.354066,
+   "first_time_pass": null
+  },
+  {
+   "task": "T6",
+   "model": "sonnet",
+   "pred_min": 13.656,
+   "actual_min": 9.982,
+   "delta": {
+    "abs": -3.6743,
+    "pct": -26.9
+   },
+   "cost_usd": 0.474435,
+   "first_time_pass": null
+  },
+  {
+   "task": "T8",
+   "model": "sonnet",
+   "pred_min": 13.732,
+   "actual_min": 12.23,
+   "delta": {
+    "abs": -1.502,
+    "pct": -10.9
+   },
+   "cost_usd": 0.274705,
+   "first_time_pass": null
+  },
+  {
+   "task": "T4",
+   "model": "sonnet",
+   "pred_min": 7.039,
+   "actual_min": 7.16,
+   "delta": {
+    "abs": 0.121,
+    "pct": 1.7
+   },
+   "cost_usd": 0.662983,
+   "first_time_pass": null
+  },
+  {
+   "task": "T11",
+   "model": "sonnet",
+   "pred_min": null,
+   "actual_min": 1.798,
+   "delta": {
+    "abs": null,
+    "pct": null
+   },
+   "cost_usd": 0.311925,
+   "first_time_pass": null
+  },
+  {
+   "task": "T12",
+   "model": "sonnet",
+   "pred_min": null,
+   "actual_min": 1.082,
+   "delta": {
+    "abs": null,
+    "pct": null
+   },
+   "cost_usd": 0.14204,
+   "first_time_pass": null
+  }
+ ],
+ "trend": "trend (last 4 runs): first-time pass n/a -> n/a -> n/a -> n/a; findings 0 -> 0 -> 0 -> 3; rework+fixer cost 5% -> 15% -> 8% -> 8%",
+ "lessons": "lessons: 7 cached, 0 proven",
+ "cost_table": {
+  "source": "est",
+  "usd": 4.4244,
+  "tokens": 8884562,
+  "wall_min": 209746023.1204,
+  "rows": [
+   {
+    "agent": "a0dc21723c109cd6f",
+    "model": "sonnet",
+    "wall_min": 29963700.1037,
+    "tokens": 0,
+    "usd": 0.0
+   },
+   {
+    "agent": "a22b9ead6a9a9691c",
+    "model": "sonnet",
+    "wall_min": 1.732,
+    "tokens": 93053,
+    "usd": 0.0908
+   },
+   {
+    "agent": "a277cd87aac43bccf",
+    "model": "sonnet",
+    "wall_min": 29963800.949,
+    "tokens": 0,
+    "usd": 0.0
+   },
+   {
+    "agent": "a291980e3f5db7782",
+    "model": "sonnet",
+    "wall_min": 1.614,
+    "tokens": 88181,
+    "usd": 0.0672
+   },
+   {
+    "agent": "a2a4f3fdd378d4ade",
+    "model": "sonnet",
+    "wall_min": 1.0497,
+    "tokens": 78843,
+    "usd": 0.0623
+   },
+   {
+    "agent": "a4559cb0f32dc8b87",
+    "model": "sonnet",
+    "wall_min": 1.4802,
+    "tokens": 149240,
+    "usd": 0.1118
+   },
+   {
+    "agent": "a6ac952d52f15a748",
+    "model": "sonnet",
+    "wall_min": 0.1731,
+    "tokens": 37608,
+    "usd": 0.0487
+   },
+   {
+    "agent": "a7048aec8863d35fb",
+    "model": "sonnet",
+    "wall_min": 2.5039,
+    "tokens": 196753,
+    "usd": 0.1245
+   },
+   {
+    "agent": "a7a08e168eb125481",
+    "model": "sonnet",
+    "wall_min": 29963613.9441,
+    "tokens": 0,
+    "usd": 0.0
+   },
+   {
+    "agent": "a8937cfad098db601",
+    "model": "opus",
+    "wall_min": 0.3953,
+    "tokens": 36472,
+    "usd": 0.1827
+   },
+   {
+    "agent": "a92e4c291afc5e44c",
+    "model": "sonnet",
+    "wall_min": 54.5283,
+    "tokens": 1259205,
+    "usd": 0.5912
+   },
+   {
+    "agent": "a983ad197d0fc6014",
+    "model": "sonnet",
+    "wall_min": 47.9206,
+    "tokens": 2040033,
+    "usd": 0.7736
+   },
+   {
+    "agent": "aa9642bd4e818bcd0",
+    "model": "sonnet",
+    "wall_min": 0.9444,
+    "tokens": 179626,
+    "usd": 0.1336
+   },
+   {
+    "agent": "aab1c474731fbb2fa",
+    "model": "sonnet",
+    "wall_min": 29963646.7693,
+    "tokens": 0,
+    "usd": 0.0
+   },
+   {
+    "agent": "aafba48906c558c05",
+    "model": "sonnet",
+    "wall_min": 1.1615,
+    "tokens": 104913,
+    "usd": 0.0694
+   },
+   {
+    "agent": "ab1e45ab282655473",
+    "model": "sonnet",
+    "wall_min": 1.0421,
+    "tokens": 123487,
+    "usd": 0.0892
+   },
+   {
+    "agent": "ac0f6ac34675ccbdd",
+    "model": "opus",
+    "wall_min": 0.4619,
+    "tokens": 36209,
+    "usd": 0.1831
+   },
+   {
+    "agent": "ac5c83234e173dec0",
+    "model": "sonnet",
+    "wall_min": 8.8585,
+    "tokens": 1376053,
+    "usd": 0.4693
+   },
+   {
+    "agent": "acee22c3165150353",
+    "model": "sonnet",
+    "wall_min": 56.2206,
+    "tokens": 2344222,
+    "usd": 1.0195
+   },
+   {
+    "agent": "ad5661d2d0b7647b7",
+    "model": "sonnet",
+    "wall_min": 29963753.9768,
+    "tokens": 0,
+    "usd": 0.0
+   },
+   {
+    "agent": "ae08230e842fcea5c",
+    "model": "sonnet",
+    "wall_min": 44.656,
+    "tokens": 740664,
+    "usd": 0.4075
+   },
+   {
+    "agent": "aebfd1aba81b44663",
+    "model": "sonnet",
+    "wall_min": 29963643.7649,
+    "tokens": 0,
+    "usd": 0.0
+   },
+   {
+    "agent": "af5f31119c83c97bb",
+    "model": "sonnet",
+    "wall_min": 29963638.8705,
+    "tokens": 0,
+    "usd": 0.0
+   }
+  ]
+ }
+}

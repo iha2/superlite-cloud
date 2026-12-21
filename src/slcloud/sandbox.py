@@ -51,8 +51,9 @@ class Proc:
 
     def __init__(self, popen, timeout_s: int | None = None,
                  on_timeout: Callable[[], None] | None = None,
-                 on_kill: Callable[[], None] | None = None):
+                 on_kill: Callable[[], None] | None = None, name: str | None = None):
         self._p = popen
+        self.name = name
         self._on_kill = on_kill
         self._err: list[str] = []
         self.timed_out = False
@@ -138,7 +139,7 @@ class ProcessRunner:
         _safe_dir(root)
         return {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": root, **job.env}
 
-    def run(self, job: Job) -> JobResult:
+    def run(self, job: Job, on_name: Callable[[str], None] | None = None) -> JobResult:
         env = self._env(job)
         try:
             p = subprocess.run(job.command, cwd=job.workdir, env=env, capture_output=True,
@@ -148,7 +149,8 @@ class ProcessRunner:
         return JobResult(p.returncode, p.stdout, p.stderr, False)
 
 
-    def start(self, job: Job, popen=subprocess.Popen) -> Proc:
+    def start(self, job: Job, popen=subprocess.Popen,
+              on_name: Callable[[str], None] | None = None) -> Proc:
         env = self._env(job)
         return Proc(_spawn(popen, job.command, cwd=job.workdir, env=env), job.timeout_s)
 
@@ -163,8 +165,9 @@ class DockerRunner:
         return "/work"  # the checkout is mounted at /work
 
     def __init__(self, gvisor: bool = False, run=subprocess.run, docker_bin: str | None = None,
-                 popen=subprocess.Popen):
+                 popen=subprocess.Popen, network: str = ""):
         self.gvisor = gvisor
+        self.network = network
         self._run = run
         self._popen = popen
         self.docker_bin = docker_bin or os.environ.get("SLCLOUD_DOCKER_BIN") or "docker"
@@ -186,6 +189,8 @@ class DockerRunner:
             for v in (m.host, m.path):
                 if ":" in v or "," in v or not os.path.isabs(v):
                     raise ValueError("invalid mount")
+        if self.network and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", self.network):
+            raise ValueError("invalid network")
         for k in job.env:
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
                 raise ValueError(f"invalid env name: {k!r}")
@@ -193,6 +198,8 @@ class DockerRunner:
              "--pids-limit", "512", "--cap-drop", "ALL", "--security-opt", "no-new-privileges"]
         if self.gvisor:
             a += ["--runtime", "runsc"]
+        if self.network:
+            a += ["--network", self.network]
         a += ["-v", f"{job.workdir}:/work", "-w", "/work"]
         for m in [*job.mounts, *state_mounts(job.workdir)]:
             a += ["-v", f"{m.host}:{m.path}" + (":ro" if m.read_only else "")]
@@ -200,24 +207,43 @@ class DockerRunner:
             a += ["-e", k]
         return a + [job.image, *job.command]
 
-    def start(self, job: Job) -> Proc:
+    def start(self, job: Job, on_name: Callable[[str], None] | None = None) -> Proc:
         cli_env = self._cli_env()
         name = f"slcloud-{uuid.uuid4().hex[:12]}"
         argv = self.argv(job)
         argv[2:2] = ["-i", "--name", name]
+        if on_name:
+            on_name(name)
 
         def rm() -> None:
             self._run([self.docker_bin, "rm", "-f", name], env=cli_env, capture_output=True,
                       text=True, timeout=30)
 
-        return Proc(_spawn(self._popen, argv, env={**cli_env, **job.env}), job.timeout_s, rm, on_kill=rm)
+        return Proc(_spawn(self._popen, argv, env={**cli_env, **job.env}), job.timeout_s, rm, on_kill=rm, name=name)
 
-    def run(self, job: Job) -> JobResult:
+    def live_names(self) -> set[str]:
+        """Names of the containers that are not exited or dead (created, running, paused, ...), so a
+        container `docker run` has created but not yet started counts as live. Raises RuntimeError if
+        the runtime cannot be queried."""
+        p = self._run([self.docker_bin, "ps", "-a", "--format", "{{.Names}}\t{{.State}}"],
+                      env=self._cli_env(), capture_output=True, text=True, timeout=30)
+        if p.returncode != 0:
+            raise RuntimeError(f"{self.docker_bin} ps failed: {_text(p.stderr).strip()}")
+        live = set()
+        for line in _text(p.stdout).splitlines():
+            name, _, state = line.strip().partition("\t")
+            if name and state.strip().lower() not in ("exited", "dead"):
+                live.add(name)
+        return live
+
+    def run(self, job: Job, on_name: Callable[[str], None] | None = None) -> JobResult:
         cli_env = self._cli_env()
         env = {**cli_env, **job.env}
         name = f"slcloud-{uuid.uuid4().hex[:12]}"
         argv = self.argv(job)
         argv[2:2] = ["--name", name]
+        if on_name:
+            on_name(name)
         try:
             p = self._run(argv, env=env, capture_output=True, text=True,
                           timeout=job.timeout_s)
@@ -274,9 +300,9 @@ def state_mounts(workdir: str) -> list[Mount]:
     return out
 
 
-def get_runner(kind: str, gvisor: bool = False):
+def get_runner(kind: str, gvisor: bool = False, network: str = ""):
     if kind == "process":
         return ProcessRunner()
     if kind == "docker":
-        return DockerRunner(gvisor=gvisor)
+        return DockerRunner(gvisor=gvisor, network=network)
     raise ValueError(f"unknown sandbox kind: {kind}")

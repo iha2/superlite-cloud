@@ -31,7 +31,12 @@ export function middleware(req: NextRequest) {
     return NextResponse.next();
   }
   if (pathname === "/") return redirectTo(req, "/runs");
-  if (!req.cookies.get("sid")?.value) {
+  // Session cookie name: on https the server sets `__Host-sid`. The __Host- prefix pins the cookie to
+  // this exact host (no Domain, Path=/, Secure), so a run preview on a sibling `*.preview.<domain>`
+  // host cannot overwrite it ("cookie tossing"); ports do not isolate cookies and a separate preview
+  // domain is not always available. http (local dev) keeps plain `sid`, and a plain `sid` set before
+  // the switch is still accepted here (the server swaps it silently, so nobody is signed out).
+  if (!req.cookies.get("__Host-sid")?.value && !req.cookies.get("sid")?.value) {
     const next = encodeURIComponent(safeNext(pathname + search)).replace(/%2F/g, "/");
     return redirectTo(req, `/signin?next=${next}`);
   }

@@ -11,6 +11,7 @@ from fastapi.routing import APIRoute
 
 from slcloud import accounts
 from slcloud.auth import Principal
+from slcloud.webauth import cookie_name, request_sid
 
 COOKIE = "sid"
 UNSAFE = frozenset({"POST", "PUT", "DELETE", "PATCH"})
@@ -34,11 +35,23 @@ class JsonRoute(APIRoute):
 
         async def handler(request: Request):
             try:
-                return await inner(request)
+                resp = await inner(request)
             except ApiError as e:
-                return err(e.status, e.text)
+                resp = err(e.status, e.text)
+            reissue_host_cookie(request, resp)
+            return resp
 
         return handler
+
+
+def reissue_host_cookie(request: Request, resp) -> None:
+    """Finish a migration (see webauth.request_sid): hand the session back as `__Host-sid`, drop plain `sid`."""
+    sid = getattr(request.state, "migrate_sid", None)
+    if not sid or request.url.path.endswith("/signout") or deps_of(request).get("settings") is None:
+        return
+    resp.set_cookie(cookie_name(deps_of(request)["settings"].public_url), sid, max_age=accounts.SESSION_TTL,
+                    httponly=True, samesite="strict", secure=True, path="/")
+    resp.delete_cookie(COOKIE, path="/", httponly=True, samesite="strict")
 
 
 def deps_of(request: Request) -> dict:
@@ -48,10 +61,10 @@ def deps_of(request: Request) -> dict:
 def session_who(request: Request) -> Principal | None:
     """The principal for the `sid` cookie, or None. A bearer header is never looked at."""
     d = deps_of(request)
-    sid = request.cookies.get(COOKIE)
+    store = d["store"]
+    sid, migrate = request_sid(store, d.get("settings"), request)
     if not sid:
         return None
-    store = d["store"]
     member = accounts.session_member(store, sid, time.time())
     if not member:
         return None
@@ -60,6 +73,8 @@ def session_who(request: Request) -> Principal | None:
         "NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.id=m.workspace AND w.deleted_at IS NOT NULL)", (member,))
     if not rows or rows[0]["locked"] or rows[0]["removed"]:
         return None
+    if migrate:
+        request.state.migrate_sid = sid
     r = rows[0]
     return Principal(workspace=r["workspace"], role=r["role"], member=member, handle=r["handle"])
 
