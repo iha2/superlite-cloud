@@ -392,3 +392,24 @@ def test_completion_arriving_during_another_completion_turn_is_kept():
     assert feed(d, result("A done", origin="task-notification")) == []
     feed(d, {"type": "system", "subtype": "init", "session_id": "s"})
     assert feed(d, result("B done", origin="task-notification")) == DONE
+
+
+def test_subagent_messages_between_turns_do_not_start_a_turn():
+    """Live probe on 2.1.325: a moved subagent's own messages arrive between turns, before its task
+    ends; they must not start the turn that reports it (the run never ended)."""
+    d, proc, clock, resumed, notices = make()
+    feed(d, tool_use("toolu_a", name="Agent"))
+    feed(d, task_started("toolu_a", "a1"))
+    clock.t += 60
+    d.nudge("hi")
+    [req] = controls(proc)
+    feed(d, {"type": "system", "subtype": "task_updated", "task_id": "a1", "patch": {"is_backgrounded": True}})
+    feed(d, backgrounded(req["request_id"]))
+    feed(d, replay("hi"))
+    assert feed(d, result("PONG")) == []
+    feed(d, {"type": "assistant", "parent_tool_use_id": "toolu_a",
+             "message": {"content": [{"type": "text", "text": "subagent says slept"}]}})
+    feed(d, {"type": "system", "subtype": "task_updated", "task_id": "a1", "patch": {"status": "completed"}})
+    feed(d, {"type": "system", "subtype": "task_notification", "task_id": "a1", "status": "completed"})
+    feed(d, {"type": "assistant", "message": {"content": [{"type": "text", "text": "it reported slept"}]}})
+    assert feed(d, result("it reported slept", origin="task-notification")) == DONE

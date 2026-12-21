@@ -133,7 +133,9 @@ class ClaudeDriver(Driver):
         resumed = notice = None
         with self._lock:
             top = not e.get("parent_tool_use_id")
-            if not self._in_turn and (kind == "assistant" or (kind == "system" and sub == "init")):
+            # A turn starts with claude's init or its own (top-level) message; a subagent's messages
+            # can arrive between turns.
+            if not self._in_turn and ((kind == "assistant" and top) or (kind == "system" and sub == "init")):
                 self._in_turn, self._turn_owed = True, set(self._owed)  # a turn starts
             msg = e.get("message") if isinstance(e.get("message"), dict) else {}
             blocks = msg.get("content") if isinstance(msg.get("content"), list) else []
