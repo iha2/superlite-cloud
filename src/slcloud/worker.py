@@ -635,16 +635,57 @@ def _pump_nudges(task, deps: Deps, driver, stop: threading.Event, secrets: list[
 def _run_task(task, deps: Deps, run_dir: str, box: dict | None = None):
     secrets: list[str] = []
     tokdir, fd = None, None
+    out = None
     try:
         try:
             tokdir, fd = _locked_attempt(deps, task.id)  # this attempt's own dir, locked before any token
         except OSError:
             # C6: no credential dir must not fail a run; "" makes git_identity run it unconnected
             tokdir, fd = "", None
-        return _run_task_inner(task, deps, run_dir, box, secrets, tokdir)
+        out = _run_task_inner(task, deps, run_dir, box, secrets, tokdir)
+        return out
     finally:
         if tokdir:
             _remove_attempt(tokdir, fd)
+        if getattr(out, "status", None) != "waiting":  # the task's last attempt: drop its state
+            _drop_branch_before(deps, task.id)
+
+
+# The session branch's tip on origin before the task's first attempt started, kept for every attempt
+# of the task (a pause/resume must not re-record it: a branch the agent pushed in attempt 1 would look
+# pre-existing). Worker-only: under data_dir, never in the run_dir checkout the sandbox can write.
+def _branch_before_path(deps: Deps, task_id: str) -> str:
+    return os.path.join(deps.settings.data_dir, "gitstate", task_id, "branch-before")
+
+
+def _load_branch_before(deps: Deps, task_id: str) -> str | None:
+    """The recorded pre-run tip ("" = absent), or None when nothing was recorded (unknown)."""
+    try:
+        with open(_branch_before_path(deps, task_id)) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def _record_branch_before(deps: Deps, task_id: str, value: str) -> None:
+    """Write the pre-run tip atomically, only if no attempt of the task recorded one yet."""
+    path = _branch_before_path(deps, task_id)
+    d = os.path.dirname(path)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    os.chmod(d, 0o700)
+    tmp = f"{path}.{uuid.uuid4().hex}"
+    with open(tmp, "w") as f:
+        f.write(value)
+    try:
+        os.link(tmp, path)  # fails if present: the first attempt's record wins
+    except FileExistsError:
+        pass
+    finally:
+        os.unlink(tmp)
+
+
+def _drop_branch_before(deps: Deps, task_id: str) -> None:
+    shutil.rmtree(os.path.dirname(_branch_before_path(deps, task_id)), ignore_errors=True)
 
 
 def _is_ancestor(repo: str, a: str, b: str) -> bool:
@@ -754,13 +795,15 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
             sb.sh([*deps.cli, "session", "create", "--slug", names.slug(task.name),
                    "--base", start, "--branch-name", "superlite"])
 
-        before: str | None = None  # origin's session branch before the agent starts ("" = absent)
-        if cred is not None and not pushed_gate:
+        # origin's session branch before the task's first attempt ("" = absent, None = unknown):
+        # recorded once per task, so a resumed attempt sees a branch the agent pushed before the pause
+        # as its own; a resumed attempt with no record stays unknown (never adopted)
+        before: str | None = _load_branch_before(deps, task.id)
+        if before is None and not resuming and cred is not None:
             try:
                 with cache.lock():
-                    if resuming:
-                        cache.fetch()
                     before = cache.tip("superlite/sessions/" + names.slug(task.name))
+                _record_branch_before(deps, task.id, before)
             except Exception:  # noqa: BLE001 - unknown: the branch is never adopted
                 before = None
         if _cancelled(task, deps):

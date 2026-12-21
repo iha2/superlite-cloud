@@ -664,3 +664,76 @@ def test_reaper_keeps_young_dir_with_free_lock(gh):
     young = _stale(gh, "t-young-locked")
     worker._reap_token_dirs(gh.deps)
     assert os.path.exists(os.path.join(young, "git-token"))
+
+
+def _before_file(env, t):
+    return os.path.join(env.deps.settings.data_dir, "gitstate", t.id, "branch-before")
+
+
+def test_branch_pushed_before_a_question_is_adopted_after_resume(gh):
+    """Attempt 1 pushes the session branch itself and pauses for a question; attempt 2 resumes
+    without pushing. The pre-run state recorded on attempt 1 makes the hand back adopt the branch."""
+    connect(gh)
+    pushed = {}
+
+    def agent_pushes_once(job):
+        if pushed:
+            return
+        br = subprocess.run(["git", "-C", job.workdir, "rev-parse", "--abbrev-ref", "HEAD"],
+                            capture_output=True, text=True, check=True).stdout.strip()
+        subprocess.run(["git", "-C", job.workdir, "push", "-q", gh.origin, f"HEAD:refs/heads/{br}"],
+                       check=True, capture_output=True)
+        pushed["branch"] = br
+
+    gh.spy.on_agent = agent_pushes_once
+    gh.eng.submit("w1", gh.remote, "ask fix the login bug", "claude", "main", owner=gh.chris,
+                  name="login_fix", orchestrator="human")
+    t = gh.eng.claim()
+    r = worker.run_task(t, gh.deps)
+    assert (r.status, r.waiting_on) == ("waiting", "question"), r.error
+    state = _before_file(gh, t)
+    run_dir = os.path.join(gh.deps.settings.work_dir, t.id)
+    assert os.path.isfile(state) and open(state).read() == ""  # absent before the run
+    assert not os.path.realpath(state).startswith(os.path.realpath(run_dir) + os.sep)
+    assert stat.S_IMODE(os.stat(os.path.dirname(state)).st_mode) == 0o700
+    gh.eng.respond("w1", t.id, "mobile")
+    r = worker.run_task(gh.eng.claim(), gh.deps)
+    assert r.status == "done", r.error
+    assert r.result["branch"] == pushed["branch"] and r.result["pushed"] is True
+    assert not [e for e in gh.eng.events(t.id) if e["kind"] == "rename"]
+    assert [h["branch"] for h in gh.hand_offs] == [pushed["branch"]]
+    assert not os.path.exists(state) and not os.path.exists(os.path.dirname(state))
+
+
+def test_resume_without_recorded_state_never_adopts(gh):
+    """A resumed attempt with no recorded pre-run state stays conservative: unknown, never adopted."""
+    connect(gh)
+    pushed = {}
+
+    def agent_pushes_once(job):
+        if pushed:
+            return
+        br = subprocess.run(["git", "-C", job.workdir, "rev-parse", "--abbrev-ref", "HEAD"],
+                            capture_output=True, text=True, check=True).stdout.strip()
+        subprocess.run(["git", "-C", job.workdir, "push", "-q", gh.origin, f"HEAD:refs/heads/{br}"],
+                       check=True, capture_output=True)
+        pushed["branch"] = br
+
+    gh.spy.on_agent = agent_pushes_once
+    gh.eng.submit("w1", gh.remote, "ask fix the login bug", "claude", "main", owner=gh.chris,
+                  name="login_fix", orchestrator="human")
+    t = gh.eng.claim()
+    assert worker.run_task(t, gh.deps).status == "waiting"
+    os.remove(_before_file(gh, t))
+    gh.eng.respond("w1", t.id, "mobile")
+    r = worker.run_task(gh.eng.claim(), gh.deps)
+    assert r.status == "done", r.error
+    assert r.result["branch"] != pushed["branch"]
+    assert [e for e in gh.eng.events(t.id) if e["kind"] == "rename"]
+
+
+def test_before_state_removed_after_unpaused_run(gh):
+    connect(gh)
+    t = submit(gh, "Fix the login redirect")
+    assert worker.run_task(t, gh.deps).status == "done"
+    assert not os.path.exists(os.path.join(gh.deps.settings.data_dir, "gitstate", t.id))
