@@ -1,0 +1,223 @@
+import os
+
+import pytest
+from datetime import datetime, timedelta, timezone
+
+from slcloud import worker
+from test_worker import env, submit  # noqa: F401 - the fixture and helper of the worker tests
+
+
+@pytest.fixture(autouse=True)
+def retaining(env):
+    env.deps.settings.retain_hours = 12
+
+
+def run_dir(env, tid):
+    return os.path.join(env.deps.settings.work_dir, tid)
+
+
+def row(env, tid):
+    return env.store.query("SELECT status, session, retain_until FROM tasks WHERE id=?", (tid,))[0]
+
+
+def fail_agent(env):
+    claude = env.tmp / "bin" / "claude"
+    claude.write_text(claude.read_text().replace("prompt = user()\n", "prompt = user()\nsys.exit(3)\n", 1))
+
+
+def at(env, hours):
+    env.deps.clock = lambda: (datetime.now(timezone.utc) + timedelta(hours=hours)).timestamp()
+
+
+def test_done_keeps_dir_and_session(env):
+    t = submit(env, "Fix the login redirect")
+    r = worker.run_task(t, env.deps)
+    assert r.status == "done", r.error
+    assert os.path.isdir(run_dir(env, t.id))
+    got = row(env, t.id)
+    assert got["session"] == "s_abc"
+    until = datetime.fromisoformat(got["retain_until"])
+    assert abs((until - datetime.now(timezone.utc)) - timedelta(hours=12)) < timedelta(minutes=1)
+
+
+def test_failed_keeps_dir(env):
+    fail_agent(env)
+    t = submit(env, "Fix the login redirect")
+    r = worker.run_task(t, env.deps)
+    assert r.status == "failed"
+    assert os.path.isdir(run_dir(env, t.id))
+    assert row(env, t.id)["retain_until"]
+
+
+def test_retain_zero_removes(env):
+    env.deps.settings.retain_hours = 0
+    t = submit(env, "Fix the login redirect")
+    assert worker.run_task(t, env.deps).status == "done"
+    assert not os.path.exists(run_dir(env, t.id))
+    assert row(env, t.id)["retain_until"] is None
+
+
+def test_waiting_unchanged(env):
+    t = submit(env, "plan the thing")
+    assert worker.run_task(t, env.deps).status == "waiting"
+    assert os.path.isdir(run_dir(env, t.id))
+    assert row(env, t.id)["retain_until"] is None
+
+
+def test_cancelled_removes_dir(env):
+    t = submit(env, "slow thing")
+    env.eng.cancel("w1", t.id)
+    assert worker.run_task(t, env.deps).status == "cancelled"
+    assert not os.path.exists(run_dir(env, t.id))
+    assert row(env, t.id)["retain_until"] is None
+
+
+def test_sweep_expired_only(env):
+    a = submit(env, "first thing")
+    worker.run_task(a, env.deps)
+    b = submit(env, "second thing")
+    worker.run_task(b, env.deps)
+    c = submit(env, "third thing")  # running: claimed, never finished
+    past = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    env.store.exec("UPDATE tasks SET retain_until=? WHERE id=?", (past, a.id))
+    os.makedirs(run_dir(env, c.id))
+    assert worker._expire_retained(env.deps) == 1
+    assert not os.path.exists(run_dir(env, a.id))
+    assert row(env, a.id)["session"] is None and row(env, a.id)["retain_until"] is None
+    assert os.path.isdir(run_dir(env, b.id)) and os.path.isdir(run_dir(env, c.id))
+    assert row(env, b.id)["session"] == "s_abc"
+
+
+def test_sweep_skips_reopened(env):
+    t = submit(env, "first thing")
+    worker.run_task(t, env.deps)
+    past = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    env.store.exec("UPDATE tasks SET retain_until=?, status='queued' WHERE id=?", (past, t.id))
+    assert worker._expire_retained(env.deps) == 0
+    assert os.path.isdir(run_dir(env, t.id)) and row(env, t.id)["session"] == "s_abc"
+
+
+def test_sweep_orphan_dir(env):
+    os.makedirs(run_dir(env, "t_0123456789ab"))
+    os.makedirs(run_dir(env, "keepme"))
+    os.makedirs(run_dir(env, "t_0123456789AB"))
+    assert worker._expire_retained(env.deps) == 1
+    assert not os.path.exists(run_dir(env, "t_0123456789ab"))
+    assert os.path.isdir(run_dir(env, "keepme")) and os.path.isdir(run_dir(env, "t_0123456789AB"))
+
+
+def test_terminal_usage_saved(env):
+    from slcloud import metrics
+    claude = env.tmp / "bin" / "claude"
+    claude.write_text(claude.read_text().replace(
+        '"result": text, "is_error": False',
+        '"result": text, "is_error": False, "total_cost_usd": 0.1, '
+        '"usage": {"input_tokens": 100, "output_tokens": 10}'))
+    t = submit(env, "Fix the login redirect")
+    assert worker.run_task(t, env.deps).status == "done"
+    prior = metrics._prior_usage(env.store, t.id)
+    assert len(prior) == 1 and prior[0]["input_tokens"] == 100
+    m = env.store.query("SELECT tokens_in FROM run_metrics WHERE task=?", (t.id,))[0]
+    assert m["tokens_in"] == 100
+
+
+def test_loop_once_sweeps(env):
+    t = submit(env, "first thing")
+    worker.run_task(t, env.deps)
+    at(env, 13)
+    worker.loop_once(env.deps)
+    assert not os.path.exists(run_dir(env, t.id))
+
+
+def test_reopen_before_retain_keeps_dir(env, monkeypatch):
+    env.deps.settings.retain_hours = 0
+    t = submit(env, "Fix the login redirect")
+    real = worker._record_metrics
+
+    def reopen_first(task, deps, status, box):
+        real(task, deps, status, box)
+        env.deps.engine.reopen(task.id, "u", "again")  # lands between the end and the retain
+
+    monkeypatch.setattr(worker, "_record_metrics", reopen_first)
+    assert worker.run_task(t, env.deps).status == "done"
+    assert os.path.isdir(run_dir(env, t.id))
+
+
+def test_reopened_only_for_live_status(env):
+    t = submit(env, "x")
+    assert worker._reopened(t, env.deps, "done") is True  # submitted run is queued
+    assert worker._reopened(t, env.deps, "cancelled") is False
+
+
+def _victim(env, name="victim"):
+    d = os.path.join(os.path.dirname(env.deps.settings.work_dir), name)
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "keep.txt"), "w") as f:
+        f.write("x")
+    return d
+
+
+def test_sweep_unsafe_ids_touch_nothing_outside(env):
+    victim = _victim(env)
+    past = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    for bad in ("../victim", "a/b", "t_0123456789ab/../../victim", "t_0123456789ab\n"):
+        env.store.exec("INSERT INTO tasks (id, workspace, status, owner, name, retain_until) "
+                       "VALUES (?, 'w', 'done', 'o', 'n', ?)", (bad, past))
+    worker._expire_retained(env.deps)
+    assert os.path.isfile(os.path.join(victim, "keep.txt"))
+
+
+def test_sweep_symlink_run_dir_keeps_target(env):
+    victim = _victim(env)
+    os.makedirs(env.deps.settings.work_dir, exist_ok=True)
+    os.symlink(victim, run_dir(env, "t_0123456789ab"))
+    worker._expire_retained(env.deps)
+    assert os.path.isfile(os.path.join(victim, "keep.txt"))
+
+
+def test_sweep_symlink_for_expired_row_keeps_target(env):
+    victim = _victim(env)
+    t = submit(env, "first thing")
+    worker.run_task(t, env.deps)
+    past = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    env.store.exec("UPDATE tasks SET retain_until=? WHERE id=?", (past, t.id))
+    shutil_rm = __import__("shutil").rmtree
+    shutil_rm(run_dir(env, t.id))
+    os.symlink(victim, run_dir(env, t.id))
+    worker._expire_retained(env.deps)
+    assert os.path.isfile(os.path.join(victim, "keep.txt"))
+
+
+def test_sweep_reopen_between_select_and_update_keeps_dir(env, monkeypatch):
+    t = submit(env, "first thing")
+    worker.run_task(t, env.deps)
+    past = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    env.store.exec("UPDATE tasks SET retain_until=? WHERE id=?", (past, t.id))
+    store = env.deps.engine.store
+    real = store.query
+
+    def query_then_reopen(sql, params=()):
+        rows = real(sql, params)
+        if sql.lstrip().startswith("SELECT id FROM tasks WHERE status IN"):
+            env.store.exec("UPDATE tasks SET status='queued' WHERE id=?", (t.id,))  # reopen lands now
+        return rows
+
+    monkeypatch.setattr(store, "query", query_then_reopen)
+    assert worker._expire_retained(env.deps) == 0
+    assert os.path.isdir(run_dir(env, t.id)) and row(env, t.id)["session"] == "s_abc"
+
+
+@pytest.mark.parametrize("bad", ["../victim", "a/b", "/abs", "..", "", "t_0123456789ab/.."])
+def test_run_task_never_rmtrees_outside_run_dir(env, monkeypatch, bad):
+    from types import SimpleNamespace
+    victim = _victim(env)
+    monkeypatch.setattr(worker, "_run_task", lambda task, deps, run_dir, box: SimpleNamespace(status="cancelled"))
+    removed = []
+    real = worker.shutil.rmtree
+    monkeypatch.setattr(worker.shutil, "rmtree", lambda p, *a, **k: (removed.append(p), real(p, *a, **k)))
+    task = SimpleNamespace(id=bad)
+    worker.run_task(task, env.deps)
+    assert os.path.isfile(os.path.join(victim, "keep.txt"))
+    wd = env.deps.settings.work_dir
+    assert all(os.path.dirname(os.path.normpath(p)) == os.path.normpath(wd) and p == os.path.join(wd, os.path.basename(p))
+               and worker._RUN_DIR.fullmatch(os.path.basename(p)) for p in removed)

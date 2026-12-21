@@ -1,7 +1,10 @@
 """Claude driver: stream-json in and out over one long-lived process."""
 from __future__ import annotations
 
+import glob
 import json
+import os
+import re
 
 from slcloud.adapters import CLAUDE_ISOLATION
 from slcloud.drivers.agents import AgentTracker
@@ -42,6 +45,14 @@ class ClaudeDriver(Driver):
     name = "claude"
     orchestrator = "ai"  # the worker sets it from the task
 
+    @classmethod
+    def has_session(cls, state_path, session: str) -> bool | None:
+        """--resume reads ~/.claude/projects/<project>/<session>.jsonl; without it claude exits at once."""
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session or ""):
+            return False
+        return bool(glob.glob(os.path.join(glob.escape(state_path("claude")), "projects", "*",
+                                           session + ".jsonl")))
+
     def argv(self, prompt: str) -> list[str]:
         # Same isolation as ClaudeAdapter (see adapters.CLAUDE_ISOLATION and SECURITY.md).
         argv = ["claude", "-p", *CLAUDE_ISOLATION,
@@ -67,6 +78,9 @@ class ClaudeDriver(Driver):
             self.session = e["session_id"]
         if e.get("type") == "result" and isinstance(e.get("result"), str):
             self._text, self._ok = e["result"], not e.get("is_error", False)
+        elif e.get("type") == "result" and e.get("is_error"):
+            errs = [x for x in e.get("errors") or [] if isinstance(x, str) and x.strip()]
+            self._text, self._ok = "; ".join(errs)[:500], False
 
     def events(self, line: str) -> list[dict]:
         e = _json(line)

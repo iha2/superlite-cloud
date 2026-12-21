@@ -1,0 +1,43 @@
+"""The brief a reopened run starts from when its old session is gone."""
+
+from __future__ import annotations
+
+import json
+
+INTRO = ("This run ended earlier and was reopened. Its workspace was rebuilt from its final commit; "
+         "your earlier session memory is gone.")
+INTRO_KEPT = ("This run was reopened, but your earlier session memory is gone. Its workspace is as the last "
+              "attempt left it; here is what happened before.")
+LINE_MAX = 300
+
+
+def _line(e: dict) -> str:
+    data = e.get("data") or {}
+    text = data.get("text") if isinstance(data, dict) else None
+    if not text:
+        text = json.dumps(data, separators=(",", ":"), default=str)
+    return f"{e.get('kind')}: {text}".replace("\n", " ")[:LINE_MAX]
+
+
+def brief(task, events: list[dict], message: str, plans: list[str] | None = None,
+          max_events: int = 20, max_chars: int = 4000, intro: str = INTRO) -> str:
+    status = getattr(task, "status", "")
+    why = getattr(task, "error", None)
+    if not why and status == "failed":
+        for e in reversed(events):
+            if e.get("kind") == "error":
+                d = e.get("data") or {}
+                why = d.get("text") or json.dumps(d, separators=(",", ":"), default=str)
+                break
+    lines = [_line(e) for e in events if e.get("kind") != "status"][-max_events:]
+    while lines and len("\n".join(lines)) > max_chars:
+        lines.pop(0)  # drop the oldest first
+    parts = [intro, f"Original request:\n{task.prompt}", f"Final status: {status}"]
+    if why:
+        parts.append(f"Why it ended: {why}")
+    for p in plans or []:
+        parts.append(f"Plan: {p}")
+    if lines:
+        parts.append("Recent activity:\n" + "\n".join(lines))
+    parts.append(f"Your instruction:\n{message}")
+    return "\n\n".join(parts)

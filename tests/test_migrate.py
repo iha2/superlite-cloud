@@ -6,7 +6,7 @@ from slcloud.store import Store
 
 FRESH = ["tables", "tasks.started_by", "workspaces.deleted_at", "workspaces.purge_at",
          "members.removed", "members.removed_email", "invites.created", "run_metrics.cost_source", "run_metrics.duration_s",
-         "keys.set_at", "webhooks.events", "webhooks.last_status", "webhooks.last_at",
+         "keys.set_at", "webhooks.events", "webhooks.last_status", "webhooks.last_at", "tasks.retain_until", "tasks.reopens",
          "backfill.started_by"]
 
 

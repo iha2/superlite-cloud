@@ -226,6 +226,11 @@ def test_worker_queued_no_email_fails_then_waiting_resumes_to_done(up, worker_en
     run_dir = Path(up.settings.work_dir) / T["plan"]
     git("clone", "-q", "-b", "main", worker_env.origin, str(run_dir))
     git("checkout", "-q", "-b", "superlite/sessions/" + names.slug("wait_plan"), cwd=run_dir)
+    # and the agent state beside it, holding the session's transcript (a resume needs it)
+    from slcloud.sandbox import state_root
+    proj = Path(state_root(str(run_dir))) / ".claude" / "projects" / "-work"
+    proj.mkdir(parents=True)
+    (proj / "s_plan.jsonl").write_text("{}\n")
     t = eng.claim()
     assert t.id == T["queued"]  # bob's: the only queued run
     r = worker.run_task(t, deps)

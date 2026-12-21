@@ -130,6 +130,10 @@ class ProcessRunner:
     def workdir_for(self, workdir: str) -> str:
         return workdir  # the agent runs right in the run directory; there is no /work
 
+    def state_path(self, workdir: str, name: str) -> str:
+        """Host path of one agent state dir (a _STATE_DIRS key): HOME is the state root here."""
+        return os.path.join(state_root(workdir), os.path.relpath(_STATE_DIRS[name], "/root"))
+
     def _env(self, job: Job) -> dict[str, str]:
         # HOME is a per-run dir beside the checkout, never the checkout itself: an agent reading
         # "user" settings from $HOME/.claude must not be reading the untrusted repo's files.
@@ -161,6 +165,10 @@ _DOCKER_PASSTHROUGH = ("DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG",
 class DockerRunner:
     def workdir_for(self, workdir: str) -> str:
         return "/work"  # the checkout is mounted at /work
+
+    def state_path(self, workdir: str, name: str) -> str:
+        """Host path of one agent state dir (a _STATE_DIRS key), as state_mounts mounts it."""
+        return os.path.join(state_root(workdir), name)
 
     def __init__(self, gvisor: bool = False, run=subprocess.run, docker_bin: str | None = None,
                  popen=subprocess.Popen):

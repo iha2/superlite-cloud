@@ -223,3 +223,18 @@ def test_operator_invite_email(env):
     assert env.store.query("SELECT email FROM members WHERE id=?", (env.ids["bob"],))[0]["email"] == "bob2@example.com"
     assert c.post(url, json={"handle": "bob", "email": "ada@example.com"}, headers=ORIGIN).status_code == 400
     assert "example.com" not in "".join(str(v) for a in audit(env, "member.email") for v in dict(a).values())
+
+
+def test_operator_reopen_audited_as_reopen(env, monkeypatch):
+    """A nudge that reopened an ended run is audited as run.reopen, a plain nudge as run.nudge."""
+    from slcloud.webapi import operator_routes as opr
+    out = {"v": {"id": None, "status": "reopened"}}
+    monkeypatch.setattr(opr.stream, "nudge", lambda *a, **k: (202, out["v"]))
+    monkeypatch.setattr(opr, "deps_of", lambda request: {"store": env.store, "engine": None})
+    login(env, "op1")
+    url = f"{BASE}/workspaces/{env.ws['acme']}/runs/r1/nudge"
+    assert env.c.post(url, json={"text": "go"}, headers=ORIGIN).status_code == 202
+    assert len(audit(env, "run.reopen")) == 1 and audit(env, "run.nudge") == []
+    out["v"] = {"id": 3, "status": "queued"}
+    assert env.c.post(url, json={"text": "go"}, headers=ORIGIN).status_code == 202
+    assert len(audit(env, "run.nudge")) == 1

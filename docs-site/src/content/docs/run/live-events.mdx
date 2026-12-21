@@ -35,6 +35,7 @@ Every event has an id, a kind and a JSON body. The worker turns agent output int
 | `text`, `tool`, `file` | a running `step` number and the content |
 | `result` | `text` |
 | `nudge` | `by`, `text` |
+| `reopened` | `from`, `by`, `text` |
 | `notice` | `text` |
 | `rename` | `from`, `to`, `why` |
 | `handback` | `text` |
@@ -76,7 +77,8 @@ Behind the pane the full order is: `status queued`, `status running`, steps, `re
 ## Good to know
 
 - **Nudges.** A nudge is `queued`, then `delivered` (a `nudge` event appears) or `unsupported`. If the agent cannot take nudges, a `notice` says `nudges are off`.
-- **Ended runs.** Nudging a finished run is refused: `<name> has ended`. Empty text is `text required`.
+- **Ended runs.** Nudging a `done` or `failed` run reopens it (status `queued`, then a `reopened` event). A `cancelled` run refuses: `<name> was cancelled; cancelled runs are final`. Empty text is `text required`.
+- **After a reopen.** The stream closed at the earlier terminal status, so reconnect with `Last-Event-ID` (or `after`) to get the reopened events.
 - **Nothing after cancel.** Once a run is `cancelled`, no event is added.
 - **Pinned.** The stream follows the run by id, so a rename or a give does not move it.
 

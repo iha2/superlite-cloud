@@ -17,6 +17,20 @@ class Settings:
     gvisor: bool = False
     web_url: str = "http://web:3000"
     internal_url: str = "http://server:8787"
+    retain_hours: int = 12
+    run_idle_minutes: float = 60  # fail an agent run after this long with no output line; 0 = off
+    run_max_hours: float = 0  # optional wall-clock cap on one agent attempt; 0 = no cap
+
+
+def _limit(env: dict[str, str], name: str, default: float) -> float:
+    raw = env.get(name, "").strip()
+    try:
+        v = float(raw) if raw else default
+    except ValueError:
+        v = -1
+    if not v >= 0 or v == float("inf"):
+        raise ValueError(f"{name} must be a number >= 0")
+    return v
 
 
 def load_settings(env: dict[str, str]) -> Settings:
@@ -27,6 +41,13 @@ def load_settings(env: dict[str, str]) -> Settings:
     sandbox = env.get("SLCLOUD_SANDBOX", "docker")
     if sandbox not in ("docker", "process"):
         raise ValueError("SLCLOUD_SANDBOX must be docker or process")
+    raw = env.get("SLCLOUD_RETAIN_HOURS", "").strip()
+    try:
+        retain = int(raw) if raw else 12
+    except ValueError:
+        retain = -1
+    if retain < 0:
+        raise ValueError("SLCLOUD_RETAIN_HOURS must be a whole number >= 0")
     return Settings(
         data_dir=data,
         db_path=f"{data}/slcloud.db",
@@ -38,4 +59,7 @@ def load_settings(env: dict[str, str]) -> Settings:
         gvisor=env.get("SLCLOUD_GVISOR", "") in ("1", "true", "yes"),
         web_url=env.get("SLCLOUD_WEB_URL") or "http://web:3000",
         internal_url=env.get("SLCLOUD_INTERNAL_URL") or "http://server:8787",
+        retain_hours=retain,
+        run_idle_minutes=_limit(env, "SLCLOUD_RUN_IDLE_MINUTES", 60),
+        run_max_hours=_limit(env, "SLCLOUD_RUN_MAX_HOURS", 0),
     )

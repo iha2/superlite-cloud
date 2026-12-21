@@ -36,6 +36,8 @@ The server and the worker read their settings from the environment. Compose copi
 | `SLCLOUD_GVISOR` | off | `1`, `true` or `yes` runs sandboxes under gVisor (`runsc`). |
 | `SLCLOUD_DOCKER_BIN` | `docker` | The container CLI for sandboxes: `docker` or `podman`. See [Podman](/superlite-cloud/server/podman/). |
 | `SLCLOUD_WORKER_IMAGE` | `slcloud-worker:0.1.0` | The sandbox image. |
+| `SLCLOUD_RUN_IDLE_MINUTES` | `60` | Worker: fails an agent run with `no output for <N> min` when the agent prints no output line for this long. Every line resets it. `0` turns it off. |
+| `SLCLOUD_RUN_MAX_HOURS` | `0` (no cap) | Worker: an optional wall-clock cap on one agent attempt; the run fails with `hit the <N> h run cap`. |
 | `SLCLOUD_OUTBOX` | `~/.superlite/learning/outbox.jsonl` | Client only: the learning outbox that `sync` reads. |
 
 <Aside type="caution">

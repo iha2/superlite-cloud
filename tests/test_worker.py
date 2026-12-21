@@ -36,6 +36,9 @@ FAKE_CLAUDE = textwrap.dedent('''\
 
     prompt = user()
     sess = "s_abc"
+    tdir = os.path.join(os.environ["HOME"], ".claude", "projects", "-work")
+    os.makedirs(tdir, exist_ok=True)
+    open(os.path.join(tdir, sess + ".jsonl"), "a").write("{{}}\\n")  # the transcript --resume reads
     say({{"type": "assistant", "session_id": sess, "message": {{"content": [
         {{"type": "tool_use", "name": "Edit", "input": {{"file_path": "out.txt"}}}}]}}}})
     open("out.txt", "a").write(prompt + "\\n")
@@ -102,7 +105,7 @@ def env(tmp_path, monkeypatch):
     vault = Vault(store, "mk")
     vault.set("w1", "anthropic", KEY)
     settings = SimpleNamespace(work_dir=str(tmp_path / "work"), data_dir=str(tmp_path / "data"),
-                               worker_image="img:1")
+                               worker_image="img:1", retain_hours=0)
     deps = worker.Deps(eng, vault, ProcessRunner(), settings, poll=0.1,
                        cli=[sys.executable, str(cli)])
     chris = members.create_member(store, "w1", "chris", "chris@example.com", "member")
@@ -198,7 +201,7 @@ def test_pause_saves_usage_before_notification(env, prompt, orchestrator, action
         assert row == {"outcome": "cancelled", "tokens_in": 100, "tokens_out": 10, "cost_usd": 0.1}
     else:
         assert row == {"outcome": "done", "tokens_in": 200, "tokens_out": 20, "cost_usd": 0.2}
-    assert len(env.store.query("SELECT id FROM run_usage WHERE task=?", (task.id,))) == 1
+    assert len(env.store.query("SELECT id FROM run_usage WHERE task=?", (task.id,))) == (1 if action == "cancel" else 2)
 
 
 def test_cancel_before_pause_records_usage_once(env, monkeypatch):

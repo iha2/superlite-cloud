@@ -256,7 +256,7 @@ async def op_run_nudge(request: Request, wid: str, ref: str):
     d = deps_of(request)
     status, out = stream.nudge(d["engine"], d["store"], as_op, ref, _s(await _body(request), "text"))
     if status == 202:
-        _audit(d["store"], who.member, ws["id"], "run.nudge", ref)
+        _audit(d["store"], who.member, ws["id"], "run.reopen" if out.get("status") == "reopened" else "run.nudge", ref)
     return JSONResponse(out, status_code=status, headers={"Cache-Control": "no-store"})
 
 
