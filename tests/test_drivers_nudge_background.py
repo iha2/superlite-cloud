@@ -451,3 +451,17 @@ def test_failed_nudge_write_is_not_left_pending():
     except BrokenPipeError:
         pass
     assert all(t != "late" for t, _ in d._sent)
+
+
+def test_backgrounded_update_after_a_refusal_does_not_hold():
+    """review: Copilot - a refusal that arrives before the is_backgrounded update: the nudge did not
+    move the call, so it must not hold the run."""
+    d, proc, clock, *_ = make()
+    feed(d, tool_use())
+    feed(d, task_started())
+    clock.t += 60
+    d.nudge("hi")
+    [req] = controls(proc)
+    feed(d, backgrounded(req["request_id"], ok=False))
+    feed(d, {"type": "system", "subtype": "task_updated", "task_id": "b1", "patch": {"is_backgrounded": True}})
+    assert feed(d, result()) == DONE

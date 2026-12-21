@@ -86,6 +86,7 @@ class ClaudeDriver(Driver):
         self._tasks: dict[str, str] = {}  # foreground task id -> its tool_use id
         self._asked: dict[str, str] = {}  # background request id -> tool_use id
         self._moved: dict[str, tuple[str, float]] = {}  # background request id -> (tool name, started)
+        self._refused: set[str] = set()  # tool_use ids whose background request claude refused
         self._held: set[str] = set()  # task ids a nudge moved to the background, still running
         self._owed: set[str] = set()  # moved tasks that ended; claude still owes the turn reporting it
         self._done: set[str] = set()  # task ids that ended
@@ -175,7 +176,8 @@ class ClaudeDriver(Driver):
                 tid = e.get("task_id")
                 if patch.get("is_backgrounded"):
                     tool = self._tasks.pop(tid, None)
-                    if tool is not None and tool in self._asked.values() and tid not in self._done:
+                    if tool is not None and tool in self._asked.values() and tool not in self._refused \
+                            and tid not in self._done:
                         self._held.add(tid)  # claude may say so before its control_response
                 if patch.get("status") in ("completed", "failed", "killed", "stopped"):
                     self._ended(tid)
@@ -186,7 +188,9 @@ class ClaudeDriver(Driver):
                 tool_id = self._asked.get(resp.get("request_id"))
                 body = resp.get("response") if isinstance(resp.get("response"), dict) else {}
                 if tool_id and not (resp.get("subtype") == "success" and body.get("backgrounded")):
-                    # Refused or failed: drop a hold an earlier task_updated added for this request.
+                    # Refused or failed: drop a hold an earlier task_updated added for this request,
+                    # and never add one from a later update.
+                    self._refused.add(tool_id)
                     self._held.discard(self._task_of.get(tool_id))
                     self._owed.discard(self._task_of.get(tool_id))
                 elif tool_id:
