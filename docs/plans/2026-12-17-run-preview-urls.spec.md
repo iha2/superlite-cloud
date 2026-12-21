@@ -48,7 +48,7 @@ An agent building a web app in its sandbox has no way to show it. A reviewer has
 | Network | a user-defined `slcloud-sandbox` network with a fixed subnet; sandboxes and the server join it; the server refuses clients from that subnet |
 | Upstream address | the run's recorded container name, resolved by the network's DNS, plus the port |
 | Access | `runs.get_run(..., need="view")`, rechecked on every request |
-| Preview auth | a redirect handoff through the main host mints a short-lived signed token, then a host-only `slc_preview` cookie on the preview host |
+| Preview auth | a redirect handoff through the main host mints a short-lived signed token, then a host-only `slc_preview` cookie on the preview host; both are bound to the originating web session (a keyed hash, never the sid), so signing out or session expiry ends preview access (open websockets within 5 s) |
 | Lifetime | live only while a sandbox container of the run is up (a turn, or Codex's running phase); waiting or ended means stopped |
 | Session cookie | `__Host-sid` on https; `sid` on http. Silent swap, no sign-out: with no `__Host-sid`, a plain `sid` whose session predates the cutover is accepted and reissued as `__Host-sid`; a newer plain `sid` is ignored. The cutover is stamped at server start (`app.build`). The swap is skipped on requests with `Sec-Fetch-Site: same-site` or `cross-site`. Residual: a 12 h login-CSRF window (a planted pre-deploy `sid` swapped in on an ordinary visit), documented in SECURITY.md. A separate registrable preview domain is not available and a port does not isolate cookies, so the prefix is the guard; code comments say why |
 | Plugin side | `preview.py` and TUI `o` in the superlite plugin repo, then a `SUPERLITE_VERSION` bump |

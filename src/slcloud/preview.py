@@ -1,8 +1,9 @@
 """Run previews: the Host-routed HTTP and websocket proxy, the preview-host auth callback and the
 store-backed resolvers.
 
-Every request is gated: a valid `slc_preview` cookie for this host and run, current view access
-on the run, an announced port and a live sandbox. The cookie never reaches the upstream.
+Every request is gated: a valid `slc_preview` cookie for this host and run, the web session it was
+minted from still live, current view access on the run, an announced port and a live sandbox. The cookie
+never reaches the upstream.
 """
 from __future__ import annotations
 
@@ -23,7 +24,8 @@ from starlette.responses import PlainTextResponse, RedirectResponse, Response
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from .previews import (announced_ports, bare_host, live_container, parse_preview_host, sign, verify)
+from .previews import (announced_ports, bare_host, live_container, parse_preview_host, preview_key,
+                       session_live, sign, verify)
 
 COOKIE_TTL = 43200
 WS_MAX_SIZE = 16 * 1024 * 1024  # largest upstream websocket message buffered for a viewer
@@ -50,9 +52,11 @@ def callback_app(domain: str, key: bytes, public_url: str = "") -> ASGIApp:
         parsed = parse_preview_host(host, domain)
         if (not data or parsed is None or data.get("p") != "handoff"
                 or data.get("h") != host or data.get("t") != parsed[0]
-                or not isinstance(data.get("m"), str)):
+                or not isinstance(data.get("m"), str) or not isinstance(data.get("s"), str)):
             return PlainTextResponse("Invalid or expired link", status_code=400)
-        value = sign(key, {"p": "cookie", "h": host, "m": data["m"], "t": data["t"]}, COOKIE_TTL, _now())
+        # "s" ties the cookie to the web session that made the handoff, so signing out ends preview access.
+        value = sign(key, {"p": "cookie", "h": host, "m": data["m"], "t": data["t"], "s": data["s"]},
+                     COOKIE_TTL, _now())
         resp = RedirectResponse(safe_to(request.query_params.get("to")), 302)
         secure = https or request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
         resp.set_cookie("slc_preview", value, max_age=COOKIE_TTL, path="/", httponly=True,
@@ -281,8 +285,12 @@ def make_preview_app(domain: str, key: bytes, public_url: str,
                      announced: Callable[[str], set[int]],
                      can_view: Callable[[str, str], bool],
                      client: httpx.AsyncClient | None = None,
-                     run_ref: Callable[[str], str] | None = None) -> ASGIApp:
+                     run_ref: Callable[[str], str] | None = None,
+                     session_ok: Callable[[str, str], bool] | None = None) -> ASGIApp:
+    """`session_ok(member, ref)` says whether the web session a cookie was minted from is still live; it
+    defaults to `can_view.session_ok` (set by store_resolvers). With neither, every cookie is refused."""
     public = public_url.rstrip("/")
+    live = session_ok or getattr(can_view, "session_ok", None) or (lambda m, s: False)
     callback = callback_app(domain, key, public)
     own: list[httpx.AsyncClient] = []
 
@@ -329,17 +337,23 @@ def make_preview_app(domain: str, key: bytes, public_url: str,
 
         def cookie_claims() -> dict | None:
             c = verify(key, tok, _now()) if tok else None
+            # A cookie without "s" predates session binding and is treated as no cookie.
             if (not c or c.get("p") != "cookie" or c.get("h") != host or c.get("t") != tid
-                    or not isinstance(c.get("m"), str)):
+                    or not isinstance(c.get("m"), str) or not isinstance(c.get("s"), str) or not c["s"]):
                 return None
             return c
 
-        async def allowed(member: str) -> bool:
+        async def session_live_(c: dict) -> bool:
             # The resolvers hit SQLite synchronously; keep them off the event loop.
+            return await run_in_threadpool(live, c["m"], c["s"])
+
+        async def allowed(member: str) -> bool:
             return (await run_in_threadpool(can_view, member, tid)
                     and port in await run_in_threadpool(announced, tid))
 
         claims = cookie_claims()
+        if claims and not await session_live_(claims):
+            claims = None  # signed out, expired or another account: same path as no cookie
         if not claims:
             if scope["type"] == "websocket":
                 return await deny(scope, send, 404, 4401)
@@ -364,9 +378,10 @@ def make_preview_app(domain: str, key: bytes, public_url: str,
             pq = raw.decode("latin-1") + ("?" + qs.decode("latin-1") if qs else "")
 
             async def still_ok() -> bool:
-                # Same checks as the HTTP path, so a revoked share or expired cookie ends the socket.
+                # Same checks as the HTTP path, so a revoked share, sign-out or expired cookie ends the socket.
                 c = cookie_claims()
-                return bool(c) and c["m"] == claims["m"] and await allowed(c["m"])
+                return (bool(c) and c["m"] == claims["m"] and c["s"] == claims["s"]
+                        and await session_live_(c) and await allowed(c["m"]))
 
             return await relay_ws(scope, receive, send, upstream, pq, port, _proto(scope, public),
                                   still_ok=still_ok)
@@ -478,6 +493,15 @@ def store_resolvers(store, settings):
     def announced(task: str) -> set[int]:
         return announced_ports(store, task)
 
+    key = preview_key(settings.master_key) if settings is not None else None
+
+    def session_ok(member: str, ref: str) -> bool:
+        # Signing out, expiry or a different account ends preview access (previews.session_ref).
+        try:
+            return key is not None and session_live(store, key, member, ref, _now())
+        except Exception:
+            return False
+
     def can_view(member: str, task: str) -> bool:
         try:
             rows = store.query(
@@ -512,4 +536,5 @@ def store_resolvers(store, settings):
             return f"{rows[0]['handle']}/{rows[0]['name']}"
         return task
 
+    can_view.session_ok = session_ok  # type: ignore[attr-defined]  # make_preview_app picks it up
     return resolve, announced, can_view, run_ref

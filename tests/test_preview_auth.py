@@ -12,7 +12,7 @@ from slcloud.auth import Principal
 from slcloud.config import Settings
 from slcloud.engine import Engine
 from slcloud.preview import callback_app
-from slcloud.previews import bare_host, preview_key, verify
+from slcloud.previews import bare_host, preview_key, session_ref, verify
 from slcloud.store import Store
 from slcloud.webapi import preview_auth
 
@@ -67,8 +67,20 @@ def test_redirects_with_bound_token(env):
     q = parse_qs(u.query)
     assert q["to"] == ["/x?a=1"]
     d = verify(preview_key("master"), q["t"][0], time.time())
-    assert d == {"p": "handoff", "h": bare_host(env.host), "m": env.ids["chris"], "t": env.task.id}
+    ref = session_ref(preview_key("master"), accounts._sha("sid-chris"))
+    assert d == {"p": "handoff", "h": bare_host(env.host), "m": env.ids["chris"], "t": env.task.id, "s": ref}
     assert verify(preview_key("master"), q["t"][0], time.time() + 61) is None
+
+
+def test_handoff_never_carries_the_raw_sid_or_its_hash(env):
+    r = client(env, "chris").get("/web/api/preview-auth", params={"host": env.host})
+    t = parse_qs(urlsplit(r.headers["location"]).query)["t"][0]
+    d = verify(preview_key("master"), t, time.time())
+    import base64
+    raw = base64.urlsafe_b64decode(t.split(".")[0] + "==").decode()
+    for secret in ("sid-chris", accounts._sha("sid-chris")):
+        assert secret not in raw and secret not in r.headers["location"]
+    assert d["s"] and d["s"] != accounts._sha("sid-chris")
 
 
 def test_token_accepted_by_callback(env):

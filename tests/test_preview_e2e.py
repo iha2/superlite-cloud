@@ -227,6 +227,28 @@ def test_signed_out_redirects_to_signin_and_outsider_404(env):
     assert r.status_code == 404 and "slc_preview" not in b.jar.get(env.host, {})
 
 
+def test_signout_ends_preview_access_and_open_websockets(env, monkeypatch):
+    from slcloud import preview
+    monkeypatch.setattr(preview, "WS_RECHECK", 0.2)
+    previews.record_sandbox(env.store, env.task.id, "slcloud-up")
+    b = signed_in(env)
+    assert b.get(f"{env.prev}/").status_code == 200
+    cookie = f"slc_preview={b.jar[env.host]['slc_preview']}"
+
+    async def go():
+        async with websockets.connect(f"ws://{env.host}:{env.port}/ws", host="127.0.0.1", port=env.port,
+                                      additional_headers={"Cookie": cookie}) as ws:
+            await ws.send("ping")
+            assert await ws.recv() == "echo: ping"
+            accounts.sign_out(env.store, "sid-chris")  # what /web/api/signout does to the session
+            with pytest.raises(websockets.ConnectionClosed) as e:
+                await asyncio.wait_for(ws.recv(), 5)
+            return e.value.rcvd.code
+    assert asyncio.run(go()) == 4403
+    r = b.get(f"{env.prev}/", follow=False)
+    assert r.status_code == 302 and "/web/api/preview-auth" in r.headers["location"]
+
+
 def test_stopped_after_row_cleared(env):
     previews.record_sandbox(env.store, env.task.id, "slcloud-up")
     b = signed_in(env)

@@ -125,7 +125,8 @@ def build(settings: Settings, runner=None) -> _Front:
     domain = previews.preview_domain(settings)
     resolve, announced, can_view, run_ref = preview.store_resolvers(store, settings)
     preview_app = preview.make_preview_app(domain, previews.preview_key(settings.master_key), settings.public_url,
-                                           resolve, announced, can_view, run_ref=run_ref)
+                                           resolve, announced, can_view, run_ref=run_ref,
+                                           session_ok=can_view.session_ok)  # type: ignore[attr-defined]
     # Stamp the session-cookie cutover now, not on the first plain-`sid` read: a lazy stamp would let a `sid`
     # planted by a preview page before that first read count as pre-cutover and be migrated to `__Host-sid`.
     # Same key and value format as webauth.request_sid (epoch seconds); an existing stamp is kept.

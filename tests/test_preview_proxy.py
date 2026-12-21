@@ -24,8 +24,21 @@ KEY = preview_key("master")
 PUBLIC = "http://app.localhost:8787"
 
 
-def cookie(host=HOST, member="mem_1", tid=TID, ttl=3600, now=None, purpose="cookie"):
-    return sign(KEY, {"p": purpose, "h": host, "m": member, "t": tid}, ttl, time.time() if now is None else now)
+SREF = "sref-live"
+
+
+def cookie(host=HOST, member="mem_1", tid=TID, ttl=3600, now=None, purpose="cookie", s=SREF):
+    claims = {"p": purpose, "h": host, "m": member, "t": tid}
+    if s is not None:
+        claims["s"] = s
+    return sign(KEY, claims, ttl, time.time() if now is None else now)
+
+
+LIVE = {SREF}
+
+
+def live_session(m, s):
+    return s in LIVE
 
 
 SEEN: dict = {}
@@ -61,14 +74,15 @@ UPSTREAM = Starlette(routes=[Route("/", echo), Route("/p", echo), Route("/setc",
                              Route("/clear", clear)])
 
 
-def build(*, resolve=None, announced=None, can_view=None, upstream=UPSTREAM, run_ref=None, public=PUBLIC):
+def build(*, resolve=None, announced=None, can_view=None, upstream=UPSTREAM, run_ref=None, public=PUBLIC,
+          session_ok=live_session):
     client = httpx.AsyncClient(transport=httpx.ASGITransport(app=upstream))
     return make_preview_app(
         DOMAIN, KEY, public,
         resolve or (lambda t, p: "127.0.0.1:41234"),
         announced or (lambda t: {3000}),
         can_view or (lambda m, t: True),
-        client=client, run_ref=run_ref)
+        client=client, run_ref=run_ref, session_ok=session_ok)
 
 
 def get(app, path="/", host=HOST, cookies="auto", headers=None):
@@ -150,7 +164,7 @@ def test_connect_error_503():
         raise httpx.ConnectError("nope")
     client = httpx.AsyncClient(transport=httpx.MockTransport(boom))
     app = make_preview_app(DOMAIN, KEY, PUBLIC, lambda t, p: "127.0.0.1:1", lambda t: {3000},
-                           lambda m, t: True, client=client)
+                           lambda m, t: True, client=client, session_ok=live_session)
     r = get(app)
     assert r.status_code == 503 and "Preview stopped" in r.text
 
@@ -448,8 +462,11 @@ def _cb(host=CB_HOST + ":8787", scheme="http", public="http://app.localhost:8787
     return TestClient(callback_app(DOMAIN, KEY, public), base_url=f"{scheme}://{host}", follow_redirects=False)
 
 
-def _handoff(host=CB_HOST, member="mem_1", p="handoff", ttl=60, tid=TID):
-    return sign(KEY, {"p": p, "h": host, "m": member, "t": tid}, ttl, time.time())
+def _handoff(host=CB_HOST, member="mem_1", p="handoff", ttl=60, tid=TID, s=SREF):
+    claims = {"p": p, "h": host, "m": member, "t": tid}
+    if s is not None:
+        claims["s"] = s
+    return sign(KEY, claims, ttl, time.time())
 
 
 def test_callback_sets_cookie():
@@ -460,7 +477,11 @@ def test_callback_sets_cookie():
     assert "HttpOnly" in sc and "samesite=lax" in sc.lower() and "Path=/" in sc
     assert "Max-Age=43200" in sc and "Domain" not in sc and "Secure" not in sc
     d = verify(KEY, sc.split(";")[0].split("=", 1)[1], time.time())
-    assert d == {"p": "cookie", "h": CB_HOST, "m": "mem_1", "t": TID}
+    assert d == {"p": "cookie", "h": CB_HOST, "m": "mem_1", "t": TID, "s": SREF}
+
+
+def test_callback_rejects_handoff_without_session_claim():
+    assert _cb().get("/__slcloud/auth", params={"t": _handoff(s=None)}).status_code == 400
 
 
 def test_callback_secure_on_https():
@@ -567,15 +588,22 @@ def test_operator_proxies_other_workspace_preview(tmp_path):
     record_sandbox(st, t.id, "slcloud-abc123")
     st.exec("INSERT INTO events(task, kind, data, at) VALUES(?,?,?,?)",
             (t.id, "preview", json.dumps({"port": 3000}), "now"))
-    resolve, announced, can_view, run_ref = store_resolvers(st, None)
+    from types import SimpleNamespace
+    from slcloud import accounts
+    from slcloud.previews import session_ref
+    for m in (op, plain):
+        st.exec("INSERT INTO web_sessions(sid_hash, member, expires) VALUES(?,?,?)",
+                (accounts._sha("sid-" + m), m, time.time() + 3600))
+    ref = {m: session_ref(KEY, accounts._sha("sid-" + m)) for m in (op, plain)}
+    resolve, announced, can_view, run_ref = store_resolvers(st, SimpleNamespace(master_key="master"))
     assert resolve(t.id, 3000) == "slcloud-abc123:3000"
     host = f"{t.id.removeprefix('t_')}-3000.{DOMAIN}"
-    app = build(resolve=resolve, announced=announced, can_view=can_view, run_ref=run_ref)
-    r = get(app, host=host, cookies=cookie(host=host, member=op, tid=t.id))
+    app = build(resolve=resolve, announced=announced, can_view=can_view, run_ref=run_ref, session_ok=None)
+    r = get(app, host=host, cookies=cookie(host=host, member=op, tid=t.id, s=ref[op]))
     assert r.status_code == 200 and r.text == "hello"
-    assert get(app, host=host, cookies=cookie(host=host, member=plain, tid=t.id)).status_code == 404
+    assert get(app, host=host, cookies=cookie(host=host, member=plain, tid=t.id, s=ref[plain])).status_code == 404
     st.exec("DELETE FROM operators WHERE member=?", (op,))
-    assert get(app, host=host, cookies=cookie(host=host, member=op, tid=t.id)).status_code == 404
+    assert get(app, host=host, cookies=cookie(host=host, member=op, tid=t.id, s=ref[op])).status_code == 404
 
 
 # --- upstream cookies never pool across viewers; upstream-local redirects are rewritten ---
@@ -807,7 +835,7 @@ async def _read_all(up, reader, writer):
 def _drive(up, messages, gone):
     """Run the preview app on a direct ASGI call; `messages` feeds receive(), then it waits on `gone`."""
     app = make_preview_app(DOMAIN, KEY, PUBLIC, lambda t, p: f"127.0.0.1:{up.port}",
-                           lambda t: {3000}, lambda m, t: True)
+                           lambda t: {3000}, lambda m, t: True, session_ok=live_session)
     scope = {"type": "http", "method": messages.pop(0), "path": "/", "raw_path": b"/", "query_string": b"",
              "headers": [(b"host", HOST.encode()), (b"cookie", f"slc_preview={cookie()}".encode()),
                          *messages.pop(0)],
@@ -871,3 +899,93 @@ def test_client_disconnect_mid_upload_aborts_upstream():
         assert finished
         assert b"part1" in up.data and not up.data.endswith(b"0\r\n\r\n")
         assert not [m for m in sent if isinstance(m, dict)]  # no 502 after the client left
+
+
+# --- preview access ends with the web session it came from ---
+
+def _session_env(tmp_path):
+    from types import SimpleNamespace
+    from slcloud import accounts, members as real_members, repos
+    from slcloud.engine import Engine
+    from slcloud.previews import record_sandbox, session_ref
+    from slcloud.store import Store
+
+    st = Store(str(tmp_path / "s.db"))
+    m = real_members.create_member(st, "w_ab12", "chris", "chris@example.com", "member")
+    other = real_members.create_member(st, "w_ab12", "pat", "pat@example.com", "member")
+    repos.add_repo(st, "w_ab12", "https://github.com/acme/app", m)
+    t = Engine(st).submit("w_ab12", "https://github.com/acme/app", "Fix it", "claude", "main", owner=m)
+    record_sandbox(st, t.id, "slcloud-abc123")
+    import json
+    st.exec("INSERT INTO events(task, kind, data, at) VALUES(?,?,?,?)",
+            (t.id, "preview", json.dumps({"port": 3000}), "now"))
+    for who in (m, other):
+        st.exec("INSERT INTO web_sessions(sid_hash, member, expires) VALUES(?,?,?)",
+                (accounts._sha("sid-" + who), who, time.time() + 3600))
+    resolve, announced, can_view, run_ref = store_resolvers(st, SimpleNamespace(master_key="master"))
+    host = f"{t.id.removeprefix('t_')}-3000.{DOMAIN}"
+    e = SimpleNamespace(st=st, m=m, other=other, t=t, host=host, can_view=can_view, announced=announced,
+                        ref=session_ref(KEY, accounts._sha("sid-" + m)),
+                        other_ref=session_ref(KEY, accounts._sha("sid-" + other)), sid="sid-" + m)
+    e.cookie = cookie(host=host, member=m, tid=t.id, s=e.ref)
+    return e
+
+
+def _to_handoff(r, host):
+    return r.status_code == 302 and r.headers["location"].startswith(
+        f"{PUBLIC}/web/api/preview-auth?host={quote(host, safe='')}")
+
+
+def test_signout_ends_preview_access(tmp_path):
+    from slcloud import accounts
+    e = _session_env(tmp_path)
+    app = build(announced=e.announced, can_view=e.can_view, session_ok=None)
+    assert get(app, host=e.host, cookies=e.cookie).status_code == 200
+    accounts.sign_out(e.st, e.sid)
+    assert _to_handoff(get(app, host=e.host, cookies=e.cookie), e.host)
+
+
+def test_session_expiry_ends_preview_access(tmp_path):
+    from slcloud import accounts
+    e = _session_env(tmp_path)
+    app = build(announced=e.announced, can_view=e.can_view, session_ok=None)
+    e.st.exec("UPDATE web_sessions SET expires=? WHERE sid_hash=?", (time.time() - 1, accounts._sha(e.sid)))
+    assert _to_handoff(get(app, host=e.host, cookies=e.cookie), e.host)
+
+
+def test_session_of_another_member_is_refused(tmp_path):
+    e = _session_env(tmp_path)
+    app = build(announced=e.announced, can_view=e.can_view, session_ok=None)
+    # pat's live session reference on a cookie naming chris does not count
+    forged = cookie(host=e.host, member=e.m, tid=e.t.id, s=e.other_ref)
+    assert _to_handoff(get(app, host=e.host, cookies=forged), e.host)
+
+
+def test_cookie_without_session_claim_is_no_cookie(tmp_path):
+    e = _session_env(tmp_path)
+    app = build(announced=e.announced, can_view=e.can_view, session_ok=None)
+    assert _to_handoff(get(app, host=e.host, cookies=cookie(host=e.host, member=e.m, tid=e.t.id, s=None)),
+                       e.host)
+    assert _to_handoff(get(build(), cookies=cookie(s=None)), HOST)
+
+
+def test_without_a_session_checker_every_cookie_is_refused():
+    assert _to_handoff(get(build(session_ok=None)), HOST)
+
+
+def test_cookie_never_contains_raw_sid(tmp_path):
+    import base64
+    from slcloud import accounts
+    e = _session_env(tmp_path)
+    body = base64.urlsafe_b64decode(e.cookie.split(".")[0] + "==").decode()
+    assert e.sid not in body and accounts._sha(e.sid) not in body and e.ref in body
+
+
+def test_ws_signout_mid_connection_closes(monkeypatch):
+    live = {"v": True}
+    code = _held_close({"session_ok": lambda m, s: live["v"]}, monkeypatch, lambda: live.update(v=False))
+    assert code == 4403
+
+
+def test_ws_handshake_after_signout_refused():
+    assert _close_code(build(session_ok=lambda m, s: False)) == 4401

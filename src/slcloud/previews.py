@@ -298,6 +298,22 @@ def preview_key(master_key: str) -> bytes:
     return hmac.new(master_key.encode(), b"slc-preview", hashlib.sha256).digest()
 
 
+def session_ref(key: bytes, sid_hash: str) -> str:
+    """A non-secret reference to one web session for preview tokens: a keyed hash of its stored sid hash.
+
+    Tokens and the `slc_preview` cookie carry this, never the sid (a credential) nor its sid_hash (the
+    session table key), so a leaked preview cookie neither signs anyone in nor names the session row."""
+    return hmac.new(key, b"slc-session:" + sid_hash.encode(), hashlib.sha256).hexdigest()[:32]
+
+
+def session_live(store, key: bytes, member: str, ref: str, now: float) -> bool:
+    """True while the web session `ref` points at still exists, is unexpired and belongs to `member`."""
+    if not isinstance(ref, str) or not ref or not isinstance(member, str):
+        return False
+    rows = store.query("SELECT sid_hash FROM web_sessions WHERE member=? AND expires>=?", (member, now))
+    return any(hmac.compare_digest(session_ref(key, r["sid_hash"]), ref) for r in rows)
+
+
 def sign(key: bytes, payload: dict, ttl_s: int, now: float) -> str:
     body = {**payload, "exp": now + ttl_s}
     p = _b64(json.dumps(body, separators=(",", ":"), sort_keys=True).encode())

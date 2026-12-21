@@ -9,10 +9,10 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
 from starlette.routing import Route
 
-from slcloud import webauth
+from slcloud import accounts, webauth
 from slcloud.preview import safe_to, store_resolvers
 from slcloud.previews import (announced_ports, bare_host, parse_preview_host, preview_domain, preview_key,
-                              sign)
+                              session_ref, sign)
 
 HANDOFF_TTL = 60
 _now = time.time
@@ -47,8 +47,12 @@ def routes(store, settings) -> list[Route]:
             return RedirectResponse(f"{public}/signin?next={quote(here, safe='')}", 302)
         if not can_view(principal.member, task_id):
             return PlainTextResponse("Preview not found", status_code=404)
-        token = sign(key, {"p": "handoff", "h": bare_host(host), "m": principal.member, "t": task_id},
-                     HANDOFF_TTL, _now())
+        sid, _ = webauth.request_sid(store, settings, request)
+        if not sid:
+            return PlainTextResponse("Preview not found", status_code=404)
+        # "s" binds the preview cookie to this web session (a keyed hash, never the sid itself).
+        token = sign(key, {"p": "handoff", "h": bare_host(host), "m": principal.member, "t": task_id,
+                           "s": session_ref(key, accounts._sha(sid))}, HANDOFF_TTL, _now())
         qs = urlencode({"t": token, "to": safe_to(request.query_params.get("to"))})
         return RedirectResponse(f"{scheme}://{host}/__slcloud/auth?{qs}", 302)
 
