@@ -250,3 +250,8 @@ def test_back_to_back_announces_without_spaces():
 def test_digit_glued_to_label_is_not_an_fd():
     assert previews.detect_preview(_bash("superlite-cli preview 3000 v2>log")) == (3000, "v2")
     assert previews.detect_preview(_bash("superlite-cli preview 3000 app1 2>&1")) == (3000, "app1")
+
+
+def test_non_ascii_digits_are_not_a_port():
+    assert previews.detect_preview(_bash("superlite-cli preview \uff13\uff10\uff10\uff10")) is None
+    assert previews.detect_preview(_bash("superlite-cli preview 3\u0663")) is None
