@@ -106,7 +106,13 @@ def get(app, path="/", host=HOST, cookies="auto", headers=None, name="slc_previe
 def test_no_cookie_redirects():
     r = get(build(), "/", cookies=None)
     assert r.status_code == 302
-    assert r.headers["location"] == f"{PUBLIC}/web/api/preview-auth?host={HOST}&to=%2F"
+    loc = r.headers["location"]
+    assert loc.startswith(f"{PUBLIC}/web/api/preview-auth?host={HOST}&to=%2F&n=")
+    n = parse_qs(urlsplit(loc).query)["n"][0]
+    sc = r.headers["set-cookie"]
+    assert sc.startswith(f"slc_preview_state={n};") and len(n) >= 22
+    assert "HttpOnly" in sc and "Max-Age=300" in sc and "Path=/" in sc and "samesite=lax" in sc.lower()
+    assert "Domain" not in sc and "Secure" not in sc
 
 
 @pytest.mark.parametrize("raw,want", [(b"/a%2Fb", "/a%2Fb?x=1"), (b"/search/a%3Fb", "/search/a%3Fb?x=1"),
@@ -144,7 +150,7 @@ def test_redirect_to_is_local_path():
     asyncio.run(go())
     loc = dict(sent[0]["headers"])[b"location"].decode()
     assert sent[0]["status"] == 302
-    assert loc.endswith("to=" + quote("/evil.com/a?b=1", safe=""))
+    assert parse_qs(urlsplit(loc).query)["to"] == ["/evil.com/a?b=1"]
 
 
 def test_cookie_other_host():
@@ -500,14 +506,23 @@ def test_ws_drops_forwarding_and_connection_named_headers():
 CB_HOST = "0123456789ab-3000.preview.localhost"
 
 
-def _cb(host=CB_HOST + ":8787", scheme="http", public="http://app.localhost:8787"):
-    return TestClient(callback_app(DOMAIN, KEY, public), base_url=f"{scheme}://{host}", follow_redirects=False)
+NONCE = "nonce-0123456789abcdefghij"
+STATE = f"slc_preview_state={NONCE}; __Host-slc_preview_state={NONCE}"
 
 
-def _handoff(host=CB_HOST, member="mem_1", p="handoff", ttl=60, tid=TID, s=SREF):
+def _cb(host=CB_HOST + ":8787", scheme="http", public="http://app.localhost:8787", state=STATE):
+    return TestClient(callback_app(DOMAIN, KEY, public), base_url=f"{scheme}://{host}", follow_redirects=False,
+                      headers={"cookie": state} if state else None)
+
+
+def _handoff(host=CB_HOST, member="mem_1", p="handoff", ttl=60, tid=TID, s=SREF, n=NONCE, r=None):
     claims = {"p": p, "h": host, "m": member, "t": tid}
     if s is not None:
         claims["s"] = s
+    if n is not None:
+        claims["n"] = n
+    if r is not None:
+        claims["r"] = r
     return sign(KEY, claims, ttl, time.time())
 
 
@@ -548,8 +563,8 @@ def test_callback_rejects():
 
 
 def test_callback_routed_through_app():
-    r = TestClient(build(), base_url=f"http://{CB_HOST}", follow_redirects=False).get(
-        "/__slcloud/auth", params={"t": _handoff(), "to": "/p"})
+    r = TestClient(build(), base_url=f"http://{CB_HOST}", follow_redirects=False,
+                   headers={"cookie": STATE}).get("/__slcloud/auth", params={"t": _handoff(), "to": "/p"})
     assert r.status_code == 302 and r.headers["location"] == "/p" and "slc_preview=" in r.headers["set-cookie"]
 
 
@@ -1090,3 +1105,106 @@ def test_upstream_set_cookie_of_either_name_dropped():
     up = Starlette(routes=[Route("/", setc_host)])
     assert get(build(upstream=up, public=HTTPS_PUBLIC), cookies=None,
                headers={"cookie": f"__Host-slc_preview={cookie()}"}).headers.get_list("set-cookie") == ["b=2; Path=/"]
+
+
+# --- handoff state: a handoff URL only signs in the browser that started it (no login CSRF) ---
+
+def _set_cookies(r) -> dict:
+    return {sc.split(";")[0].partition("=")[0]: sc for sc in r.headers.get_list("set-cookie")}
+
+
+def test_callback_clears_state_cookie_after_success():
+    sc = _set_cookies(_cb().get("/__slcloud/auth", params={"t": _handoff(), "to": "/x"}))
+    assert "Max-Age=0" in sc["slc_preview_state"] and "slc_preview" in sc
+    sc = _set_cookies(_cb(public="https://app.example.com").get("/__slcloud/auth", params={"t": _handoff()}))
+    state = sc["__Host-slc_preview_state"]
+    assert "Max-Age=0" in state and "Secure" in state and "Path=/" in state and "__Host-slc_preview" in sc
+
+
+@pytest.mark.parametrize("state", [None, "slc_preview_state=other-nonce-0123456789abcdef",
+                                   "slc_preview_state=" + NONCE[:-1], "other=" + NONCE])
+def test_handoff_opened_in_another_browser_sets_no_preview_cookie(state):
+    # An attacker's handoff URL (their nonce, their session) opened by a victim whose browser holds no or
+    # another state cookie: restart the flow for the victim's own session instead.
+    r = _cb(state=state).get("/__slcloud/auth", params={"t": _handoff(), "to": "/x?a=1"})
+    assert r.status_code == 302 and "slc_preview=" not in r.headers.get("set-cookie", "")
+    assert r.headers["location"] == "/__slcloud/start?to=" + quote("/x?a=1", safe="")
+
+
+def test_on_https_only_the_host_prefixed_state_cookie_counts():
+    cb = _cb(public="https://app.example.com", state=f"slc_preview_state={NONCE}")
+    r = cb.get("/__slcloud/auth", params={"t": _handoff()})
+    assert r.status_code == 302 and "slc_preview=" not in r.headers.get("set-cookie", "")
+
+
+def test_handoff_without_nonce_is_invalid():
+    r = _cb().get("/__slcloud/auth", params={"t": _handoff(n=None)})
+    assert r.status_code == 400 and "set-cookie" not in r.headers
+
+
+def test_second_state_miss_shows_error_not_another_redirect():
+    r = _cb(state=None).get("/__slcloud/auth", params={"t": _handoff(r=1)})
+    assert r.status_code == 400 and "location" not in r.headers and "set-cookie" not in r.headers
+    assert r.headers["cache-control"] == "no-store" and "cookies" in r.text
+
+
+def test_start_sets_fresh_state_and_marks_the_retry():
+    r = _cb(state=None).get("/__slcloud/start", params={"to": "//evil.com"})
+    assert r.status_code == 302 and r.headers["cache-control"] == "no-store"
+    q = parse_qs(urlsplit(r.headers["location"]).query)
+    assert r.headers["location"].startswith("http://app.localhost:8787/web/api/preview-auth?")
+    assert q["host"] == [CB_HOST + ":8787"] and q["to"] == ["/"] and q["r"] == ["1"]
+    assert r.headers["set-cookie"].startswith(f"slc_preview_state={q['n'][0]};")
+    r = _cb(public="https://app.example.com", state=None).get("/__slcloud/start")
+    sc = r.headers["set-cookie"]
+    assert sc.startswith("__Host-slc_preview_state=") and "Secure" in sc and "Domain" not in sc
+
+
+def test_start_reuses_a_live_state_nonce_so_parallel_tabs_agree():
+    r = _cb().get("/__slcloud/start")
+    assert parse_qs(urlsplit(r.headers["location"]).query)["n"] == [NONCE]
+    r = get(build(), cookies=None, headers={"cookie": f"slc_preview_state={NONCE}"})
+    assert parse_qs(urlsplit(r.headers["location"]).query)["n"] == [NONCE]
+
+
+def test_start_on_foreign_host_404():
+    assert _cb(host="evil.com").get("/__slcloud/start").status_code == 404
+
+
+def test_start_routed_through_app():
+    r = TestClient(build(), base_url=f"http://{CB_HOST}", follow_redirects=False).get("/__slcloud/start")
+    assert r.status_code == 302 and "slc_preview_state=" in r.headers["set-cookie"]
+
+
+def test_https_redirect_sets_host_prefixed_state_cookie():
+    r = get(build(public=HTTPS_PUBLIC), cookies=None)
+    sc = r.headers["set-cookie"]
+    assert sc.startswith("__Host-slc_preview_state=") and "Secure" in sc and "Path=/" in sc
+    assert "Domain" not in sc
+
+
+def test_state_cookie_never_forwarded_upstream():
+    SEEN.clear()
+    ck = f"slc_preview_state=s1; __Host-slc_preview_state=s2; __HOST-SLC_PREVIEW_STATE=s3; a=1"
+    assert get(build(), "/p", headers={"cookie": ck + "; "}).status_code == 200
+    assert SEEN["headers"]["cookie"] == "a=1"
+    with Upstream(echo) as up:
+        app = build(resolve=lambda t, p: f"127.0.0.1:{up.port}")
+        h = {"host": HOST, "cookie": f"{ck}; slc_preview={cookie()}"}
+        with TestClient(app, base_url="http://x").websocket_connect("/ws", headers=h) as s:
+            s.send_text("hi")
+            assert s.receive_text() == "hi"
+        assert "state" not in str(up.seen["headers"]) and "a=1" in up.seen["headers"]["cookie"]
+
+
+async def setc_state(request):
+    r = Response("x")
+    r.raw_headers.append((b"set-cookie", b"slc_preview_state=evil; Path=/"))
+    r.raw_headers.append((b"set-cookie", b"__Host-slc_preview_state=evil; Path=/; Secure"))
+    r.raw_headers.append((b"set-cookie", b"b=2; Path=/"))
+    return r
+
+
+def test_upstream_cannot_set_the_state_cookie():
+    up = Starlette(routes=[Route("/", setc_state)])
+    assert get(build(upstream=up)).headers.get_list("set-cookie") == ["b=2; Path=/"]

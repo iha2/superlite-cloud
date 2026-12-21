@@ -17,6 +17,7 @@ from slcloud.store import Store
 from slcloud.webapi import preview_auth
 
 PUBLIC = "http://main.localhost:8787"
+N = "nonce-0123456789abcdefghij"  # the preview host's state nonce
 
 
 class Env:
@@ -60,7 +61,7 @@ def env(tmp_path):
 
 
 def test_redirects_with_bound_token(env):
-    r = client(env, "chris").get("/web/api/preview-auth", params={"host": env.host, "to": "/x?a=1"})
+    r = client(env, "chris").get("/web/api/preview-auth", params={"n": N, "host": env.host, "to": "/x?a=1"})
     assert r.status_code == 302
     u = urlsplit(r.headers["location"])
     assert f"{u.scheme}://{u.netloc}{u.path}" == f"http://{env.host}/__slcloud/auth"
@@ -68,12 +69,12 @@ def test_redirects_with_bound_token(env):
     assert q["to"] == ["/x?a=1"]
     d = verify(preview_key("master"), q["t"][0], time.time())
     ref = session_ref(preview_key("master"), accounts._sha("sid-chris"))
-    assert d == {"p": "handoff", "h": bare_host(env.host), "m": env.ids["chris"], "t": env.task.id, "s": ref}
+    assert d == {"p": "handoff", "h": bare_host(env.host), "m": env.ids["chris"], "t": env.task.id, "s": ref, "n": N}
     assert verify(preview_key("master"), q["t"][0], time.time() + 61) is None
 
 
 def test_handoff_never_carries_the_raw_sid_or_its_hash(env):
-    r = client(env, "chris").get("/web/api/preview-auth", params={"host": env.host})
+    r = client(env, "chris").get("/web/api/preview-auth", params={"n": N, "host": env.host})
     t = parse_qs(urlsplit(r.headers["location"]).query)["t"][0]
     d = verify(preview_key("master"), t, time.time())
     import base64
@@ -84,10 +85,11 @@ def test_handoff_never_carries_the_raw_sid_or_its_hash(env):
 
 
 def test_token_accepted_by_callback(env):
-    r = client(env, "pat").get("/web/api/preview-auth", params={"host": env.host})
+    r = client(env, "pat").get("/web/api/preview-auth", params={"n": N, "host": env.host})
     t = parse_qs(urlsplit(r.headers["location"]).query)["t"][0]
     cb = TestClient(callback_app("preview.localhost", preview_key("master"), PUBLIC),
-                    base_url=f"http://{env.host}", follow_redirects=False)
+                    base_url=f"http://{env.host}", follow_redirects=False,
+                    headers={"cookie": f"slc_preview_state={N}"})
     r = cb.get("/__slcloud/auth", params={"t": t, "to": "/"})
     assert r.status_code == 302 and "slc_preview=" in r.headers["set-cookie"]
     other = TestClient(callback_app("preview.localhost", preview_key("master"), PUBLIC),
@@ -96,9 +98,9 @@ def test_token_accepted_by_callback(env):
 
 
 def test_signed_out_to_signin(env):
-    r = client(env).get("/web/api/preview-auth", params={"host": env.host, "to": "/x"})
+    r = client(env).get("/web/api/preview-auth", params={"n": N, "host": env.host, "to": "/x"})
     assert r.status_code == 302
-    nxt = "/web/api/preview-auth?host=" + quote(env.host, safe="") + "&to=%2Fx"
+    nxt = f"/web/api/preview-auth?n={N}&host=" + quote(env.host, safe="") + "&to=%2Fx"
     loc = r.headers["location"]
     assert loc.startswith(PUBLIC + "/signin?next=")
     assert parse_qs(urlsplit(loc).query)["next"] == [nxt]
@@ -107,16 +109,16 @@ def test_signed_out_to_signin(env):
 def test_bad_session_is_signed_out(env):
     c = client(env)
     c.cookies.set("sid", "nope", domain="main.localhost")
-    assert c.get("/web/api/preview-auth", params={"host": env.host}).headers["location"].startswith(PUBLIC + "/signin")
+    assert c.get("/web/api/preview-auth", params={"n": N, "host": env.host}).headers["location"].startswith(PUBLIC + "/signin")
 
 
 def test_no_view_404(env):
-    r = client(env, "sam").get("/web/api/preview-auth", params={"host": env.host})
+    r = client(env, "sam").get("/web/api/preview-auth", params={"n": N, "host": env.host})
     assert r.status_code == 404 and "location" not in r.headers
 
 
 def test_unknown_run_404(env):
-    r = client(env, "chris").get("/web/api/preview-auth", params={"host": "ffffffffffff-3000.preview.localhost"})
+    r = client(env, "chris").get("/web/api/preview-auth", params={"n": N, "host": "ffffffffffff-3000.preview.localhost"})
     assert r.status_code == 404
 
 
@@ -124,13 +126,13 @@ def test_unknown_run_404(env):
                                  "evil.com/0123456789ab-3000.preview.localhost", "", "0123456789ab-0.preview.localhost"])
 def test_bad_host_400(env, bad):
     for who in (None, "chris"):
-        r = client(env, who).get("/web/api/preview-auth", params={"host": bad})
+        r = client(env, who).get("/web/api/preview-auth", params={"n": N, "host": bad})
         assert r.status_code == 400 and "location" not in r.headers
 
 
 @pytest.mark.parametrize("to", ["//evil.com", "https://evil.com", "\\\\evil", "/\\evil", "x", ""])
 def test_to_must_be_path(env, to):
-    r = client(env, "chris").get("/web/api/preview-auth", params={"host": env.host, "to": to})
+    r = client(env, "chris").get("/web/api/preview-auth", params={"n": N, "host": env.host, "to": to})
     assert parse_qs(urlsplit(r.headers["location"]).query)["to"] == ["/"]
 
 
@@ -139,12 +141,12 @@ def test_https_public_url_redirects_https(tmp_path):
     c = TestClient(e.app, base_url="https://main.test", follow_redirects=False)
     c.cookies.set("__Host-sid", "sid-chris", domain="main.test")
     host = e.host.replace("preview.localhost:8787", "preview.main.test")
-    r = c.get("/web/api/preview-auth", params={"host": host})
+    r = c.get("/web/api/preview-auth", params={"n": N, "host": host})
     assert r.headers["location"].startswith(f"https://{host}/__slcloud/auth?")
 
 
 def test_post_not_allowed(env):
-    assert client(env, "chris").post("/web/api/preview-auth", params={"host": env.host}).status_code == 405
+    assert client(env, "chris").post("/web/api/preview-auth", params={"n": N, "host": env.host}).status_code == 405
 
 
 def test_ask_allow_deny(env):
@@ -171,7 +173,7 @@ def test_ask_refuses_proxied(env):
 def test_outside_link_without_cookie_bounces_once_instead_of_signin(env, site):
     """A Strict session cookie is withheld on a redirect chain that began on another site (Slack, email):
     a same-origin re-navigation from a tiny page lets the browser send it."""
-    r = client(env).get("/web/api/preview-auth", params={"host": env.host}, headers={"sec-fetch-site": site})
+    r = client(env).get("/web/api/preview-auth", params={"n": N, "host": env.host}, headers={"sec-fetch-site": site})
     assert r.status_code == 200
     assert "signin" not in r.headers.get("location", "")
     assert 'http-equiv="refresh"' in r.text and "/web/api/preview-auth?" in r.text
@@ -179,12 +181,12 @@ def test_outside_link_without_cookie_bounces_once_instead_of_signin(env, site):
 
 
 def test_same_origin_without_cookie_goes_to_signin(env):
-    r = client(env).get("/web/api/preview-auth", params={"host": env.host}, headers={"sec-fetch-site": "same-origin"})
+    r = client(env).get("/web/api/preview-auth", params={"n": N, "host": env.host}, headers={"sec-fetch-site": "same-origin"})
     assert r.status_code == 302 and "/signin?next=" in r.headers["location"]
 
 
 def test_bounce_page_escapes_the_url(env):
-    r = client(env).get("/web/api/preview-auth", params={"host": env.host, "to": '/"><script>x</script>'},
+    r = client(env).get("/web/api/preview-auth", params={"n": N, "host": env.host, "to": '/"><script>x</script>'},
                         headers={"sec-fetch-site": "cross-site"})
     assert "<script>x" not in r.text
 
@@ -201,7 +203,7 @@ def _operator(e, handle="opal", ws="w_op"):
 
 def test_operator_of_other_workspace_gets_handoff(env):
     m = _operator(env)
-    r = client(env, "opal").get("/web/api/preview-auth", params={"host": env.host})
+    r = client(env, "opal").get("/web/api/preview-auth", params={"n": N, "host": env.host})
     assert r.status_code == 302
     u = urlsplit(r.headers["location"])
     assert f"{u.scheme}://{u.netloc}{u.path}" == f"http://{env.host}/__slcloud/auth"
@@ -213,12 +215,39 @@ def test_non_operator_of_other_workspace_404(env):
     mid = env.store.query("SELECT id FROM members WHERE handle='olly'")[0]["id"]
     env.store.exec("INSERT INTO web_sessions(sid_hash, member, expires) VALUES(?,?,?)",
                    (accounts._sha("sid-olly"), mid, time.time() + 3600))
-    assert client(env, "olly").get("/web/api/preview-auth", params={"host": env.host}).status_code == 404
+    assert client(env, "olly").get("/web/api/preview-auth", params={"n": N, "host": env.host}).status_code == 404
 
 
 def test_operator_role_removed_loses_access_next_request(env):
     m = _operator(env)
     c = client(env, "opal")
-    assert c.get("/web/api/preview-auth", params={"host": env.host}).status_code == 302
+    assert c.get("/web/api/preview-auth", params={"n": N, "host": env.host}).status_code == 302
     env.store.exec("DELETE FROM operators WHERE member=?", (m,))
-    assert c.get("/web/api/preview-auth", params={"host": env.host}).status_code == 404
+    assert c.get("/web/api/preview-auth", params={"n": N, "host": env.host}).status_code == 404
+
+
+# --- state nonce: the handoff is bound to the browser that started it ---
+
+@pytest.mark.parametrize("bad", [None, "", "short", "x" * 65, "bad nonce with spaces!!", "a/b" * 10])
+def test_missing_or_bad_nonce_sends_back_to_the_preview_host_for_state(env, bad):
+    params = {"host": env.host, "to": "/x?a=1"}
+    if bad is not None:
+        params["n"] = bad
+    for who in (None, "chris"):
+        r = client(env, who).get("/web/api/preview-auth", params=params)
+        assert r.status_code == 302 and r.headers["cache-control"] == "no-store"
+        u = urlsplit(r.headers["location"])
+        assert f"{u.scheme}://{u.netloc}{u.path}" == f"http://{env.host}/__slcloud/start"
+        assert parse_qs(u.query) == {"to": ["/x?a=1"]}
+
+
+def test_retry_flag_is_signed_into_the_handoff(env):
+    r = client(env, "chris").get("/web/api/preview-auth", params={"n": N, "r": "1", "host": env.host})
+    d = verify(preview_key("master"), parse_qs(urlsplit(r.headers["location"]).query)["t"][0], time.time())
+    assert d["n"] == N and d["r"] == 1
+
+
+def test_bounce_page_carries_the_nonce(env):
+    r = client(env).get("/web/api/preview-auth", params={"n": N, "host": env.host},
+                        headers={"sec-fetch-site": "cross-site"})
+    assert f"n={N}" in r.text

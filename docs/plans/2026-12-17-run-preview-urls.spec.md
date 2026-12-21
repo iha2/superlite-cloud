@@ -48,7 +48,7 @@ An agent building a web app in its sandbox has no way to show it. A reviewer has
 | Network | a user-defined `slcloud-sandbox` network with a fixed subnet; sandboxes and the server join it; the server refuses clients from that subnet |
 | Upstream address | the run's recorded container name, resolved by the network's DNS, plus the port |
 | Access | `runs.get_run(..., need="view")`, rechecked on every request |
-| Preview auth | a redirect handoff through the main host mints a short-lived signed token, then a host-only preview cookie on the preview host (`__Host-slc_preview` on https, so a sibling preview cannot plant or shadow it; `slc_preview` on local http); both are bound to the originating web session (a keyed hash, never the sid), so signing out, session expiry or signing in as another account (a sign-in revokes the session the browser had) ends preview access (open websockets within 5 s). Proxied responses carry `Cache-Control: private, no-cache` in place of the dev server's caching headers, so no cached copy is reused without the check |
+| Preview auth | a redirect handoff through the main host mints a short-lived signed token, then a host-only preview cookie on the preview host (`__Host-slc_preview` on https, so a sibling preview cannot plant or shadow it; `slc_preview` on local http); both are bound to the originating web session (a keyed hash, never the sid), so signing out, session expiry or signing in as another account (a sign-in revokes the session the browser had) ends preview access (open websockets within 5 s). The handoff is also bound to the browser that started it: the preview host first sets a short-lived host-only state cookie (`__Host-slc_preview_state` on https) whose nonce the token carries, and the callback sets the preview cookie only when they match, so a handoff URL sent to someone else never signs their browser in as the sender (login CSRF); a miss restarts the flow once, then shows an error page (no redirect loop when cookies are blocked). Proxied responses carry `Cache-Control: private, no-cache` in place of the dev server's caching headers, so no cached copy is reused without the check |
 | Lifetime | live only while a sandbox container of the run is up (a turn, or Codex's running phase); waiting or ended means stopped |
 | Session cookie | `__Host-sid` on https; `sid` on http. Silent swap, no sign-out: with no `__Host-sid`, a plain `sid` whose session predates the cutover is accepted and reissued as `__Host-sid`; a newer plain `sid` is ignored. The cutover is stamped at server start (`app.build`). The swap is skipped on requests with `Sec-Fetch-Site: same-site` or `cross-site`. Residual: a 12 h login-CSRF window (a planted pre-deploy `sid` swapped in on an ordinary visit), documented in SECURITY.md. A separate registrable preview domain is not available and a port does not isolate cookies, so the prefix is the guard; code comments say why |
 | Plugin side | `preview.py` and TUI `o` in the superlite plugin repo, then a `SUPERLITE_VERSION` bump |
@@ -72,14 +72,19 @@ sequenceDiagram
   W->>W: tool event matches -> add_live_event(preview)
   W->>S: (SQLite) sandbox container name for run
   B->>S: GET https://<id>-3000.preview.<domain>/
-  S-->>B: 302 main host /preview-auth (no preview cookie)
+  S-->>B: 302 main host /preview-auth?…&n=<nonce> + Set-Cookie __Host-slc_preview_state=<nonce> (no preview cookie)
   alt signed out, Sec-Fetch-Site cross-site / same-site
     S-->>B: no-store bounce page, re-navigates once from the main host (Strict cookie now sent)
   else signed out otherwise
     S-->>B: 302 <public_url>/signin?next=<path?query>
   end
-  B->>S: main host, session cookie -> view check -> token
-  S-->>B: 302 preview host /__slcloud/auth?t=… -> Set-Cookie __Host-slc_preview (https)
+  B->>S: main host, session cookie -> view check -> token (carries the nonce)
+  S-->>B: 302 preview host /__slcloud/auth?t=…
+  alt token nonce = __Host-slc_preview_state
+    S-->>B: Set-Cookie __Host-slc_preview (https), state cookie cleared
+  else no or other state cookie (handoff URL from another browser)
+    S-->>B: no preview cookie; 302 /__slcloud/start -> fresh state, preview-auth once more (r=1); a second miss -> no-store error page
+  end
   B->>S: GET / (__Host-slc_preview)
   S->>A: proxy http/ws to <container>:3000 on slcloud-sandbox
   S-->>B: response, or "Preview stopped" 503

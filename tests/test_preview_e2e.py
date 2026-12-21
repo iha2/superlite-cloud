@@ -85,20 +85,27 @@ def upstream():
 class Browser:
     """httpx client that connects to loopback, keeps host-only cookies per host and follows redirects."""
 
-    def __init__(self, port):
-        self.port, self.jar = port, {}
+    def __init__(self, port, blocked=()):
+        self.port, self.jar, self.blocked, self.visited = port, {}, set(blocked), []
         self.c = httpx.Client(follow_redirects=False)
 
     def get(self, url, follow=True):
         for _ in range(12):
+            self.visited.append(url)
             u = urlsplit(url)
             h = {"host": u.netloc}
             if self.jar.get(u.hostname):
                 h["cookie"] = "; ".join(f"{k}={v}" for k, v in self.jar[u.hostname].items())
             r = self.c.get(f"http://127.0.0.1:{self.port}{u.path or '/'}" + (f"?{u.query}" if u.query else ""),
                            headers=h)
+            self.c.cookies.clear()  # only self.jar holds cookies (httpx's own jar ignores the Host header)
             for sc in r.headers.get_list("set-cookie"):
                 k, _, v = sc.split(";")[0].partition("=")
+                if k in self.blocked:
+                    continue
+                if "max-age=0" in sc.lower().replace(" ", ""):
+                    self.jar.get(u.hostname, {}).pop(k, None)
+                    continue
                 self.jar.setdefault(u.hostname, {})[k] = v
             r.final_url = url
             if follow and r.status_code in (301, 302, 303):
@@ -284,3 +291,44 @@ def test_sandbox_subnet_client_refused(tmp_path, monkeypatch, upstream):
     finally:
         srv.should_exit = True
         th.join(5)
+
+
+# --- the handoff is bound to the browser that started it -----------------
+
+def test_flow_sets_state_then_preview_cookie_and_clears_state(env):
+    previews.record_sandbox(env.store, env.task.id, "slcloud-up")
+    b = signed_in(env)
+    assert b.get(f"{env.prev}/").status_code == 200
+    assert "slc_preview" in b.jar[env.host] and "slc_preview_state" not in b.jar[env.host]
+    assert not any("/__slcloud/start" in u for u in b.visited)  # no restart on the normal path
+
+
+def _handoff_url(env, attacker):
+    """The handoff URL the attacker's own browser is sent to (stop before its callback)."""
+    url = f"{env.prev}/"
+    for _ in range(4):
+        r = attacker.get(url, follow=False)
+        url = str(httpx.URL(url).join(r.headers["location"]))
+        if "/__slcloud/auth?" in url:
+            return url
+    raise AssertionError("no handoff")
+
+
+def test_attackers_handoff_url_does_not_sign_in_another_browser(env):
+    previews.record_sandbox(env.store, env.task.id, "slcloud-up")
+    link = _handoff_url(env, signed_in(env, "chris"))
+    victim = Browser(env.port)  # signed out, never started a preview flow
+    victim.get(link)
+    assert "slc_preview" not in victim.jar.get(env.host, {})
+    assert any(u.startswith(f"{env.main}/signin?next=") for u in victim.visited)  # restarted for the victim
+    pat = signed_in(env, "pat")  # signed in as someone else: pat's own session decides (no view: 404)
+    assert pat.get(link).status_code == 404 and "slc_preview" not in pat.jar.get(env.host, {})
+
+
+def test_blocked_cookies_end_on_an_error_page_not_a_redirect_loop(env):
+    previews.record_sandbox(env.store, env.task.id, "slcloud-up")
+    b = signed_in(env)
+    b.blocked = {"slc_preview_state"}
+    r = b.get(f"{env.prev}/")
+    assert r.status_code == 400 and "cookies" in r.text and r.headers["cache-control"] == "no-store"
+    assert sum("/__slcloud/auth?" in u for u in b.visited) == 2

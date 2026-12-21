@@ -8,19 +8,21 @@ never reaches the upstream.
 from __future__ import annotations
 
 import asyncio
+import hmac
 import html
 import http.cookiejar
 import re
+import secrets
 import time
 from collections.abc import Awaitable, Callable
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
 import anyio
 import httpx
 import websockets
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect, Request
-from starlette.responses import PlainTextResponse, RedirectResponse, Response
+from starlette.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -43,8 +45,12 @@ def safe_to(to: str | None) -> str:
 
 
 def callback_app(domain: str, key: bytes, public_url: str = "") -> ASGIApp:
-    """`/__slcloud/auth` on a preview host: trade a handoff token for the host-only cookie."""
-    https = public_url.lower().startswith("https://")
+    """`/__slcloud/auth` on a preview host: trade a handoff token for the host-only cookie.
+
+    The handoff must carry the nonce of this browser's state cookie (set when the preview host sent it to
+    preview-auth), so a handoff URL minted for another browser never signs this one in (login CSRF).
+    `/__slcloud/start` restarts the flow once with a fresh state; a second miss shows an error page."""
+    public = public_url.rstrip("/")
 
     async def auth(request: Request) -> Response:
         host = bare_host(request.headers.get("host") or "")
@@ -52,33 +58,86 @@ def callback_app(domain: str, key: bytes, public_url: str = "") -> ASGIApp:
         parsed = parse_preview_host(host, domain)
         if (not data or parsed is None or data.get("p") != "handoff"
                 or data.get("h") != host or data.get("t") != parsed[0]
-                or not isinstance(data.get("m"), str) or not isinstance(data.get("s"), str)):
+                or not isinstance(data.get("m"), str) or not isinstance(data.get("s"), str)
+                or not valid_nonce(data.get("n"))):
             return PlainTextResponse("Invalid or expired link", status_code=400)
+        on_https, secure = _https_flags(request.scope, public)
+        to = safe_to(request.query_params.get("to"))
+        states = _cookie_values(request.scope, state_cookie_name(on_https))[:8]
+        if not any(hmac.compare_digest(v.encode("latin-1"), data["n"].encode()) for v in states):
+            # Not the browser that started this handoff (or its state cookie expired or was blocked).
+            if data.get("r"):
+                return HTMLResponse(_NO_STATE, status_code=400, headers={"cache-control": "no-store"})
+            return RedirectResponse(f"{START_PATH}?to={quote(to, safe='')}", 302,
+                                    headers={"cache-control": "no-store"})
         # "s" ties the cookie to the web session that made the handoff, so signing out ends preview access.
         value = sign(key, {"p": "cookie", "h": host, "m": data["m"], "t": data["t"], "s": data["s"]},
                      COOKIE_TTL, _now())
-        resp = RedirectResponse(safe_to(request.query_params.get("to")), 302)
+        resp = RedirectResponse(to, 302)
         # The name follows the same test as _proto, which the proxy uses to pick the name it reads.
-        on_https = https or request.url.scheme == "https"
-        secure = on_https or request.headers.get("x-forwarded-proto") == "https"
         resp.set_cookie(preview_cookie_name(on_https), value, max_age=COOKIE_TTL, path="/", httponly=True,
                         samesite="lax", secure=secure)
+        resp.delete_cookie(state_cookie_name(on_https), path="/", secure=secure, httponly=True, samesite="lax")
         return resp
 
-    inner = Route("/__slcloud/auth", auth, methods=["GET"])
+    async def start(request: Request) -> Response:
+        raw_host = (request.headers.get("host") or "").lower()
+        if parse_preview_host(raw_host, domain) is None:
+            return PlainTextResponse("Not found", status_code=404)
+        on_https, secure = _https_flags(request.scope, public)
+        loc, set_state = auth_start(public, raw_host, safe_to(request.query_params.get("to")), on_https,
+                                    secure, _cookie_values(request.scope, state_cookie_name(on_https)), True)
+        resp = RedirectResponse(loc, 302, headers={"cache-control": "no-store"})
+        resp.raw_headers.append((b"set-cookie", set_state.encode("latin-1")))
+        return resp
+
+    inner = [Route(AUTH_PATH, auth, methods=["GET"]), Route(START_PATH, start, methods=["GET"])]
 
     async def app(scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "http" and inner.matches(scope)[0].name == "FULL":
-            await inner.handle(scope, receive, send)
-        elif scope["type"] == "http":
-            await PlainTextResponse("Not found", status_code=404)(scope, receive, send)
+        if scope["type"] != "http":
+            return
+        for r in inner:
+            if r.matches(scope)[0].name == "FULL":
+                return await r.handle(scope, receive, send)
+        await PlainTextResponse("Not found", status_code=404)(scope, receive, send)
 
     return app
 
 
+_NO_STATE = ('<!doctype html><meta charset="utf-8"><title>Preview sign-in failed</title>'
+             '<h1>Preview sign-in failed</h1><p>This browser did not keep the preview sign-in cookie. '
+             'Allow cookies for this site, then open the preview link again.</p>')
+
+
+def _https_flags(scope: Scope, public_url: str) -> tuple[bool, bool]:
+    """(client-facing https, mark cookies Secure). The name test matches _proto, which the proxy reads by."""
+    on_https = _proto(scope, public_url) == "https"
+    xfp = any(k.lower() == b"x-forwarded-proto" and v == b"https" for k, v in scope.get("headers", []))
+    return on_https, on_https or xfp
+
+
+def valid_nonce(n) -> bool:
+    return isinstance(n, str) and _NONCE.fullmatch(n) is not None
+
+
+def auth_start(public: str, raw_host: str, to: str, on_https: bool, secure: bool, existing: list[str],
+               retry: bool = False) -> tuple[str, str]:
+    """(preview-auth URL, Set-Cookie header) that send a browser to sign in to a preview host.
+
+    The state cookie holds a random nonce that preview-auth signs into the handoff; an existing well-formed
+    one is reused so two tabs opening the preview at once do not overwrite each other's state."""
+    nonce = next((v for v in existing[:8] if valid_nonce(v)), None) or secrets.token_urlsafe(24)
+    q = {"host": raw_host, "to": to, "n": nonce}
+    if retry:
+        q["r"] = "1"
+    cookie = (f"{state_cookie_name(on_https)}={nonce}; HttpOnly; Max-Age={STATE_TTL}; Path=/; SameSite=lax"
+              + ("; Secure" if secure else ""))
+    return f"{public}/web/api/preview-auth?{urlencode(q, quote_via=quote)}", cookie
+
+
 # --- websocket relay -----------------------------------------------------
 
-_WS_COOKIE = re.compile(r"^\s*(__host-)?slc_preview\s*=", re.I)
+_WS_COOKIE = re.compile(r"^\s*(__host-)?slc_preview(_state)?\s*=", re.I)
 _WS_SKIP = {
     "host", "cookie", "connection", "upgrade", "origin", "sec-websocket-key",
     "sec-websocket-version", "sec-websocket-protocol", "sec-websocket-extensions",
@@ -194,7 +253,12 @@ async def relay_ws(scope: Scope, receive: Receive, send: Send, upstream: str,
 
 COOKIE = "slc_preview"
 HOST_COOKIE = "__Host-" + COOKIE
-COOKIES = frozenset({COOKIE, HOST_COOKIE.lower()})  # compared lowercased: never forward or let upstream set either
+STATE_COOKIE = "slc_preview_state"
+HOST_STATE_COOKIE = "__Host-" + STATE_COOKIE
+STATE_TTL = 300
+# compared lowercased: never forward any of these upstream nor let the upstream set one
+COOKIES = frozenset({COOKIE, HOST_COOKIE.lower(), STATE_COOKIE, HOST_STATE_COOKIE.lower()})
+_NONCE = re.compile(r"[A-Za-z0-9_-]{22,64}")
 
 
 def preview_cookie_name(https: bool) -> str:
@@ -205,7 +269,15 @@ def preview_cookie_name(https: bool) -> str:
     accepts a `__Host-` cookie from a Secure response with Path=/ and no Domain, so nothing else can plant
     it. The prefix needs Secure, so plain http keeps the unprefixed name (local only)."""
     return HOST_COOKIE if https else COOKIE
+
+
+def state_cookie_name(https: bool) -> str:
+    """The handoff state cookie; named by the same rule as the preview cookie, for the same reason."""
+    return HOST_STATE_COOKIE if https else STATE_COOKIE
+
+
 AUTH_PATH = "/__slcloud/auth"
+START_PATH = "/__slcloud/start"
 HOP = frozenset({"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te",
                  "trailer", "trailers", "transfer-encoding", "upgrade", "proxy-connection"})
 DROP_IN = HOP | {"host", "forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip"}
@@ -350,7 +422,7 @@ def make_preview_app(domain: str, key: bytes, public_url: str,
             return await deny(scope, send, 404, 4404)
         tid, port = parsed
         path = scope["path"]
-        if scope["type"] == "http" and path == AUTH_PATH:
+        if scope["type"] == "http" and path in (AUTH_PATH, START_PATH):
             if callback is None:
                 return await deny(scope, send, 404, 4404)
             return await callback(scope, receive, send)
@@ -387,9 +459,12 @@ def make_preview_app(domain: str, key: bytes, public_url: str,
             to = "/" + (scope.get("raw_path") or path.encode()).decode("latin-1").lstrip("/")
             if scope.get("query_string"):
                 to += "?" + scope["query_string"].decode("latin-1")
-            loc = f"{public}/web/api/preview-auth?host={quote(raw_host, safe='')}&to={quote(to, safe='')}"
+            on_https, secure = _https_flags(scope, public)
+            loc, set_state = auth_start(public, raw_host, to, on_https, secure,
+                                        _cookie_values(scope, state_cookie_name(on_https)))
             await send({"type": "http.response.start", "status": 302, "headers": [
-                (b"location", loc.encode("latin-1")), (b"cache-control", b"no-store"), (b"content-length", b"0")]})
+                (b"location", loc.encode("latin-1")), (b"set-cookie", set_state.encode("latin-1")),
+                (b"cache-control", b"no-store"), (b"content-length", b"0")]})
             return await send({"type": "http.response.body", "body": b""})
         if not await allowed(claims["m"]):
             return await deny(scope, send, 404, 4404)

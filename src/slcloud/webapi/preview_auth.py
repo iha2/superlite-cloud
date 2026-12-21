@@ -10,7 +10,7 @@ from starlette.responses import HTMLResponse, PlainTextResponse, RedirectRespons
 from starlette.routing import Route
 
 from slcloud import accounts, webauth
-from slcloud.preview import safe_to, store_resolvers
+from slcloud.preview import START_PATH, safe_to, store_resolvers, valid_nonce
 from slcloud.previews import (announced_ports, bare_host, parse_preview_host, preview_domain, preview_key,
                               session_ref, sign)
 
@@ -38,6 +38,12 @@ def routes(store, settings) -> list[Route]:
         if parsed is None:
             return PlainTextResponse("Bad preview host", status_code=400)
         task_id = parsed[0]
+        nonce = request.query_params.get("n")
+        if not valid_nonce(nonce):
+            # No state nonce from the preview host: let it set one (its state cookie) and come back.
+            to = quote(safe_to(request.query_params.get("to")), safe="")
+            return RedirectResponse(f"{scheme}://{host}{START_PATH}?to={to}", 302,
+                                    headers={"cache-control": "no-store"})
         principal = who(request)
         if principal is None:
             here = request.url.path + ("?" + request.url.query if request.url.query else "")
@@ -50,9 +56,13 @@ def routes(store, settings) -> list[Route]:
         sid, _ = webauth.request_sid(store, settings, request)
         if not sid:
             return PlainTextResponse("Preview not found", status_code=404)
-        # "s" binds the preview cookie to this web session (a keyed hash, never the sid itself).
-        token = sign(key, {"p": "handoff", "h": bare_host(host), "m": principal.member, "t": task_id,
-                           "s": session_ref(key, accounts._sha(sid))}, HANDOFF_TTL, _now())
+        # "s" binds the preview cookie to this web session (a keyed hash, never the sid itself); "n" binds
+        # the handoff to the browser holding the preview host's state cookie; "r" marks the one retry.
+        claims = {"p": "handoff", "h": bare_host(host), "m": principal.member, "t": task_id,
+                  "s": session_ref(key, accounts._sha(sid)), "n": nonce}
+        if request.query_params.get("r") == "1":
+            claims["r"] = 1
+        token = sign(key, claims, HANDOFF_TTL, _now())
         qs = urlencode({"t": token, "to": safe_to(request.query_params.get("to"))})
         return RedirectResponse(f"{scheme}://{host}/__slcloud/auth?{qs}", 302)
 
