@@ -369,7 +369,9 @@ def test_worker_start_reaps_abandoned_token_dirs(gh):
     held (a live attempt, here held by the test), whatever the task's DB status."""
     finished = submit(gh, "Done earlier")
     gh.eng.transition(finished.id, "cancelled")
-    keep, gone, orphan = _stale(gh, finished.id, "b" * 32), _stale(gh, finished.id), _stale(gh, "no-such-task")
+    old = 11 * 60  # past the young-dir guard
+    keep, gone = _stale(gh, finished.id, "b" * 32, age=old), _stale(gh, finished.id, age=old)
+    orphan = _stale(gh, "no-such-task", age=old)
     fd = os.open(os.path.join(keep, "lock"), os.O_RDWR)
     fcntl.flock(fd, fcntl.LOCK_EX)
     try:
@@ -560,3 +562,83 @@ def test_agent_commit_author_ignores_inherited_git_author_env(gh, monkeypatch):
     monkeypatch.setenv("GIT_AUTHOR_NAME", "ci")
     monkeypatch.setenv("GIT_AUTHOR_EMAIL", "ci@example.com")
     test_agent_commit_in_sandbox_has_factory_committer(gh)
+
+
+def _notices(env, t):
+    return [e["data"]["text"] for e in env.eng.events(t.id) if e["kind"] == "notice"]
+
+
+def _assert_worker_fallback(env, t, r):
+    assert r.status == "done", r.error
+    assert "pr_url" not in r.result and not [e for e in env.eng.events(t.id) if e["kind"] == "pr"]
+    assert env.hb_env is None and env.hand_offs[0]["cred"] is None  # pushed with worker credentials
+    job = [j for j in env.spy.jobs if j.command[0] == "claude"][0]
+    c = cfg(job)
+    assert c["user.name"] == "chris" and not any(k.startswith("credential.") for k in c)
+    assert "GH_TOKEN" not in job.env and not any(m.path == worker.GIT_TOKEN_DIR for m in job.mounts)
+    notes = _notices(env, t)
+    assert any("Could not use chris's GitHub credential" in n and "using worker credentials" in n
+               for n in notes), notes
+    assert not any(TOKEN in str(e["data"]) for e in env.eng.events(t.id))
+    assert TOKEN not in str(r.result)
+
+
+def test_undecryptable_credential_falls_back_to_worker_push(gh):
+    """C6: a credential row the vault cannot unseal never fails a run that succeeds unconnected."""
+    connect(gh)
+    gh.store.exec("UPDATE git_credentials SET ciphertext='garbage' WHERE member=?", (gh.chris,))
+    t = submit(gh, "Fix the login redirect")
+    _assert_worker_fallback(gh, t, worker.run_task(t, gh.deps))
+
+
+def test_token_file_write_failure_falls_back_to_worker_push(gh, monkeypatch):
+    from slcloud import sandboxgit
+    connect(gh)
+
+    def nope(d, token):
+        raise OSError(28, f"No space left on device: {token}")
+
+    monkeypatch.setattr(sandboxgit, "write_token_file", nope)
+    t = submit(gh, "Fix the login redirect")
+    _assert_worker_fallback(gh, t, worker.run_task(t, gh.deps))
+
+
+def test_reaper_racing_attempt_lock_ends_with_valid_locked_dir(gh, monkeypatch):
+    """C9: a sweep that deletes the attempt dir between creating its lock file and taking the flock
+    (no age guard) must not leave the attempt holding a lock on an unlinked file."""
+    monkeypatch.setattr(worker, "_LOCKLESS_AGE", -1)  # the sweep reaps any dir it can lock
+    real, raced = fcntl.flock, []
+
+    def flock(fd, op):
+        if op == fcntl.LOCK_EX and not raced:  # the attempt's blocking lock: the sweep wins first
+            raced.append(True)
+            worker._reap_token_dirs(gh.deps)
+        return real(fd, op)
+
+    monkeypatch.setattr(fcntl, "flock", flock)
+    d, fd = worker._locked_attempt(gh.deps, "t-race")
+    try:
+        assert raced and os.path.isdir(d)
+        a, b = os.fstat(fd), os.stat(os.path.join(d, "lock"))
+        assert (a.st_ino, a.st_dev) == (b.st_ino, b.st_dev)
+        probe = os.open(os.path.join(d, "lock"), os.O_RDWR)
+        try:
+            with pytest.raises(OSError):
+                real(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(probe)
+    finally:
+        worker._remove_attempt(d, fd)
+    # a whole connected run under the same race still writes and mounts its token
+    raced.clear()
+    connect(gh)
+    t = submit(gh, "Fix the login redirect")
+    assert worker.run_task(t, gh.deps).status == "done"
+    assert raced and gh.spy.seen["content"] == TOKEN
+
+
+def test_reaper_keeps_young_dir_with_free_lock(gh):
+    """Belt and braces: a dir younger than the lockless age is never reaped, even with a free lock."""
+    young = _stale(gh, "t-young-locked")
+    worker._reap_token_dirs(gh.deps)
+    assert os.path.exists(os.path.join(young, "git-token"))

@@ -394,13 +394,37 @@ def _attempt_dir(deps: Deps, task_id: str) -> str:
 # deletes only dirs whose lock it can take. flock assumes every worker sharing data_dir runs on one
 # host kernel (true for compose: one bind mount); it does not work across hosts on a network share.
 _TOKEN_LOCK = "lock"
-_LOCKLESS_AGE = 600  # a dir with no lock file yet (mkdir done, lock not taken) is kept this long
+_LOCKLESS_AGE = 600  # the sweep never touches a dir younger than this (lock file or not)
 
 
 def _lock_attempt(d: str) -> int:
-    fd = os.open(os.path.join(d, _TOKEN_LOCK), os.O_RDWR | os.O_CREAT, 0o600)
-    fcntl.flock(fd, fcntl.LOCK_EX)
+    """Create and flock <d>/lock. A sweep may delete the dir between the create and the flock; the
+    lock then sits on an unlinked file, so it is checked against the path: FileNotFoundError when
+    the locked file is no longer <d>/lock."""
+    path = os.path.join(d, _TOKEN_LOCK)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        held, now = os.fstat(fd), os.stat(path)
+        if (held.st_ino, held.st_dev) != (now.st_ino, now.st_dev):
+            raise FileNotFoundError(errno.ENOENT, "attempt lock replaced", path)
+    except BaseException:
+        os.close(fd)
+        raise
     return fd
+
+
+def _locked_attempt(deps: Deps, task_id: str) -> tuple[str, int]:
+    """A fresh attempt dir and the fd of its held lock; a dir swept before its lock was verified is
+    abandoned for a new one (bounded retries)."""
+    for i in range(5):
+        d = _attempt_dir(deps, task_id)
+        try:
+            return d, _lock_attempt(d)
+        except FileNotFoundError:
+            if i == 4:
+                raise
+    raise AssertionError("unreachable")
 
 
 def _remove_attempt(d: str, fd: int | None) -> None:
@@ -446,11 +470,12 @@ def _reap_token_dirs(deps: Deps) -> None:
                     if now - os.lstat(d).st_mtime > _LOCKLESS_AGE:
                         os.remove(d)
                     continue
+                if now - os.stat(d).st_mtime <= _LOCKLESS_AGE:
+                    continue  # young: maybe an attempt between creating its lock and taking it
                 try:
                     fd = os.open(os.path.join(d, _TOKEN_LOCK), os.O_RDWR)
                 except FileNotFoundError:
-                    if now - os.stat(d).st_mtime > _LOCKLESS_AGE:
-                        shutil.rmtree(d, ignore_errors=True)
+                    shutil.rmtree(d, ignore_errors=True)
                     continue
                 try:
                     try:
@@ -470,6 +495,24 @@ def _reap_token_dirs(deps: Deps) -> None:
             pass
 
 
+_HOST_NAMES = {"github": "GitHub", "bitbucket": "Bitbucket"}
+
+
+def _cred_unusable(deps: Deps, task, handle: str, host: str, exc: BaseException, cred) -> None:
+    """Feed notice for a credential the run cannot use; never carries token material."""
+    if isinstance(exc, OSError):
+        why = f"{type(exc).__name__}: {exc.strerror or 'error'}"
+    else:
+        why = str(exc) or type(exc).__name__
+    why = mask(why, [cred.token] if cred is not None and cred.token else [])
+    name = _HOST_NAMES.get(host, host)
+    try:
+        deps.engine.add_live_event(task.id, "notice", {
+            "text": f"Could not use {handle}'s {name} credential ({why[:120]}): using worker credentials."})
+    except Exception:  # noqa: BLE001 - the notice must not fail the run
+        _log.warning("Unable to record the credential notice", exc_info=True)
+
+
 def git_identity(deps: Deps, task, token_dir: str | None = None):
     """(cred, sandbox git env, host) for one run: the starter's git identity, and their sealed
     credential for the repo's host when they have one. A credential's token is written to
@@ -482,18 +525,21 @@ def git_identity(deps: Deps, task, token_dir: str | None = None):
         "FROM tasks t JOIN members m ON m.id=COALESCE(t.started_by, t.owner) WHERE t.id=?", (task.id,))
     member, handle, email = (rows[0]["id"], rows[0]["handle"], rows[0]["email"]) if rows else ("", "", "")
     host = hostapi.host_for_repo(task.repo)
-    cred = None
-    if host and member:
-        creds = getattr(deps, "gitcreds", None) or GitCreds(deps.engine.store, deps.vault, None)
-        cred = creds.for_run(member, host)
-    token_path = None
-    if cred is not None:
-        d = token_dir or _attempt_dir(deps, task.id)
-        sandboxgit.write_token_file(d, cred.token)
-        token_path = GIT_TOKEN_PATH
-        for_ = getattr(deps.runner, "workdir_for", None)
-        if for_ is not None and for_("/x") == "/x":  # no container (ProcessRunner): read the host file
-            token_path = os.path.join(d, "git-token")
+    cred, token_path = None, None
+    try:  # C6: an unusable credential (undecryptable, token file not writable) runs unconnected
+        if host and member:
+            creds = getattr(deps, "gitcreds", None) or GitCreds(deps.engine.store, deps.vault, None)
+            cred = creds.for_run(member, host)
+        if cred is not None:
+            d = token_dir or _attempt_dir(deps, task.id)
+            sandboxgit.write_token_file(d, cred.token)
+            token_path = GIT_TOKEN_PATH
+            for_ = getattr(deps.runner, "workdir_for", None)
+            if for_ is not None and for_("/x") == "/x":  # no container (ProcessRunner): read the host file
+                token_path = os.path.join(d, "git-token")
+    except (Rejected, OSError) as exc:
+        _cred_unusable(deps, task, handle, host, exc, cred)
+        cred, token_path = None, None
     name = (cred.name or cred.login) if cred is not None else ""
     # Connected runs push to the hosted repo (the checkout's origin is the read-only cache) and
     # gh/bkt are told which repo they work on; committer stays the factory (spec: commit identity).
@@ -589,8 +635,7 @@ def _run_task(task, deps: Deps, run_dir: str, box: dict | None = None):
     tokdir, fd = None, None
     try:
         try:
-            tokdir = _attempt_dir(deps, task.id)  # this attempt's own dir, locked before any token
-            fd = _lock_attempt(tokdir)
+            tokdir, fd = _locked_attempt(deps, task.id)  # this attempt's own dir, locked before any token
         except OSError as exc:
             return _fail(task, deps, f"could not prepare the git credential dir: {type(exc).__name__}")
         return _run_task_inner(task, deps, run_dir, box, secrets, tokdir)
