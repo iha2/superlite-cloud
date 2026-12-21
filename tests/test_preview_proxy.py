@@ -665,3 +665,147 @@ def test_ws_stays_open_while_access_holds(monkeypatch):
             time.sleep(0.4)
             s.send_text("still")
             assert s.receive_text() == "still"
+
+
+# --- client disconnect ends the upstream request ---
+
+class RawUpstream:
+    """Raw TCP server in its own thread: records what it read and when the proxy side closed."""
+
+    def __init__(self, handler):
+        self.handler = handler
+        self.data = b""
+        self.closed = threading.Event()
+        self.loop = asyncio.new_event_loop()
+        self.ready = threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self):
+        asyncio.set_event_loop(self.loop)
+
+        async def h(reader, writer):
+            try:
+                await self.handler(self, reader, writer)
+            except (ConnectionError, OSError):
+                pass
+            finally:
+                self.closed.set()
+                writer.close()
+
+        async def main():
+            self.server = await asyncio.start_server(h, "127.0.0.1", 0)
+            self.port = self.server.sockets[0].getsockname()[1]
+            self.ready.set()
+            async with self.server:
+                await self.server.serve_forever()
+
+        try:
+            self.loop.run_until_complete(main())
+        except asyncio.CancelledError:
+            pass
+
+    def __enter__(self):
+        self.thread.start()
+        assert self.ready.wait(5)
+        return self
+
+    def __exit__(self, *a):
+        self.loop.call_soon_threadsafe(self.server.close)
+        self.thread.join(5)
+
+
+async def _sse_forever(up, reader, writer):
+    while not (await reader.readuntil(b"\r\n\r\n")):
+        pass
+    writer.write(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n")
+    while True:
+        writer.write(b"c\r\ndata: tick\n\n\r\n")
+        await writer.drain()
+        if reader.at_eof():
+            return
+        try:
+            await asyncio.wait_for(reader.read(1), 0.05)
+        except asyncio.TimeoutError:
+            continue
+        if reader.at_eof():
+            return
+
+
+async def _read_all(up, reader, writer):
+    while True:
+        b = await reader.read(65536)
+        if not b:
+            return
+        up.data += b
+        if up.data.endswith(b"0\r\n\r\n"):
+            writer.write(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+            await writer.drain()
+
+
+def _drive(up, messages, gone):
+    """Run the preview app on a direct ASGI call; `messages` feeds receive(), then it waits on `gone`."""
+    app = make_preview_app(DOMAIN, KEY, PUBLIC, lambda t, p: f"127.0.0.1:{up.port}",
+                           lambda t: {3000}, lambda m, t: True)
+    scope = {"type": "http", "method": messages.pop(0), "path": "/", "raw_path": b"/", "query_string": b"",
+             "headers": [(b"host", HOST.encode()), (b"cookie", f"slc_preview={cookie()}".encode()),
+                         *messages.pop(0)],
+             "client": ("1.2.3.4", 5), "scheme": "http"}
+    sent = []
+
+    async def go():
+        ev = asyncio.Event()
+        gone_ev = asyncio.Event()
+
+        async def receive():
+            if messages:
+                return messages.pop(0)
+            await ev.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(m):
+            if gone_ev.is_set():
+                return  # uvicorn drops sends after the client left
+            sent.append(m)
+            if gone(sent):
+                gone_ev.set()
+                ev.set()
+
+        if gone(sent):
+            gone_ev.set()
+            ev.set()
+        task = asyncio.create_task(app(scope, receive, send))
+        try:
+            await asyncio.wait_for(asyncio.shield(task), 3)
+            return True
+        except asyncio.TimeoutError:
+            return False
+        finally:
+            ok = await asyncio.to_thread(up.closed.wait, 2)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await app.aclose()
+            sent.append(("upstream_closed", ok))
+    finished = asyncio.run(go())
+    return finished, sent
+
+
+def test_client_disconnect_mid_stream_closes_upstream():
+    with RawUpstream(_sse_forever) as up:
+        t0 = time.monotonic()
+        finished, sent = _drive(up, ["GET", [], {"type": "http.request", "body": b"", "more_body": False}],
+                                lambda s: any(m.get("body") for m in s if isinstance(m, dict)))
+        assert ("upstream_closed", True) in sent
+        assert finished and time.monotonic() - t0 < 3
+        assert sent[0]["status"] == 200
+
+
+def test_client_disconnect_mid_upload_aborts_upstream():
+    with RawUpstream(_read_all) as up:
+        finished, sent = _drive(
+            up, ["POST", [(b"transfer-encoding", b"chunked")],
+                 {"type": "http.request", "body": b"part1", "more_body": True}],
+            lambda s: True)
+        assert ("upstream_closed", True) in sent
+        assert finished
+        assert b"part1" in up.data and not up.data.endswith(b"0\r\n\r\n")
+        assert not [m for m in sent if isinstance(m, dict)]  # no 502 after the client left

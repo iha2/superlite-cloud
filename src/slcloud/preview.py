@@ -18,7 +18,7 @@ import anyio
 import httpx
 import websockets
 from starlette.concurrency import run_in_threadpool
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import PlainTextResponse, RedirectResponse, Response
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -385,51 +385,76 @@ def make_preview_app(domain: str, key: bytes, public_url: str,
         if client_ip:
             headers.append((b"x-forwarded-for", client_ip.encode()))
 
+        # receive() is read by one task at a time: body() until the request body is done, then the watcher.
+        body_done = anyio.Event()
+
         async def body():
             while True:
                 msg = await receive()
                 if msg["type"] == "http.disconnect":
-                    return
+                    # Raise, not return: a return would end the upstream body well-framed but truncated.
+                    raise ClientDisconnect()
                 if msg.get("body"):
                     yield msg["body"]
                 if not msg.get("more_body"):
+                    body_done.set()
                     return
 
         url = httpx.URL(f"http://{upstream}").copy_with(raw_path=raw + (b"?" + qs if qs else b""))
-        started = False
-        try:
-            c = _client()
-            # A bare Request, not c.build_request: the client's cookie jar must never be merged in.
-            # GET/HEAD carry a body only when the client framed one; a bare GET stays bodiless.
-            has_body = (scope["method"] not in ("GET", "HEAD") or _hdr(scope, b"transfer-encoding")
-                        or _hdr(scope, b"content-length").strip() not in ("", "0"))
-            req = httpx.Request(scope["method"], url, headers=headers, content=body() if has_body else None)
-            req.extensions["timeout"] = c.timeout.as_dict()
-            resp = await c.send(req, stream=True)
-            origin = f"{_proto(scope, public)}://{raw_host}"
+        # GET/HEAD carry a body only when the client framed one; a bare GET stays bodiless.
+        has_body = (scope["method"] not in ("GET", "HEAD") or _hdr(scope, b"transfer-encoding")
+                    or _hdr(scope, b"content-length").strip() not in ("", "0"))
+        if not has_body:
+            body_done.set()
+
+        async def forward() -> None:
+            started = False
             try:
-                out_drop = HOP | _named_in_connection(resp.headers.raw)
-                out = []
-                for k, v in resp.headers.raw:
-                    n = k.decode("latin-1").lower()
-                    if n in out_drop or (n == "set-cookie" and not _set_cookie_ok(v)):
-                        continue
-                    if n in ("location", "content-location"):
-                        v = _rewrite_location(v, upstream, port, origin)
-                    out.append((k, v))
-                await send({"type": "http.response.start", "status": resp.status_code, "headers": out})
-                started = True
-                async for chunk in resp.aiter_raw():
-                    await send({"type": "http.response.body", "body": chunk, "more_body": True})
-                await send({"type": "http.response.body", "body": b""})
-            finally:
-                await resp.aclose()
-        except (httpx.ConnectError, httpx.ConnectTimeout):
-            if not started:
-                await deny(scope, send, 503, 4404, tid)
-        except httpx.HTTPError:
-            if not started:
-                await _text(send, 502, "preview upstream error", "text/plain; charset=utf-8")
+                c = _client()
+                # A bare Request, not c.build_request: the client's cookie jar must never be merged in.
+                req = httpx.Request(scope["method"], url, headers=headers, content=body() if has_body else None)
+                req.extensions["timeout"] = c.timeout.as_dict()
+                resp = await c.send(req, stream=True)
+                origin = f"{_proto(scope, public)}://{raw_host}"
+                try:
+                    out_drop = HOP | _named_in_connection(resp.headers.raw)
+                    out = []
+                    for k, v in resp.headers.raw:
+                        n = k.decode("latin-1").lower()
+                        if n in out_drop or (n == "set-cookie" and not _set_cookie_ok(v)):
+                            continue
+                        if n in ("location", "content-location"):
+                            v = _rewrite_location(v, upstream, port, origin)
+                        out.append((k, v))
+                    await send({"type": "http.response.start", "status": resp.status_code, "headers": out})
+                    started = True
+                    async for chunk in resp.aiter_raw():
+                        await send({"type": "http.response.body", "body": chunk, "more_body": True})
+                    await send({"type": "http.response.body", "body": b""})
+                finally:
+                    with anyio.CancelScope(shield=True):
+                        await resp.aclose()
+            except ClientDisconnect:
+                return  # the client left mid-upload; the upstream request was aborted, nobody to answer
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                if not started:
+                    await deny(scope, send, 503, 4404, tid)
+            except httpx.HTTPError:
+                if not started:
+                    await _text(send, 502, "preview upstream error", "text/plain; charset=utf-8")
+
+        async def watch(scope_: anyio.CancelScope) -> None:
+            # uvicorn's send() no-ops after a disconnect and never cancels the app, so an endless
+            # upstream stream would hold its pool slot until the container dies. End it here.
+            await body_done.wait()
+            while (await receive())["type"] != "http.disconnect":
+                pass
+            scope_.cancel()
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(watch, tg.cancel_scope)
+            await forward()
+            tg.cancel_scope.cancel()
 
     app.aclose = aclose  # type: ignore[attr-defined]
     return app
