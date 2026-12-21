@@ -152,3 +152,22 @@ def test_urllib_http_authorization_not_redirect_forwarded(monkeypatch):
         hostapi.urllib_http("GET", "https://api.bitbucket.org/2.0/user", {"Authorization": "Basic abc"}, None)
     assert "Authorization" not in seen["redirected"]
     assert seen["unredirected"] == {"Authorization": "Basic abc"}
+
+
+@pytest.mark.parametrize("url,want", [
+    ("https://github.com/acme/.github", "https://github.com/acme/.github.git"),
+    ("https://github.com/-acme/-web", "https://github.com/-acme/-web.git"),
+    ("git@bitbucket.org:ws/.config.git", "https://bitbucket.org/ws/.config.git"),
+    ("ssh://git@github.com:22/acme/web", "https://github.com/acme/web.git"),
+])
+def test_push_url_leading_dots_hyphens_and_ports(url, want):
+    assert hostapi.push_url(url) == want
+
+
+@pytest.mark.parametrize("url", [
+    "https://github.com/acme/.", "https://github.com/acme/..", "https://github.com/./web",
+    "https://github.com/../web", "https://github.com/acme/we b", "https://github.com/acme/a/b",
+    "https://github.com/acme/w@b",
+])
+def test_push_url_still_rejects_unsafe_segments(url):
+    assert hostapi.push_url(url) is None

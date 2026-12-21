@@ -130,11 +130,42 @@ def test_bitbucket_creates_pr():
 
 
 def test_bitbucket_reuses_open_pr():
-    f = BBFake(values=[{"links": {"html": {"href": "https://bitbucket.org/ws/r/pull-requests/3"}}, "id": 3}])
+    f = BBFake(values=[{"links": {"html": {"href": "https://bitbucket.org/ws/r/pull-requests/3"}}, "id": 3,
+                        "source": {"repository": {"full_name": "ws/r"}}}])
     assert bb(http=f) == [("pr", {"host": "bitbucket", "url": "https://bitbucket.org/ws/r/pull-requests/3", "number": 3})]
     assert all(c[0] == "GET" for c in f.calls)
     from urllib.parse import quote
-    assert quote(f'source.branch.name="{BR}" AND state="OPEN"', safe="") in f.calls[0][1]
+    assert quote(f'source.branch.name="{BR}" AND state="OPEN" AND source.repository.full_name="ws/r"',
+                 safe="") in f.calls[0][1]
+
+
+def test_bitbucket_fork_pr_same_branch_not_reused():
+    fork = {"links": {"html": {"href": "https://bitbucket.org/ws/r/pull-requests/9"}}, "id": 9,
+            "source": {"repository": {"full_name": "eve/r"}}}
+    f = BBFake(values=[fork])
+    assert bb(http=f) == [("pr", {"host": "bitbucket", "url": "https://bitbucket.org/ws/r/pull-requests/5", "number": 5})]
+    assert f.calls[-1][0] == "POST"
+    from urllib.parse import unquote
+    assert 'source.repository.full_name="ws/r"' in unquote(f.calls[0][1])
+
+
+def test_github_ssh_url_with_port_opens_pr():
+    f = Fake()
+    assert run(http=f, url="ssh://git@github.com:22/acme/web.git")[0][0] == "pr"
+    assert f.calls[-1][1] == "https://api.github.com/repos/acme/web/pulls"
+    assert "head=acme:" in f.calls[0][1]
+
+
+def test_bitbucket_ssh_url_with_port_opens_pr():
+    f = BBFake()
+    assert bb(http=f, url="ssh://git@bitbucket.org:22/ws/r")[0][0] == "pr"
+    assert f.calls[-1][1] == "https://api.bitbucket.org/2.0/repositories/ws/r/pullrequests"
+
+
+def test_dot_repo_name_opens_pr():
+    f = Fake()
+    assert run(http=f, url="https://github.com/acme/.github")[0][0] == "pr"
+    assert f.calls[-1][1] == "https://api.github.com/repos/acme/.github/pulls"
 
 
 def test_bitbucket_head_resolves_mainbranch():

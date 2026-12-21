@@ -2,14 +2,14 @@
 from __future__ import annotations
 
 import base64
-import re
 from urllib.parse import quote
 
 from .errors import Rejected
+from .hostapi import push_url
 from .githost_types import PR, RunCred
 from .vault import mask
 
-_URL = re.compile(r"^(?:https?://(?:[^@/]+@)?|ssh://(?:[^@/]+@)?|[^@/]+@)([^/:]+)[/:](.+?)(?:\.git)?/?$")
+
 
 
 class PRError(Rejected):
@@ -23,12 +23,15 @@ _NAMES = {"github": "GitHub", "bitbucket": "Bitbucket"}
 
 
 def _split(repo_url: str) -> tuple[str, str, str]:
-    m = _URL.match(repo_url.strip())
-    host = _HOSTS.get(m.group(1).lower()) if m else None
-    if not host:
+    """(host, owner, owner/name) from any accepted repo URL form, normalized by push_url so an
+    ssh:// URL with a port (ssh://git@github.com:22/acme/web) parses the same as https."""
+    url = push_url(repo_url)
+    if not url:
         raise Rejected("unsupported repo url")
-    path = m.group(2).strip("/")
-    if path.count("/") != 1:
+    rest = url[len("https://"):-len(".git")]
+    domain, path = rest.split("/", 1)
+    host = _HOSTS.get(domain)
+    if not host:
         raise Rejected("unsupported repo url")
     return host, path.split("/", 1)[0], path
 
@@ -48,8 +51,12 @@ def _call(http, method: str, url: str, cred: RunCred, body: dict | None = None):
 def _open_bitbucket(cred: RunCred, path: str, branch: str, base: str, title: str, body: str, http) -> PR:
     api = f"https://api.bitbucket.org/2.0/repositories/{path}"
     esc = branch.replace("\\", "\\\\").replace('"', '\\"')
-    q = quote(f'source.branch.name="{esc}" AND state="OPEN"', safe="")
-    found = _call(http, "GET", f"{api}/pullrequests?q={q}", cred).get("values") or []
+    repo = path.replace("\\", "\\\\").replace('"', '\\"')
+    q = quote(f'source.branch.name="{esc}" AND state="OPEN" AND source.repository.full_name="{repo}"', safe="")
+    values = _call(http, "GET", f"{api}/pullrequests?q={q}", cred).get("values") or []
+    # client-side too: a fork PR from a same-named branch must never be reused
+    found = [v for v in values
+             if (((v.get("source") or {}).get("repository") or {}).get("full_name") or "").lower() == path.lower()]
     if found:
         return PR("bitbucket", found[0]["links"]["html"]["href"], int(found[0]["id"]), True)
     if base == "HEAD":

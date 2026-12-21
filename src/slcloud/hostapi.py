@@ -85,7 +85,7 @@ def validate(host: str, token: str, email: str | None, http) -> Account:
     return Account(d.get("login", ""), d.get("name") or d.get("login", ""), [], None)
 
 
-_SEGMENT = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$")
+_SEGMENT = re.compile(r"^[A-Za-z0-9_.-]+$")  # leading dots/hyphens ok (acme/.github); "." and ".." are not
 
 
 def push_url(url: str) -> str | None:
