@@ -50,7 +50,7 @@ An agent building a web app in its sandbox has no way to show it. A reviewer has
 | Access | `runs.get_run(..., need="view")`, rechecked on every request |
 | Preview auth | a redirect handoff through the main host mints a short-lived signed token, then a host-only `slc_preview` cookie on the preview host |
 | Lifetime | live only while a sandbox container of the run is up (a turn, or Codex's running phase); waiting or ended means stopped |
-| Session cookie | `__Host-sid` on https (one-time sign-out); `sid` on http |
+| Session cookie | `__Host-sid` on https, with a silent swap of a pre-cutover `sid` (no sign-out); `sid` on http. A separate registrable preview domain is not available and a port does not isolate cookies, so the prefix is the guard; code comments say why |
 | Plugin side | `preview.py` and TUI `o` in the superlite plugin repo, then a `SUPERLITE_VERSION` bump |
 
 ## Left to the builder / plan
