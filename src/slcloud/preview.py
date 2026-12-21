@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import asyncio
 import html
+import http.cookiejar
 import re
 import time
 from collections.abc import Callable
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 import websockets
@@ -204,6 +205,41 @@ def _set_cookie_ok(value: bytes) -> bool:
     return attrs[0].partition("=")[0].strip() != COOKIE
 
 
+class _NoCookies(http.cookiejar.CookieJar):
+    """A jar that keeps nothing: the pooled client is shared by every viewer and preview port."""
+
+    def __init__(self) -> None:
+        super().__init__(http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
+
+    def set_cookie(self, cookie) -> None:  # noqa: D102 - belt and braces over the policy
+        return None
+
+
+_LOCAL = {"localhost", "127.0.0.1", "[::1]"}
+
+
+def _rewrite_location(value: bytes, upstream: str, port: int, origin: str) -> bytes:
+    """An absolute URL pointing at the upstream itself (localhost, loopback or the container on the
+    proxied port) is moved onto the public preview origin; anything else is returned unchanged."""
+    try:
+        text = value.decode("latin-1")
+        u = urlsplit(text.strip())
+        if u.scheme.lower() not in ("http", "https", "") or not u.netloc or "@" in u.netloc:
+            return value
+        host, uport = (u.hostname or "").lower(), u.port
+    except ValueError:
+        return value
+    if ":" in host:
+        host = f"[{host}]"
+    up_host = upstream.rpartition(":")[0].lower()
+    if host not in _LOCAL and host != up_host:
+        return value
+    if uport != port and not (uport is None and port == 80):
+        return value
+    rest = u.path + ("?" + u.query if u.query else "") + ("#" + u.fragment if u.fragment else "")
+    return (origin + rest).encode("latin-1")
+
+
 async def _text(send: Send, status: int, body: str, ctype: str = "text/html; charset=utf-8") -> None:
     data = body.encode()
     await send({"type": "http.response.start", "status": status, "headers": [
@@ -226,7 +262,8 @@ def make_preview_app(domain: str, key: bytes, public_url: str,
         if client is not None:
             return client
         if not own:
-            own.append(httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=None), follow_redirects=False))
+            own.append(httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=None), follow_redirects=False,
+                                         cookies=_NoCookies()))
         return own[0]
 
     async def aclose() -> None:
@@ -319,9 +356,12 @@ def make_preview_app(domain: str, key: bytes, public_url: str,
         started = False
         try:
             c = _client()
-            req = c.build_request(scope["method"], url, headers=headers,
-                                  content=body() if scope["method"] not in ("GET", "HEAD") else None)
+            # A bare Request, not c.build_request: the client's cookie jar must never be merged in.
+            req = httpx.Request(scope["method"], url, headers=headers,
+                                content=body() if scope["method"] not in ("GET", "HEAD") else None)
+            req.extensions["timeout"] = c.timeout.as_dict()
             resp = await c.send(req, stream=True)
+            origin = f"{_proto(scope, public)}://{raw_host}"
             try:
                 out_drop = HOP | _named_in_connection(resp.headers.raw)
                 out = []
@@ -329,6 +369,8 @@ def make_preview_app(domain: str, key: bytes, public_url: str,
                     n = k.decode("latin-1").lower()
                     if n in out_drop or (n == "set-cookie" and not _set_cookie_ok(v)):
                         continue
+                    if n in ("location", "content-location"):
+                        v = _rewrite_location(v, upstream, port, origin)
                     out.append((k, v))
                 await send({"type": "http.response.start", "status": resp.status_code, "headers": out})
                 started = True

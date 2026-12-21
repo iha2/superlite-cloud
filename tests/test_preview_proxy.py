@@ -485,3 +485,56 @@ def test_store_resolvers(tmp_path):
     st.exec("UPDATE members SET locked=1 WHERE id=?", (ids["chris"],))
     assert not can_view(ids["chris"], t.id)
     assert run_ref(t.id) == f"chris/{t.name}" and run_ref("t_nope") == "t_nope"
+
+
+# --- upstream cookies never pool across viewers; upstream-local redirects are rewritten ---
+
+def test_upstream_cookie_not_replayed_to_next_viewer():
+    app = build()
+    assert get(app, "/setc").headers.get_list("set-cookie") == ["b=2; Path=/"]
+    SEEN.clear()
+    get(app, "/p")
+    assert "cookie" not in SEEN["headers"]
+
+
+def test_own_client_keeps_no_cookies():
+    from slcloud import preview as pv
+    jar = pv._NoCookies()
+    c = httpx.AsyncClient(cookies=jar)
+    resp = httpx.Response(200, headers=[("set-cookie", "s=1; Path=/")],
+                          request=httpx.Request("GET", "http://localhost:3000/"))
+    c.cookies.extract_cookies(resp)
+    assert len(c.cookies.jar) == 0
+
+
+def _loc_app(location, public=PUBLIC, upstream="127.0.0.1:41234"):
+    async def redir(request):
+        return Response("", status_code=302, headers={"location": location, "content-location": location})
+    return build(upstream=Starlette(routes=[Route("/r", redir)]), public=public,
+                 resolve=lambda t, p: upstream)
+
+
+@pytest.mark.parametrize("loc", [
+    "http://localhost:3000/login?a=1#f", "http://127.0.0.1:3000/login?a=1#f",
+    "https://localhost:3000/login?a=1#f", "http://[::1]:3000/login?a=1#f",
+    "http://ctr_abc:3000/login?a=1#f",
+])
+def test_local_redirect_rewritten(loc):
+    r = get(_loc_app(loc, upstream="ctr_abc:3000"), "/r", host=HOST + ":8787")
+    assert r.status_code == 302
+    assert r.headers["location"] == f"http://{HOST}:8787/login?a=1#f"
+    assert r.headers["content-location"] == f"http://{HOST}:8787/login?a=1#f"
+
+
+def test_local_redirect_uses_public_scheme():
+    r = get(_loc_app("http://localhost:3000/x", public="https://app.example.com"), "/r")
+    assert r.headers["location"] == f"https://{HOST}/x"
+
+
+@pytest.mark.parametrize("loc", [
+    "https://example.com/login", "/login?a=1", "login", "http://localhost:4000/login",
+    "http://localhost/login", "//localhost:4000/x",
+])
+def test_other_redirects_untouched(loc):
+    r = get(_loc_app(loc), "/r")
+    assert r.headers["location"] == loc
