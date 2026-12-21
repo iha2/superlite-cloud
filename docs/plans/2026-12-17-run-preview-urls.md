@@ -16,10 +16,10 @@
 - `PROTO` = `.superlite/sandboxes/run-preview-urls/run-preview-urls`. Port its modules and tests; never import from it, never copy `proto/stubs.py` or `run.py`.
 - Test command: `uv run --extra dev --with websockets pytest -q <files>`. Web: `cd web && npx vitest run <files>` (install with `npm ci` if `node_modules` is missing).
 - Frozen: `/api/runs*`, `/api/events`, `/web/api/*` (fields only added), the `events` table shape, `Capture` kinds, `DockerRunner.argv` injection checks, `webproxy.make_proxy`. Every existing test must still pass.
-- Preview host: `<hex12>-<port>.<preview_domain>`, `hex12` = task id without `t_`, port 1..65535 without leading zeros, case-insensitive, `:port` suffix ignored. Upstream Host `localhost:<port>`, plus `x-forwarded-host` and `x-forwarded-proto`.
+- Preview host: `<hex12>-<port>.<preview_domain>`, `hex12` = task id without `t_`, port 1..65535 without leading zeros, case-insensitive, `:port` suffix ignored. Upstream Host `localhost:<port>`, plus `x-forwarded-host`, `x-forwarded-proto` (`https` when `public_url` is https) and `x-forwarded-for`.
 - `slc_preview` cookie: host-only, HttpOnly, SameSite=Lax, Path=/, Secure on https, Max-Age 43200, never sent upstream. Handoff token TTL 60 s. Key = `hmac(master_key, b"slc-preview")`. Claim `h` = bare host, lowercased, no port.
 - Stopped page 503 "Preview stopped" with a link to `<public_url>/runs/<ref>` and the hint "listen on 0.0.0.0". No view access, unknown run or unannounced port: 404 "Preview not found".
-- A preview is live only while a sandbox container of the run is up (row in `sandboxes`).
+- A preview is live only while a sandbox container of the run is up (row in `sandboxes`). The worker clears all `sandboxes` rows at worker start (stale rows from a killed worker).
 - Settings: `preview_domain` (env `SLCLOUD_PREVIEW_DOMAIN`, default `preview.<host of public_url>`), `sandbox_network` (env `SLCLOUD_SANDBOX_NETWORK`, default `""` = no flag), `sandbox_subnet` (env `SLCLOUD_SANDBOX_SUBNET`, default `""` = no refusal). Compose sets `slcloud-sandbox` and `10.89.42.0/24`.
 
 ## Task graph
@@ -87,7 +87,7 @@ e.g. load_settings({"SLCLOUD_MASTER_KEY":"k"}).preview_domain -> "preview.localh
 **Tests:** fast
 **Model:** sonnet
 **Consumes:** Settings.sandbox_network (T0)
-**Produces:** `DockerRunner(..., network: str = "")`: when set, `argv` contains `--network <network>` before the image; the existing injection checks also cover `network` (reject values outside `[A-Za-z0-9_.-]+`).
+**Produces:** `DockerRunner(..., network: str = "")`: when set, `argv` contains `--network <network>` before the image; the existing injection checks also cover `network` (reject values outside `[A-Za-z0-9][A-Za-z0-9_.-]*`).
 **Produces:** `Proc.name: str | None` = the `slcloud-<uuid12>` container name for docker processes, `None` for the process sandbox. `run()` callers get the name through a new optional `on_name: Callable[[str], None] | None = None` argument called before the container starts.
 **Review Focus:** argv shape with and without network (tests/test_sandbox.py stays green unchanged); bad network value raises; `Proc.name` matches the `--name` in argv.
 **Notes:** wiring `network=settings.sandbox_network` into where `DockerRunner` is constructed belongs to T4 (worker.py) or app.py (T5); grep the constructor call and name it in your DONE report.
@@ -99,7 +99,7 @@ e.g. load_settings({"SLCLOUD_MASTER_KEY":"k"}).preview_domain -> "preview.localh
 **Tests:** fast
 **Model:** sonnet
 **Consumes:** Settings.preview_domain (T0) · table `sandboxes` (T0)
-**Produces:** previews.parse_preview_host, previews.preview_url, previews.previews_for, previews.detect_preview, previews.sign, previews.verify, previews.preview_key, previews.bare_host: ports of PROTO `proto/hosts.py`, `proto/detect.py`, `proto/tokens.py` with the same signatures and behavior.
+**Produces:** previews.parse_preview_host, previews.preview_url, previews.previews_for, previews.detect_previews, previews.detect_preview, previews.sign, previews.verify, previews.preview_key, previews.bare_host: ports of PROTO `proto/hosts.py`, `proto/detect.py`, `proto/tokens.py` with the same signatures and behavior, except detection: `detect_previews(event) -> [(port, label)…]`, one per announce on any line of one Bash call (`detect_preview` = the first). Accepts bare `superlite-cli` and a quoted path (`bash "$…/superlite-cli"`); `$CLI` is not recognised. Port ASCII 1-65535, no leading zero. Label ends at `; & | < >` or a space plus fd digit before a redirect; cleaned (controls dropped, one quote pair stripped, 60 chars). See `previews._PATTERN`.
 **Produces:** previews.record_sandbox(store, task_id: str, container: str) -> None; previews.clear_sandbox(store, task_id: str, container: str) -> None (deletes only when the row still names that container); previews.live_container(store, task_id: str) -> str | None; previews.announced_ports(store, task_id: str) -> set[int] (from `preview` events)
 **Produces:** previews.url_template(settings) -> str
 e.g. url_template(public_url "https://cloud.example.com", preview_domain "preview.cloud.example.com") -> "https://{id}-{port}.preview.cloud.example.com/"
@@ -125,8 +125,8 @@ e.g. url_template(local defaults) -> "http://{id}-{port}.preview.localhost:8787/
 **LOC owned:** 90
 **Tests:** slow
 **Model:** sonnet
-**Consumes:** DockerRunner(..., network) and Proc.name, on_name (T1) · detect_preview, record_sandbox, clear_sandbox, url_template, preview_url (T2)
-**Produces:** worker records `record_sandbox` on container start and `clear_sandbox` on every exit path; a `tool` event that `detect_preview` matches emits `add_live_event(task, "preview", {"port","label","url"})`; sandbox env `SLCLOUD_PREVIEW_URL` = url_template with `{id}` filled; first-turn prompt line "To share a running server for testing, run `superlite-cli preview <port> [label]` after it listens on 0.0.0.0."; `DockerRunner` gets `network=settings.sandbox_network` where it is built.
+**Consumes:** DockerRunner(..., network) and Proc.name, on_name (T1) · detect_previews, record_sandbox, clear_sandbox, url_template, preview_url (T2)
+**Produces:** worker records `record_sandbox` on container start, `clear_sandbox` on every exit path, and clears all `sandboxes` rows at worker start; each announce `detect_previews` finds in a `tool` event emits its own `add_live_event(task, "preview", {"port","label","url"})`; sandbox env `SLCLOUD_PREVIEW_URL` = url_template with `{id}` filled; first-turn prompt line "To share a running server for testing, run `superlite-cli preview <port> [label]` after it listens on 0.0.0.0."; `DockerRunner` gets `network=settings.sandbox_network` where it is built.
 **Review Focus:** FAKE_CLAUDE emits a Bash tool event `superlite-cli preview 3000 web` and gets exactly one `preview` event with the URL; the row exists during the turn and is gone after, also when the turn raises; tests/test_worker.py stays green.
 
 ### T6 session cookie, server side · Complexity 3 · Est. context 23k
@@ -135,7 +135,7 @@ e.g. url_template(local defaults) -> "http://{id}-{port}.preview.localhost:8787/
 **LOC owned:** 45
 **Tests:** fast
 **Model:** sonnet
-**Produces:** webapi.common.cookie_name(public_url: str) -> str: `"__Host-sid"` when the scheme is https, else `"sid"`. Set, read and delete use it; on https an old `sid` is ignored (one sign-out on deploy). `webauth.COOKIE` stays exported.
+**Produces:** webapi.common.cookie_name(public_url: str) -> str: `"__Host-sid"` when the scheme is https, else `"sid"`. Set, read and delete use it. On https, silent swap (no sign-out): with no `__Host-sid`, a plain `sid` whose session predates the cutover is accepted and reissued as `__Host-sid`, except on requests with `Sec-Fetch-Site: same-site` or `cross-site`; a newer plain `sid` is ignored. The cutover is stamped at server start (`app.build`). (Changed in review: was one sign-out on deploy; residual 12 h login-CSRF window in SECURITY.md.) `webauth.COOKIE` stays exported.
 **Review Focus:** auth. https Set-Cookie is `__Host-sid`, Secure, Path=/, no Domain; http keeps `sid`; sign-out deletes the right one; tests/test_webauth.py and test_webapi_account.py stay green.
 
 ### T11 session cookie, web side · Complexity 2 · Est. context 20k
@@ -154,7 +154,7 @@ e.g. url_template(local defaults) -> "http://{id}-{port}.preview.localhost:8787/
 **Tests:** fast
 **Model:** sonnet
 **Consumes:** parse_preview_host, sign, preview_key, bare_host, announced_ports (T2) · cookie_name (T6)
-**Produces:** preview_auth.routes(store, settings) -> list[Route]: `GET /web/api/preview-auth?host=&to=` ports PROTO `main_routes` with `webauth.session_principal` and `runs.get_run(need="view")`; signed out -> 302 `<public_url>/signin?next=<this url>`. `GET /internal/preview-ask?domain=<host>` -> 200 when the host parses and the port is announced, else 404; refused when `x-forwarded-for` is present.
+**Produces:** preview_auth.routes(store, settings) -> list[Route]: `GET /web/api/preview-auth?host=&to=` ports PROTO `main_routes` with `webauth.session_principal` and `runs.get_run(need="view")`; signed out with `Sec-Fetch-Site` `cross-site`/`same-site` -> a `no-store` bounce page that re-navigates once from the main host (so the Strict session cookie is sent); otherwise signed out -> 302 `<public_url>/signin?next=<path?query>`. `GET /internal/preview-ask?domain=<host>` -> 200 when the host parses and the port is announced, else 404; refused when `x-forwarded-for` is present.
 **Review Focus:** auth. Port PROTO main-host tests from test_handoff.py; evil host -> 400; `to` sanitised; ask allow and deny.
 
 ### T12 front routing · Complexity 4 · Est. context 28k
@@ -174,7 +174,7 @@ e.g. url_template(local defaults) -> "http://{id}-{port}.preview.localhost:8787/
 **Tests:** fast
 **Model:** sonnet
 **Consumes:** previews_for, live_container (T2)
-**Produces:** `view_run` and bearer `GET /api/runs/{ref}` add `previews: list[{port,label,url,live}]` for access view or more; absent for `none`.
+**Produces:** `view_run` adds `previews: list[{port,label,url,live}]` for access view or more; absent for `none`. New bearer route `GET /api/runs/{ref}` (not on main; registered last so the specific `/api/runs/{ref}/…` routes match first) returns `view_run` with `previews`.
 e.g. one `preview` event (3000, "web") plus a `sandboxes` row -> [{"port":3000,"label":"web","url":"http://<hex>-3000.preview.localhost:8787/","live":True}]
 **Review Focus:** field only added; live flips with the row; tests/test_runviews.py and test_api_runs_pane.py stay green.
 
@@ -206,7 +206,7 @@ e.g. one `preview` event (3000, "web") plus a `sandboxes` row -> [{"port":3000,"
 **Tests:** fast
 **Model:** sonnet
 **Consumes:** Settings.sandbox_network (T0)
-**Produces:** both compose files define network `slcloud-sandbox` (subnet `10.89.42.0/24`), attach `server`, pass `SLCLOUD_SANDBOX_NETWORK`, `SLCLOUD_SANDBOX_SUBNET`, `SLCLOUD_PREVIEW_DOMAIN` to server and worker. Caddyfile: global `on_demand_tls { ask http://server:8787/internal/preview-ask }`, site `*.preview.{$SLCLOUD_DOMAIN}` with `tls { on_demand }` -> `reverse_proxy server:8787`.
+**Produces:** both compose files define network `slcloud-sandbox` (subnet `10.89.42.0/24`), attach `server`, pass `SLCLOUD_SANDBOX_NETWORK`, `SLCLOUD_SANDBOX_SUBNET`, `SLCLOUD_PREVIEW_DOMAIN` to server and worker, and `SLCLOUD_PREVIEW_DOMAIN` to caddy (default `preview.${SLCLOUD_DOMAIN}`). Caddyfile: global `on_demand_tls { ask http://server:8787/internal/preview-ask }`, site `*.{$SLCLOUD_PREVIEW_DOMAIN}` with `tls { on_demand }` -> `reverse_proxy server:8787`. Dockerfile.worker installs a `/usr/local/bin/superlite-cli` PATH shim to `/opt/superlite`, so agents run the bare command.
 **Review Focus:** yaml parses; Caddyfile has the site and `ask`; tests/test_deploy.py stays green.
 
 ### T14 docs · Complexity 2 · Est. context 20k
@@ -216,7 +216,7 @@ e.g. one `preview` event (3000, "web") plus a `sandboxes` row -> [{"port":3000,"
 **Tests:** fast
 **Model:** sonnet
 **Consumes:** compose network slcloud-sandbox (T9)
-**Produces:** README: wildcard DNS, optional wildcard cert (DNS-provider Caddy build), separate registrable preview domain for production, local `*.preview.localhost`, the env vars. SECURITY.md: network, subnet refusal, cookie scoping, `__Host-sid`.
+**Produces:** README: wildcard DNS, optional wildcard cert (DNS-provider Caddy build), separate registrable preview domain for production, local `*.preview.localhost`, the env vars. SECURITY.md: network, subnet refusal (a sandbox reaching the public URL is an anonymous client; sandboxes can reach each other's ports), cookie scoping, `__Host-sid` and its swap window.
 **Review Focus:** tests/test_docs.py stays green.
 
 ### T15 web run JSON passes settings (fix F-T7-1) · Complexity 1 · Est. context 15k

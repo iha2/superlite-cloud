@@ -13,7 +13,7 @@ from slcloud.store import Store
 
 COOKIE = "sid"
 MAX_AGE = 12 * 3600
-CUTOVER_KEY = "host_cookie_cutover"  # meta key: epoch seconds of the first https cookie read after deploy
+CUTOVER_KEY = "host_cookie_cutover"  # meta key: epoch seconds of server start after deploy (app.build)
 
 
 def cookie_name(public_url: str) -> str:
@@ -35,7 +35,7 @@ def request_sid(store: Store, settings: Settings, request: Request,
 
     Migration (https only), so the rename does not sign everyone out: with no `__Host-sid`, a plain `sid` is
     still accepted when its session was created before the cutover (created = expires - MAX_AGE), and the
-    caller re-issues it as `__Host-sid`. The cutover is stamped on the first https cookie read after deploy.
+    caller re-issues it as `__Host-sid`. The cutover is stamped at server start (app.build).
     That is safe because no preview subdomain existed before it, so no plain `sid` from then on can have been
     planted by one; a plain `sid` for a newer session is ignored.
     A pre-cutover `sid` can still be planted, though: a preview page can set the attacker's own old session

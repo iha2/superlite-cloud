@@ -21,7 +21,7 @@ An agent building a web app in its sandbox has no way to show it. A reviewer has
 
 ## Constraints
 
-- The sandbox still cannot use the server. A request that reaches the server from the sandbox network is refused, whatever its Host.
+- The sandbox still cannot use the server directly. A request that reaches the server from the sandbox subnet is refused, whatever its Host. A sandbox reaching the public URL through the host is an anonymous client (no session, no `slc_preview`, no token). Sandboxes can reach each other's ports on the shared network (see SECURITY.md).
 - The proxy only dials the recorded container of that run, on the announced port. It never dials a host taken from the request.
 - The main session cookie is never sent to, read by or plantable from preview hosts (`__Host-sid` on https). Preview auth is a separate host-only cookie that is stripped before proxying.
 - Existing bearer, cookie and SSE APIs keep their shapes. Fields are only added.
@@ -35,7 +35,7 @@ An agent building a web app in its sandbox has no way to show it. A reviewer has
 4. After the sandbox exits (turn ends, run waiting or finished), the URL returns the "Preview stopped" page (HTTP 503) with a link to the run.
 5. The web run page lists the run's previews, each marked live or stopped. In the runs TUI, `o` on a run with a preview opens it.
 6. From inside a sandbox, `curl http://server:8787/` and requests to the server's IP on the sandbox network are refused.
-7. Locally, `http://<run>-3000.preview.localhost:8787` works without Caddy. With the https profile, Caddy serves `*.preview.<SLCLOUD_DOMAIN>` over TLS.
+7. Locally, `http://<run>-3000.preview.localhost:8787` works without Caddy. With the https profile, Caddy serves `*.<SLCLOUD_PREVIEW_DOMAIN>` (default `preview.<SLCLOUD_DOMAIN>`) over TLS.
 8. All existing tests pass.
 
 ## Decided
@@ -50,7 +50,7 @@ An agent building a web app in its sandbox has no way to show it. A reviewer has
 | Access | `runs.get_run(..., need="view")`, rechecked on every request |
 | Preview auth | a redirect handoff through the main host mints a short-lived signed token, then a host-only `slc_preview` cookie on the preview host |
 | Lifetime | live only while a sandbox container of the run is up (a turn, or Codex's running phase); waiting or ended means stopped |
-| Session cookie | `__Host-sid` on https, with a silent swap of a pre-cutover `sid` (no sign-out); `sid` on http. A separate registrable preview domain is not available and a port does not isolate cookies, so the prefix is the guard; code comments say why |
+| Session cookie | `__Host-sid` on https; `sid` on http. Silent swap, no sign-out: with no `__Host-sid`, a plain `sid` whose session predates the cutover is accepted and reissued as `__Host-sid`; a newer plain `sid` is ignored. The cutover is stamped at server start (`app.build`). The swap is skipped on requests with `Sec-Fetch-Site: same-site` or `cross-site`. Residual: a 12 h login-CSRF window (a planted pre-deploy `sid` swapped in on an ordinary visit), documented in SECURITY.md. A separate registrable preview domain is not available and a port does not isolate cookies, so the prefix is the guard; code comments say why |
 | Plugin side | `preview.py` and TUI `o` in the superlite plugin repo, then a `SUPERLITE_VERSION` bump |
 
 ## Left to the builder / plan
@@ -73,7 +73,12 @@ sequenceDiagram
   W->>S: (SQLite) sandbox container name for run
   B->>S: GET https://<id>-3000.preview.<domain>/
   S-->>B: 302 main host /preview-auth (no slc_preview)
-  B->>S: main host, sid cookie -> view check -> token
+  alt signed out, Sec-Fetch-Site cross-site / same-site
+    S-->>B: no-store bounce page, re-navigates once from the main host (Strict cookie now sent)
+  else signed out otherwise
+    S-->>B: 302 <public_url>/signin?next=<path?query>
+  end
+  B->>S: main host, session cookie -> view check -> token
   S-->>B: 302 preview host /__slcloud/auth?t=… -> Set-Cookie slc_preview
   B->>S: GET / (slc_preview)
   S->>A: proxy http/ws to <container>:3000 on slcloud-sandbox

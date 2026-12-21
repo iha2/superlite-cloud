@@ -16,11 +16,11 @@ Some agents start something viewable in their sandbox, such as a dev server or t
 - **Bearer and web APIs:** run JSON gains `previews: [{port, label, url, live}]`.
 - **Web run page:** a preview list in the run header and a feed line for `preview` events, built from Astryx components.
 - **Agent knows about it:**
-  - The cloud run prompt gets one line when previews are enabled: listen on 0.0.0.0, announce each port with `superlite-cli preview <port> <label>`.
+  - The first-turn cloud run prompt always gets one hint line (no enable switch): listen on 0.0.0.0, announce each port with `superlite-cli preview <port> [label]`.
   - The plugin skill docs carry the same note.
-  - Outside a cloud run (`SLCLOUD_PREVIEW_URL` unset), the command prints "previews are only available on superlite-cloud runs" and exits 0.
-- **Runs TUI (plugin):** `o` opens the newest live preview when there is one, else the run page. The hint shows which.
-- **Deploy:** a compose `slcloud-sandbox` network with a fixed subnet. The server and the sandboxes join it; the server refuses clients from that subnet. Caddy gets a `*.preview.{$SLCLOUD_DOMAIN}` site with on-demand TLS gated by an `ask` endpoint. The README documents `SLCLOUD_PREVIEW_DOMAIN`, the network and the agent rule "listen on 0.0.0.0".
+  - Outside a cloud run (`SLCLOUD_PREVIEW_URL` unset), the command prints the localhost URL (`preview: <label> http://localhost:<port>/`) and exits 0.
+- **Runs TUI (plugin):** `o` opens the newest preview (a stopped one shows the server's "Preview stopped" page), else shows the hint "no preview for this run". It never opens the run page.
+- **Deploy:** a compose `slcloud-sandbox` network with a fixed subnet. The server and the sandboxes join it; the server refuses clients from that subnet. Caddy gets a `*.{$SLCLOUD_PREVIEW_DOMAIN}` site with on-demand TLS gated by an `ask` endpoint; compose passes `SLCLOUD_PREVIEW_DOMAIN` to caddy, default `preview.${SLCLOUD_DOMAIN}`. Dockerfile.worker installs a `/usr/local/bin/superlite-cli` PATH shim to `/opt/superlite`, so agents run the bare command. The README documents `SLCLOUD_PREVIEW_DOMAIN`, the network and the agent rule "listen on 0.0.0.0".
 
 ## Acceptance checks
 
@@ -50,7 +50,7 @@ Some agents start something viewable in their sandbox, such as a dev server or t
 | Auth handoff | new route on the main host (webapi), src/slcloud/webauth.py `session_principal`, runs.py `get_run(need="view")` | signed token from `master_key`, TTL 60 s, bound to host and member; cookie `slc_preview`, host-only, HttpOnly, Secure on https, SameSite=Lax |
 | Run JSON | api.py:130 (run url), runviews.py, webapi/runs.py | add `previews` |
 | Web | web/lib/sse.ts `KINDS` (:10-14), web/lib/types.ts `RunEvent`/`RunSummary`, web/components/RunFeed.tsx switch (:10), RunView.tsx (:166, :349) | `preview` kind, feed line, header list |
-| Deploy | compose.yaml, compose.podman.yaml, Caddyfile, README.md:208, Dockerfile.worker | network, Caddy site plus `ask`, env, `SUPERLITE_VERSION` bump after the plugin ships |
+| Deploy | compose.yaml, compose.podman.yaml, Caddyfile, README.md:208, Dockerfile.worker | network, Caddy site plus `ask`, env, `superlite-cli` PATH shim, `SUPERLITE_VERSION` bump after the plugin ships |
 | Plugin (other repo) | `$P/skills/swarm/scripts/preview.py` (new), runs_app.py `_browser` (:310), `event()` (:137), cloud_client.py | CLI command; TUI `o` |
 
 **Frozen interfaces:** `/api/runs*`, `/api/events`, `/web/api/*` (fields only added), the `events` table shape, `Capture` kinds, `DockerRunner.argv` injection checks, the `sid` cookie semantics (apart from any hardening chosen in Decisions), `webproxy.make_proxy`.
@@ -63,11 +63,11 @@ Some agents start something viewable in their sandbox, such as a dev server or t
 
 - Decided: a preview is live only while a sandbox container of the run is up. For Claude, Gemini and Cursor that means during a turn; for Codex, the whole running phase. While a run waits or after it ends, the URL shows "Preview stopped". A long-lived container per run is a possible follow-up.
 - Decided: both repos are in this flow. The cloud side is built here. The plugin side (`preview.py`, TUI `o`, a status hint) goes in a worktree cut from main of `/mnt/c/Users/CWogu/source/repos/superlite`. After that, `SUPERLITE_VERSION` in Dockerfile.worker is bumped to the plugin release, which the human tags.
-- Decided: on https the session cookie becomes `__Host-sid`, which a subdomain cannot plant. No forced sign-out: on https a plain `sid` whose session predates the cutover is swapped for `__Host-sid` once; after that a plain `sid` is ignored (2026-12-20, after the human ruled out a second domain and a separate port). Code comments record the reason. http and localhost keep `sid`. The Next middleware cookie check accepts both names.
+- Decided: on https the session cookie becomes `__Host-sid`, which a subdomain cannot plant. No forced sign-out: on https, with no `__Host-sid`, a plain `sid` whose session predates the cutover is accepted and reissued as `__Host-sid`; a newer plain `sid` is ignored. The cutover is stamped at server start (`app.build`). The swap is skipped on requests with `Sec-Fetch-Site: same-site` or `cross-site`; the residual 12 h login-CSRF window is documented in SECURITY.md (the human ruled out a second domain and a separate port). Code comments record the reason. http and localhost keep `sid`. The Next middleware cookie check accepts both names.
 - Decided: affected tests only at finish, not the full suite.
-- Ruling: the worker detects the preview from the agent's `tool` event command (`superlite-cli preview <port> [label]`), not from a file channel. It works for every driver that reports Bash commands, and the plugin command only prints the URL. The env var `SLCLOUD_PREVIEW_URL` (a template with `{port}`) is passed into the sandbox for it.
-- Ruling: TLS is Caddy on-demand TLS for `*.preview.{$SLCLOUD_DOMAIN}`, with `ask` pointing at the server, which allows only hosts of announced previews. It works with the stock Caddy image. A true wildcard certificate needs a DNS-provider build, which is documented as optional.
-- Ruling: one shared `slcloud-sandbox` network. Sandboxes can already reach each other on the default bridge today, so this is no regression. The server refuses clients from that subnet on every scope.
+- Ruling: the worker detects the preview from the agent's `tool` event command, not from a file channel. `previews.detect_previews(event) -> [(port, label)…]` finds every announce on any line of one Bash call, and the worker emits one `preview` event each. It accepts bare `superlite-cli` and a quoted path (`bash "$…/superlite-cli"`); `$CLI` is not recognised. Port: ASCII digits 1-65535, no leading zero. The label ends at `; & | < >` or a space plus fd digit before a redirect, then is cleaned (controls dropped, one quote pair stripped, 60 chars). See `previews._PATTERN`. It works for every driver that reports Bash commands, and the plugin command only prints the URL. The env var `SLCLOUD_PREVIEW_URL` (a template with `{port}`) is passed into the sandbox for it.
+- Ruling: TLS is Caddy on-demand TLS for `*.{$SLCLOUD_PREVIEW_DOMAIN}`, with `ask` pointing at the server, which allows only hosts of announced previews. It works with the stock Caddy image. A true wildcard certificate needs a DNS-provider build, which is documented as optional.
+- Ruling: one shared `slcloud-sandbox` network. Sandboxes can reach each other's ports on it, as they already could on the default bridge, so this is no regression. The server refuses clients from that subnet on every scope; a sandbox reaching the public URL through the host is an anonymous client.
 - Ruling: only announced ports are proxied. The upstream Host is `localhost:<port>` so Vite's host check passes. The stopped page suggests "listen on 0.0.0.0".
 - Prototype decides: the look of the feed line, the header preview list and the stopped page.
 
