@@ -501,6 +501,10 @@ def git_identity(deps: Deps, task, token_dir: str | None = None):
                              token_path, hostapi.push_url(task.repo) if cred is not None else None)
     if cred is not None:
         env.update({k: _GIT_ENV[k] for k in ("GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL")})
+        try:  # pin the author too, so an inherited GIT_AUTHOR_* can't override user.name/email
+            env.update(gitops.author_env(name or handle, _commit_email(cred, email)))
+        except Rejected:  # an odd profile name keeps the user.name/user.email config only
+            pass
     return cred, env, host
 
 

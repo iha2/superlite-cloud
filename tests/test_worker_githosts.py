@@ -553,3 +553,10 @@ def test_agent_commit_in_sandbox_has_factory_committer(gh):
                          capture_output=True, text=True, check=True).stdout
     line = [ln for ln in out.splitlines() if ln.startswith("agent commit|")][0]
     assert line == "agent commit|Octo Cat <chris@example.com>|superlite <superlite@localhost>"
+
+
+def test_agent_commit_author_ignores_inherited_git_author_env(gh, monkeypatch):
+    # CI and some hosts export GIT_AUTHOR_*; the connected sandbox pins the member as author.
+    monkeypatch.setenv("GIT_AUTHOR_NAME", "ci")
+    monkeypatch.setenv("GIT_AUTHOR_EMAIL", "ci@example.com")
+    test_agent_commit_in_sandbox_has_factory_committer(gh)
