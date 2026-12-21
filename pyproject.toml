@@ -33,4 +33,5 @@ packages = ["src/slcloud"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["src"]
 markers = ["slow: excluded from the fast run (-m 'not slow')"]
