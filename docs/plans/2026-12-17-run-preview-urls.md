@@ -58,6 +58,8 @@ flowchart LR
   T4 --> T10
   T7 --> T10
   T9 --> T14
+  T7 --> T15
+  T15 --> T10
 ```
 
 ## Section: foundation
@@ -214,6 +216,16 @@ e.g. one `preview` event (3000, "web") plus a `sandboxes` row -> [{"port":3000,"
 **Consumes:** compose network slcloud-sandbox (T9)
 **Produces:** README: wildcard DNS, optional wildcard cert (DNS-provider Caddy build), separate registrable preview domain for production, local `*.preview.localhost`, the env vars. SECURITY.md: network, subnet refusal, cookie scoping, `__Host-sid`.
 **Review Focus:** tests/test_docs.py stays green.
+
+### T15 web run JSON passes settings (fix F-T7-1) · Complexity 1 · Est. context 15k
+**Owns:** src/slcloud/webapi/runs.py, src/slcloud/webapi/operator_routes.py, tests/regression/test_f_t7_1_web_previews.py
+**Components:** 1
+**LOC owned:** 30
+**Tests:** fast
+**Model:** sonnet
+**Consumes:** view_run (T7)
+**Produces:** the web run JSON (`run_get`, operator run view) includes `previews` by passing `settings` to `view_run`.
+**Review Focus:** regression test; tests/test_webapi_runs.py stays green.
 
 ## Section: seam
 
