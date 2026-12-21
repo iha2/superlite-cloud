@@ -262,7 +262,10 @@ _PREVIEW_HINT = ("\n\nTo share a running server for testing, run `superlite-cli 
                  "after it listens on 0.0.0.0.")
 
 
-def _announce(task, deps: Deps, ev: dict) -> None:
+def _announce(task, deps: Deps, ev: dict, secrets: list[str] = ()) -> None:
+    """Emit a preview event per announce; detection reads the command masked as Capture stores it."""
+    if isinstance(ev, dict) and isinstance(ev.get("target"), str):
+        ev = {**ev, "target": redact(mask(ev["target"], list(secrets)))}
     found = previews.detect_previews(ev)
     if not found:
         return
@@ -538,7 +541,7 @@ def _run_task(task, deps: Deps, run_dir: str, box: dict | None = None):
                     end = _turn_end(ev) or end
                     if _turn_end(ev) is None:
                         cap.feed(ev)
-                        _announce(task, deps, ev)
+                        _announce(task, deps, ev, secrets)
                 if end or cancel.is_set():
                     break
         finally:

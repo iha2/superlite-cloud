@@ -136,3 +136,18 @@ def test_one_bash_call_announces_two_ports(env):
                                    "target": "superlite-cli preview 3000; superlite-cli preview 4000 api"})
     evs = [e["data"] for e in env.deps.engine.events(t.id) if e["kind"] == "preview"]
     assert [(d["port"], d["label"]) for d in evs] == [(3000, ""), (4000, "api")]
+
+
+def test_announce_label_masks_secrets(env):
+    env.deps.settings.preview_domain = "preview.localhost"
+    env.deps.settings.public_url = "http://main.localhost:8787"
+    secret = "provider-key-0123456789abcdef"
+    t = submit(env, "go")
+    worker._announce(t, env.deps, {"kind": "tool", "tool": "Bash",
+                                   "target": f"superlite-cli preview 3000 {secret}"}, [secret])
+    worker._announce(t, env.deps, {"kind": "tool", "tool": "Bash",
+                                   "target": "superlite-cli preview 4000 sk-" + "a" * 40}, [])
+    evs = [e["data"] for e in env.deps.engine.events(t.id) if e["kind"] == "preview"]
+    assert [d["port"] for d in evs] == [3000, 4000]
+    for d in evs:
+        assert secret[:8] not in json.dumps(d) and "sk-aaaaaaaa" not in json.dumps(d)

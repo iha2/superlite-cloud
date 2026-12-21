@@ -267,3 +267,45 @@ def test_every_driver_shell_tool_is_detected(tool):
 def test_non_shell_tools_are_not_detected():
     for tool in ("Read", "editToolCall", "edit", "fetch"):
         assert previews.detect_preview({"kind": "tool", "tool": tool, "target": "superlite-cli preview 3000"}) is None
+
+
+@pytest.mark.parametrize("cmd", [
+    "echo superlite-cli preview 3000 web",
+    "printf '%s' superlite-cli preview 3000 web",
+    "# superlite-cli preview 3000 web",
+    "npm run dev  # then superlite-cli preview 3000 web",
+    "true # a; superlite-cli preview 3000 web",
+    "grep superlite-cli preview 3000 README.md",
+    "grep -rn 'superlite-cli preview 3000' .",
+    'echo "a; superlite-cli preview 3000 web"',
+    "cat notes.txt | grep superlite-cli preview 3000",
+])
+def test_mentions_outside_command_position_are_not_detected(cmd):
+    assert previews.detect_previews(_bash(cmd)) == []
+
+
+@pytest.mark.parametrize("cmd, want", [
+    ("bash -lc 'superlite-cli preview 3000 web'", (3000, "web")),
+    ('bash -c "superlite-cli preview 3000 web"', (3000, "web")),
+    ("/bin/bash -lc 'cd app && superlite-cli preview 4000'", (4000, "")),
+    ('sh -c "superlite-cli preview 3000 \\"Admin UI\\""', (3000, "Admin UI")),
+    ("(cd app && superlite-cli preview 3000 web)", (3000, "web")),
+    ("url=$(superlite-cli preview 3000 web)", (3000, "web")),
+    ("url=`superlite-cli preview 3000 web`", (3000, "web")),
+    ("{ superlite-cli preview 3000 web; }", (3000, "web")),
+    ("FOO=1 BAR=x superlite-cli preview 3000 web", (3000, "web")),
+    ("env FOO=1 superlite-cli preview 3000 web", (3000, "web")),
+    ("exec superlite-cli preview 3000 web", (3000, "web")),
+    ("echo start || superlite-cli preview 3000 web", (3000, "web")),
+    ("npm run dev | tee log & superlite-cli preview 3000 web", (3000, "web")),
+    ("if true; then superlite-cli preview 3000 web; fi", (3000, "web")),
+    ("superlite-cli preview 3000 web # share it", (3000, "web")),
+    ("/usr/local/bin/superlite-cli preview 3000", (3000, "")),
+])
+def test_command_positions_are_detected(cmd, want):
+    assert previews.detect_preview(_bash(cmd)) == want
+
+
+def test_double_quoted_text_is_not_a_command():
+    assert previews.detect_previews(_bash('echo "(x) superlite-cli preview 3000"')) == []
+    assert previews.detect_preview(_bash('echo "url: $(superlite-cli preview 3000 web)"')) == (3000, "web")

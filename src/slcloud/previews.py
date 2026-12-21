@@ -83,15 +83,110 @@ def url_template(settings) -> str:
 
 # --- detection -----------------------------------------------------------
 
-# Matches `superlite-cli preview <port> [label]` and the plugin's quoted-path form
-# `bash "$SUPERLITE/.../superlite-cli" preview <port> [label]`, on any line. A CLI path held
-# in a variable (`bash "$CLI" preview 3000`) is not recognised. The label ends at a shell separator
-# or a redirect, including a file-descriptor digit after a space (`dashboard 2>&1` -> "dashboard",
-# `v2>log` -> "v2"). The end is a lookahead, so `a;b` leaves `;` for the next announce.
+# An announce is `superlite-cli preview <port> [label]` (bare, any path ending in superlite-cli, or the
+# plugin's quoted-path form `bash "$SUPERLITE/.../superlite-cli" preview`) at a command position:
+# `_commands` splits the call into simple commands at unquoted `; & | && || ( ) $( ` { }` and newlines,
+# drops unquoted `#` comments, and looks inside `bash|sh|zsh -c '...'` (Codex wraps commands so).
+# `_PATTERN` then needs the CLI first in a command, after only `VAR=val` assignments, `env`/`exec`/
+# `command`/`nohup`, shell keywords (`then`, `do`...) or `bash`/`sh`. So `echo superlite-cli preview 3000`,
+# `grep ... superlite-cli preview` and comments never match. A CLI path held in a variable
+# (`bash "$CLI" preview 3000`) is not recognised. The label ends at a redirect, including a fd digit after
+# a space (`dashboard 2>&1` -> "dashboard", `v2>log` -> "v2"), or at the end of the command.
 _PATTERN = re.compile(
-    r"(?:^|[\s;&|/])superlite-cli[\"']?\s+preview\s+([1-9][0-9]{0,4})(?![0-9])(?:\s+(.*?))??\s*(?=$|[;&|<>]|\s[0-9]+[<>])",
-    re.M,
+    r"^\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S*|env|exec|command|nohup|then|do|else|elif|if|while|until|!)\s+)*"
+    r"(?:(?:\S*/)?(?:bash|sh|zsh)\s+)?[\"']?(?:[^\s\"';&|]*/)?superlite-cli[\"']?"
+    r"\s+preview\s+([1-9][0-9]{0,4})(?![0-9])(?:\s+(.*?))??\s*(?=$|[<>]|\s[0-9]+[<>])",
+    re.S,
 )
+_WRAP = re.compile(r"^\s*(?:\S*/)?(?:bash|sh|zsh|dash)\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*c[A-Za-z]*\s+$")
+
+
+def _commands(text: str) -> list[str]:
+    """The simple commands of a shell line, in order, with comments dropped and `sh -c` bodies opened."""
+    out: list[str] = []
+    buf: list[str] = []
+
+    def flush():
+        seg = "".join(buf).strip()
+        if seg:
+            out.append(seg)
+        buf.clear()
+
+    i, n, dq, depth = 0, len(text), False, 0
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            buf.append(text[i:i + 2])
+            i += 2
+            continue
+        if dq:
+            if ch == '"':
+                dq = False
+                buf.append(ch)
+            elif text.startswith("$(", i) or (ch == ")" and depth):
+                depth += 1 if ch == "$" else -1
+                flush()  # command substitution runs even inside double quotes
+                i += 2 if ch == "$" else 1
+                continue
+            elif ch == "`":
+                flush()
+                i += 1
+                continue
+            else:
+                buf.append(ch)
+            i += 1
+            continue
+        if ch in "'\"":
+            close = text.find("'", i + 1) if ch == "'" else _dq_end(text, i + 1)
+            if close < 0:
+                close = n
+            if _WRAP.match("".join(buf)):
+                body = text[i + 1:close]
+                if ch == '"':
+                    body = re.sub(r'\\(["\\$`])', r"\1", body)
+                buf.clear()
+                out.extend(_commands(body))
+                i = close + 1
+                continue
+            if ch == "'":
+                buf.append(text[i:close + 1])
+                i = close + 1
+                continue
+            dq = True
+            buf.append(ch)
+            i += 1
+            continue
+        at_word = not buf or buf[-1][-1:].isspace()
+        if ch == "#" and at_word:
+            nl = text.find("\n", i)
+            i = n if nl < 0 else nl
+            continue
+        if ch == "&" and buf and buf[-1][-1:] in "<>":
+            buf.append(ch)  # >&, <& are redirects, not separators
+        elif ch == "$" and text.startswith("$(", i):
+            flush()
+            i += 2
+            continue
+        elif ch in ";&|()`\n" or (ch in "{}" and at_word and (i + 1 >= n or text[i + 1].isspace() or ch == "}")):
+            flush()
+        else:
+            buf.append(ch)
+        i += 1
+    flush()
+    return out
+
+
+def _dq_end(text: str, i: int) -> int:
+    while i < len(text):
+        if text[i] == "\\":
+            i += 2
+            continue
+        if text[i] == '"':
+            return i
+        i += 1
+    return -1
+
+
 # Shell tool names by driver: Claude/Codex "Bash", Cursor its tool_call key, Gemini its ACP kind.
 _BASH_TOOLS = {"bash", "shell", "run_shell_command", "command_execution", "shelltoolcall", "execute"}
 _LABEL_MAX = 60
@@ -117,10 +212,10 @@ def detect_previews(event: dict) -> list[tuple[int, str]]:
     if not isinstance(target, str):
         return []
     found = []
-    for match in _PATTERN.finditer(target):
-        port = int(match.group(1))
-        if 1 <= port <= 65535:
-            found.append((port, _clean_label(match.group(2))))
+    for cmd in _commands(target):
+        match = _PATTERN.match(cmd)
+        if match and 1 <= int(match.group(1)) <= 65535:
+            found.append((int(match.group(1)), _clean_label(match.group(2))))
     return found
 
 
