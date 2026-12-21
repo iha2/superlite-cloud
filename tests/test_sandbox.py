@@ -302,3 +302,23 @@ def test_process_home_is_not_the_checkout(tmp_path):
     p = ProcessRunner().start(Job("x", ["sh", "-c", "echo $HOME"], {}, str(wd)))
     assert next(p.lines()) == home
     p.wait()
+
+
+def test_running_names(monkeypatch):
+    monkeypatch.delenv("SLCLOUD_DOCKER_BIN", raising=False)
+    calls = []
+
+    def fake(argv, **kw):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "slcloud-a\nslcloud-b\n", "")
+
+    assert DockerRunner(run=fake).running_names() == {"slcloud-a", "slcloud-b"}
+    assert calls[0][:2] == ["docker", "ps"]
+
+
+def test_running_names_raises_when_runtime_fails():
+    def fake(argv, **kw):
+        return subprocess.CompletedProcess(argv, 1, "", "Cannot connect to the Docker daemon")
+
+    with pytest.raises(RuntimeError):
+        DockerRunner(run=fake).running_names()

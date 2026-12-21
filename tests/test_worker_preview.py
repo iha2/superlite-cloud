@@ -114,11 +114,52 @@ def test_accepts_on_name_tracks_current_start_not_type():
     assert worker._accepts_on_name(r) is False
 
 
-def test_worker_start_clears_stale_sandbox_rows(env):
+class Probe:
+    """A runner that reports which containers are running, as DockerRunner.running_names does."""
+    def __init__(self, inner, names=(), error=None):
+        self.inner, self.names, self.error = inner, set(names), error
+
+    def workdir_for(self, d):
+        return self.inner.workdir_for(d)
+
+    def start(self, job, on_name=None):
+        return self.inner.start(job)
+
+    def running_names(self):
+        if self.error:
+            raise self.error
+        return set(self.names)
+
+
+def test_worker_start_clears_dead_sandbox_rows(env):
     previews.record_sandbox(env.store, "t_stale", "slcloud-dead")
+    env.deps.runner = Probe(env.deps.runner)
     worker.loop_once(env.deps)
-    assert env.store.query("SELECT * FROM sandboxes") == []
     assert previews.live_container(env.store, "t_stale") is None
+
+
+def test_second_worker_start_keeps_running_sandbox_rows(env):
+    previews.record_sandbox(env.store, "t_other", "slcloud-live")
+    previews.record_sandbox(env.store, "t_stale", "slcloud-dead")
+    env.deps.runner = Probe(env.deps.runner, names={"slcloud-live"})
+    worker.loop_once(env.deps)
+    assert previews.live_container(env.store, "t_other") == "slcloud-live"
+    assert previews.live_container(env.store, "t_stale") is None
+
+
+def test_worker_start_clears_nothing_when_runtime_unreachable(env):
+    previews.record_sandbox(env.store, "t_a", "slcloud-a")
+    env.deps.runner = Probe(env.deps.runner, error=RuntimeError("daemon down"))
+    worker.loop_once(env.deps)
+    assert env.deps.started
+    assert previews.live_container(env.store, "t_a") == "slcloud-a"
+
+
+def test_worker_start_clears_nothing_without_a_probe(env):
+    previews.record_sandbox(env.store, "t_a", "slcloud-a")
+    env.deps.runner = Plain(env.deps.runner)
+    worker.loop_once(env.deps)
+    assert previews.live_container(env.store, "t_a") == "slcloud-a"
 
 
 def test_stale_rows_cleared_only_once_per_worker(env):

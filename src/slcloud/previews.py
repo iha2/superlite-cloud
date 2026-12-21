@@ -86,7 +86,8 @@ def url_template(settings) -> str:
 # An announce is `superlite-cli preview <port> [label]` (bare, any path ending in superlite-cli, or the
 # plugin's quoted-path form `bash "$SUPERLITE/.../superlite-cli" preview`) at a command position:
 # `_commands` splits the call into simple commands at unquoted `; & | && || ( ) $( ` { }` and newlines,
-# drops unquoted `#` comments, and looks inside `bash|sh|zsh -c '...'` (Codex wraps commands so).
+# drops unquoted `#` comments, skips heredoc bodies (`<<`, `<<-`, quoted or not; not `<<<`) through their
+# delimiter line, and looks inside `bash|sh|zsh -c '...'` (Codex wraps commands so).
 # `_PATTERN` then needs the CLI first in a command, after only `VAR=val` assignments, `env`/`exec`/
 # `command`/`nohup`, shell keywords (`then`, `do`...) or `bash`/`sh`. So `echo superlite-cli preview 3000`,
 # `grep ... superlite-cli preview` and comments never match. A CLI path held in a variable
@@ -113,8 +114,14 @@ def _commands(text: str) -> list[str]:
         buf.clear()
 
     i, n, dq, depth = 0, len(text), False, 0
+    heredocs: list[tuple[str, bool]] = []  # (delimiter, strip tabs) whose bodies start at the next newline
     while i < n:
         ch = text[i]
+        if ch == "\n" and heredocs and not dq:
+            flush()
+            i = _skip_heredocs(text, i + 1, heredocs)
+            heredocs.clear()
+            continue
         if ch == "\\" and i + 1 < n:
             buf.append(text[i:i + 2])
             i += 2
@@ -161,6 +168,17 @@ def _commands(text: str) -> list[str]:
             nl = text.find("\n", i)
             i = n if nl < 0 else nl
             continue
+        if text.startswith("<<<", i):
+            buf.append("<<<")  # a herestring, not a heredoc
+            i += 3
+            continue
+        if text.startswith("<<", i):
+            end, delim, strip = _heredoc_op(text, i)
+            if delim:
+                heredocs.append((delim, strip))
+                buf.append(text[i:end])  # stays in the command, so a label still ends at `<`
+                i = end
+                continue
         if ch == "&" and buf and buf[-1][-1:] in "<>":
             buf.append(ch)  # >&, <& are redirects, not separators
         elif ch == "$" and text.startswith("$(", i):
@@ -174,6 +192,44 @@ def _commands(text: str) -> list[str]:
         i += 1
     flush()
     return out
+
+
+def _heredoc_op(text: str, i: int) -> tuple[int, str, bool]:
+    """Parse `<<[-] word` at i: (end index, delimiter with quotes removed or "" if none, strip tabs)."""
+    j = i + 2
+    strip = j < len(text) and text[j] == "-"
+    j += strip
+    while j < len(text) and text[j] in " \t":
+        j += 1
+    word: list[str] = []
+    while j < len(text) and not text[j].isspace() and text[j] not in ";&|()<>":
+        ch = text[j]
+        if ch in "'\"":
+            close = text.find(ch, j + 1)
+            if close < 0:
+                close = len(text)
+            word.append(text[j + 1:close])
+            j = close + 1
+        elif ch == "\\" and j + 1 < len(text):
+            word.append(text[j + 1])
+            j += 2
+        else:
+            word.append(ch)
+            j += 1
+    return j, "".join(word), strip
+
+
+def _skip_heredocs(text: str, i: int, heredocs: list[tuple[str, bool]]) -> int:
+    """Skip each heredoc body in turn from i, through its delimiter line; return the index after it."""
+    for delim, strip in heredocs:
+        while i < len(text):
+            nl = text.find("\n", i)
+            end = len(text) if nl < 0 else nl
+            line = text[i:end]
+            i = end + 1
+            if (line.lstrip("\t") if strip else line) == delim:
+                break
+    return min(i, len(text))
 
 
 def _dq_end(text: str, i: int) -> int:
@@ -275,9 +331,13 @@ def record_sandbox(store, task_id: str, container: str) -> None:
                (task_id, container, started))
 
 
-def clear_all_sandboxes(store) -> None:
-    """Drop every row; called at worker start, since only one worker owns sandboxes."""
-    store.exec("DELETE FROM sandboxes")
+def clear_dead_sandboxes(store, is_running) -> None:
+    """Drop rows whose container is no longer running; called at worker start. Other workers' running
+    containers keep their rows. If `is_running` raises (runtime unreachable), nothing is cleared."""
+    rows = store.query("SELECT task, container FROM sandboxes")
+    dead = [(r["task"], r["container"]) for r in rows if not is_running(r["container"])]
+    for task, container in dead:
+        clear_sandbox(store, task, container)
 
 
 def clear_sandbox(store, task_id: str, container: str) -> None:

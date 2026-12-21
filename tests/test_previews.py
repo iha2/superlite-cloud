@@ -309,3 +309,61 @@ def test_command_positions_are_detected(cmd, want):
 def test_double_quoted_text_is_not_a_command():
     assert previews.detect_previews(_bash('echo "(x) superlite-cli preview 3000"')) == []
     assert previews.detect_preview(_bash('echo "url: $(superlite-cli preview 3000 web)"')) == (3000, "web")
+
+
+@pytest.mark.parametrize("op", ["<<EOF", "<<'EOF'", '<<"EOF"', "<<-EOF", "<< EOF", "<<\\EOF"])
+def test_heredoc_body_is_not_a_command(op):
+    cmd = f"cat {op}\nsuperlite-cli preview 3000 web\n\tsuperlite-cli preview 4000\nEOF"
+    assert previews.detect_previews(_bash(cmd)) == []
+
+
+def test_heredoc_dash_terminator_may_be_tab_indented():
+    cmd = "cat <<-EOF > f\n\tsuperlite-cli preview 3000\n\tEOF\nsuperlite-cli preview 4000 api"
+    assert previews.detect_previews(_bash(cmd)) == [(4000, "api")]
+
+
+def test_heredoc_plain_terminator_must_be_unindented():
+    cmd = "cat <<EOF\n\tEOF\nsuperlite-cli preview 3000\nEOF\nsuperlite-cli preview 4000"
+    assert previews.detect_previews(_bash(cmd)) == [(4000, "")]
+
+
+def test_command_on_heredoc_line_and_after_terminator_detected():
+    cmd = "superlite-cli preview 3000 web <<EOF\nsuperlite-cli preview 5000\nEOF\nsuperlite-cli preview 4000 api"
+    assert previews.detect_previews(_bash(cmd)) == [(3000, "web"), (4000, "api")]
+
+
+def test_two_heredocs_on_one_line():
+    cmd = "cat <<A 3<<'B'\nsuperlite-cli preview 3000\nA\nsuperlite-cli preview 5000\nB\nsuperlite-cli preview 4000"
+    assert previews.detect_previews(_bash(cmd)) == [(4000, "")]
+
+
+def test_herestring_is_not_a_heredoc():
+    cmd = "cat <<< hi\nsuperlite-cli preview 3000 web"
+    assert previews.detect_previews(_bash(cmd)) == [(3000, "web")]
+
+
+def test_quoted_heredoc_operator_is_text():
+    cmd = "echo '<<EOF'\nsuperlite-cli preview 3000 web"
+    assert previews.detect_previews(_bash(cmd)) == [(3000, "web")]
+
+
+def test_clear_dead_sandboxes_keeps_running(store):
+    record_sandbox(store, "t_a", "alive")
+    record_sandbox(store, "t_b", "dead")
+    previews.clear_dead_sandboxes(store, lambda c: c == "alive")
+    assert live_container(store, "t_a") == "alive"
+    assert live_container(store, "t_b") is None
+
+
+def test_clear_dead_sandboxes_runtime_error_clears_nothing(store):
+    record_sandbox(store, "t_a", "c1")
+    record_sandbox(store, "t_b", "c2")
+
+    def boom(c):
+        if c == "c2":
+            raise RuntimeError("daemon down")
+        return False
+
+    with pytest.raises(RuntimeError):
+        previews.clear_dead_sandboxes(store, boom)
+    assert live_container(store, "t_a") == "c1" and live_container(store, "t_b") == "c2"

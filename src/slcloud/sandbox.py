@@ -221,6 +221,14 @@ class DockerRunner:
 
         return Proc(_spawn(self._popen, argv, env={**cli_env, **job.env}), job.timeout_s, rm, on_kill=rm, name=name)
 
+    def running_names(self) -> set[str]:
+        """Names of the running containers; raises RuntimeError if the runtime cannot be queried."""
+        p = self._run([self.docker_bin, "ps", "--format", "{{.Names}}"], env=self._cli_env(),
+                      capture_output=True, text=True, timeout=30)
+        if p.returncode != 0:
+            raise RuntimeError(f"{self.docker_bin} ps failed: {_text(p.stderr).strip()}")
+        return {line.strip() for line in _text(p.stdout).splitlines() if line.strip()}
+
     def run(self, job: Job, on_name: Callable[[str], None] | None = None) -> JobResult:
         cli_env = self._cli_env()
         env = {**cli_env, **job.env}
