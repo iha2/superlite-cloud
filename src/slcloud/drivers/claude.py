@@ -88,6 +88,8 @@ class ClaudeDriver(Driver):
         self._held: set[str] = set()  # task ids a nudge moved to the background, still running
         self._owed: set[str] = set()  # moved tasks that ended; claude still owes the turn reporting it
         self._done: set[str] = set()  # task ids that ended
+        self._turn_owed: set[str] = set()  # what was owed when the current turn started
+        self._in_turn = False
         self._req = 0
         self.on_resume: Callable[[int], None] | None = None  # nudges the agent read, oldest first
         self.on_notice: Callable[[str], None] | None = None
@@ -131,6 +133,8 @@ class ClaudeDriver(Driver):
         resumed = notice = None
         with self._lock:
             top = not e.get("parent_tool_use_id")
+            if not self._in_turn and (kind == "assistant" or (kind == "system" and sub == "init")):
+                self._in_turn, self._turn_owed = True, set(self._owed)  # a turn starts
             msg = e.get("message") if isinstance(e.get("message"), dict) else {}
             blocks = msg.get("content") if isinstance(msg.get("content"), list) else []
             if kind == "assistant" and top:
@@ -181,8 +185,13 @@ class ClaudeDriver(Driver):
                 self._tools.clear()
                 self._tasks.clear()
                 origin = e.get("origin") if isinstance(e.get("origin"), dict) else {}
+                if not self._in_turn:  # no turn start seen: the turn covers all that is owed
+                    self._turn_owed = set(self._owed)
                 if origin.get("kind") == "task-notification":
-                    self._owed.clear()  # the turn claude started to report the ended task(s)
+                    # The turn claude started to report what had ended by then; anything that ended
+                    # during it still gets its own turn.
+                    self._owed -= self._turn_owed
+                self._in_turn, self._turn_owed = False, set()
         if resumed and self.on_resume is not None:
             self.on_resume(resumed)
         if notice and self.on_notice is not None:

@@ -370,3 +370,25 @@ def test_late_success_response_does_not_hold_a_finished_call():
     feed(d, backgrounded(req["request_id"]))
     feed(d, tool_result())
     assert feed(d, result()) == DONE
+
+
+def test_completion_arriving_during_another_completion_turn_is_kept():
+    """review: Copilot - B ends during the turn that reports A; B still needs its own turn."""
+    d, proc, clock, resumed, notices = make()
+    for tid, task in (("toolu_1", "b1"), ("toolu_2", "b2")):
+        feed(d, tool_use(tid))
+        feed(d, task_started(tid, task))
+    clock.t += 60
+    d.nudge("hi")
+    reqs = controls(proc)
+    assert len(reqs) == 2
+    for r in reqs:
+        feed(d, backgrounded(r["request_id"]))
+    feed(d, replay("hi"))
+    assert feed(d, result("ack")) == []
+    feed(d, {"type": "system", "subtype": "task_notification", "task_id": "b1", "status": "completed"})
+    feed(d, {"type": "system", "subtype": "init", "session_id": "s"})  # claude starts A's report turn
+    feed(d, {"type": "system", "subtype": "task_notification", "task_id": "b2", "status": "completed"})
+    assert feed(d, result("A done", origin="task-notification")) == []
+    feed(d, {"type": "system", "subtype": "init", "session_id": "s"})
+    assert feed(d, result("B done", origin="task-notification")) == DONE
