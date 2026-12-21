@@ -92,7 +92,8 @@ _PATTERN = re.compile(
     r"(?:^|[\s;&|/])superlite-cli[\"']?\s+preview\s+([1-9][0-9]{0,4})(?![0-9])(?:\s+(.*?))??\s*(?=$|[;&|<>]|\s[0-9]+[<>])",
     re.M,
 )
-_BASH_TOOLS = {"bash", "shell", "run_shell_command", "command_execution"}
+# Shell tool names by driver: Claude/Codex "Bash", Cursor its tool_call key, Gemini its ACP kind.
+_BASH_TOOLS = {"bash", "shell", "run_shell_command", "command_execution", "shelltoolcall", "execute"}
 _LABEL_MAX = 60
 
 

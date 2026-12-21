@@ -255,3 +255,15 @@ def test_digit_glued_to_label_is_not_an_fd():
 def test_non_ascii_digits_are_not_a_port():
     assert previews.detect_preview(_bash("superlite-cli preview \uff13\uff10\uff10\uff10")) is None
     assert previews.detect_preview(_bash("superlite-cli preview 3\u0663")) is None
+
+
+@pytest.mark.parametrize("tool", ["Bash", "shellToolCall", "execute", "command_execution", "run_shell_command"])
+def test_every_driver_shell_tool_is_detected(tool):
+    """Claude/Codex report "Bash"; Cursor the tool_call key `shellToolCall`; Gemini the ACP kind `execute`."""
+    ev = {"kind": "tool", "tool": tool, "target": "superlite-cli preview 3000 web"}
+    assert previews.detect_preview(ev) == (3000, "web")
+
+
+def test_non_shell_tools_are_not_detected():
+    for tool in ("Read", "editToolCall", "edit", "fetch"):
+        assert previews.detect_preview({"kind": "tool", "tool": tool, "target": "superlite-cli preview 3000"}) is None
