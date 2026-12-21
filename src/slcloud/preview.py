@@ -15,6 +15,7 @@ from urllib.parse import quote
 
 import httpx
 import websockets
+from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import PlainTextResponse, RedirectResponse, Response
 from starlette.routing import Route
@@ -74,25 +75,33 @@ _WS_SKIP = {
 }
 
 
-def _ws_upstream_headers(scope: Scope, host_port: int) -> list[tuple[str, str]]:
+def _proto(scope: Scope, public_url: str = "") -> str:
+    """The client-facing scheme: https when the public URL is https (TLS ends at the edge proxy)."""
+    if public_url.lower().startswith("https://") or scope.get("scheme") in ("https", "wss"):
+        return "https"
+    return "http"
+
+
+def _ws_upstream_headers(scope: Scope, host_port: int, proto: str | None = None) -> list[tuple[str, str]]:
     out: list[tuple[str, str]] = []
     cookies: list[str] = []
+    drop = _WS_SKIP | DROP_IN | _named_in_connection(scope.get("headers", []))
     for k, v in scope.get("headers", []):
         k, v = k.decode("latin-1").lower(), v.decode("latin-1")
         if k == "cookie":
             cookies += [c for c in v.split(";") if c.strip() and not _WS_COOKIE.match(c)]
-        elif k not in _WS_SKIP and not k.startswith("x-forwarded-"):
+        elif k not in drop and not k.startswith("x-forwarded-"):
             out.append((k, v))
     if cookies:
         out.append(("cookie", ";".join(cookies).strip()))
     host = dict(scope.get("headers", [])).get(b"host", b"").decode("latin-1")
     out.append(("x-forwarded-host", host))
-    out.append(("x-forwarded-proto", "https" if scope.get("scheme") == "wss" else "http"))
+    out.append(("x-forwarded-proto", proto or _proto(scope)))
     return out
 
 
 async def relay_ws(scope: Scope, receive: Receive, send: Send, upstream: str,
-                   path_qs: str, host_port: int) -> None:
+                   path_qs: str, host_port: int, proto: str | None = None) -> None:
     msg = await receive()
     if msg["type"] != "websocket.connect":
         return
@@ -104,7 +113,7 @@ async def relay_ws(scope: Scope, receive: Receive, send: Send, upstream: str,
             f"ws://localhost:{host_port}{path_qs}",
             host=host, port=int(port),
             subprotocols=[websockets.Subprotocol(p) for p in scope.get("subprotocols", [])] or None,
-            additional_headers=_ws_upstream_headers(scope, host_port),
+            additional_headers=_ws_upstream_headers(scope, host_port, proto),
             origin=None, compression=None, max_size=None, open_timeout=10,
         )
     except Exception:
@@ -263,9 +272,11 @@ def make_preview_app(domain: str, key: bytes, public_url: str,
             await send({"type": "http.response.start", "status": 302, "headers": [
                 (b"location", loc.encode("latin-1")), (b"cache-control", b"no-store"), (b"content-length", b"0")]})
             return await send({"type": "http.response.body", "body": b""})
-        if not can_view(claims["m"], tid) or port not in announced(tid):
+        # The resolvers hit SQLite synchronously; keep them off the event loop.
+        if (not await run_in_threadpool(can_view, claims["m"], tid)
+                or port not in await run_in_threadpool(announced, tid)):
             return await deny(scope, send, 404, 4404)
-        upstream = resolve(tid, port)
+        upstream = await run_in_threadpool(resolve, tid, port)
         if upstream is None:
             return await deny(scope, send, 503, 4404, tid)
 
@@ -275,7 +286,7 @@ def make_preview_app(domain: str, key: bytes, public_url: str,
         qs = scope.get("query_string") or b""
         if scope["type"] == "websocket":
             pq = raw.decode("latin-1") + ("?" + qs.decode("latin-1") if qs else "")
-            return await relay_ws(scope, receive, send, upstream, pq, port)
+            return await relay_ws(scope, receive, send, upstream, pq, port, _proto(scope, public))
 
         drop = DROP_IN | _named_in_connection(scope["headers"])
         headers: list[tuple[bytes, bytes]] = []
@@ -289,7 +300,7 @@ def make_preview_app(domain: str, key: bytes, public_url: str,
                     continue
             headers.append((k, v))
         headers += [(b"host", f"localhost:{port}".encode()), (b"x-forwarded-host", raw_host.encode("latin-1")),
-                    (b"x-forwarded-proto", scope.get("scheme", "http").encode())]
+                    (b"x-forwarded-proto", _proto(scope, public).encode())]
         client_ip = (scope.get("client") or ("", 0))[0]
         if client_ip:
             headers.append((b"x-forwarded-for", client_ip.encode()))

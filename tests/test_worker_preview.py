@@ -112,3 +112,17 @@ def test_accepts_on_name_tracks_current_start_not_type():
     assert worker._accepts_on_name(r) is True
     r.start = lambda job: None
     assert worker._accepts_on_name(r) is False
+
+
+def test_worker_start_clears_stale_sandbox_rows(env):
+    previews.record_sandbox(env.store, "t_stale", "slcloud-dead")
+    worker.loop_once(env.deps)
+    assert env.store.query("SELECT * FROM sandboxes") == []
+    assert previews.live_container(env.store, "t_stale") is None
+
+
+def test_stale_rows_cleared_only_once_per_worker(env):
+    worker.loop_once(env.deps)
+    previews.record_sandbox(env.store, "t_live", "slcloud-live")
+    worker.loop_once(env.deps)
+    assert previews.live_container(env.store, "t_live") == "slcloud-live"

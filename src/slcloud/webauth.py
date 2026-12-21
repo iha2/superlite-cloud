@@ -38,13 +38,16 @@ def request_sid(store: Store, settings: Settings, request: Request,
     caller re-issues it as `__Host-sid`. The cutover is stamped on the first https cookie read after deploy.
     That is safe because no preview subdomain existed before it, so no plain `sid` from then on can have been
     planted by one; a plain `sid` for a newer session is ignored.
+    A pre-cutover `sid` can still be planted, though: a preview page can set the attacker's own old session
+    and send the victim over (login CSRF). So a request with `Sec-Fetch-Site: same-site` or `cross-site` is
+    never migrated; normal use sends `none` or `same-origin`, and a missing header keeps the old behaviour.
     """
     name = cookie_name(settings.public_url) if settings is not None else COOKIE
     sid = request.cookies.get(name)
     if sid or name == COOKIE:
         return sid, False
     old = request.cookies.get(COOKIE)
-    if not old:
+    if not old or request.headers.get("sec-fetch-site", "").lower() in ("same-site", "cross-site"):
         return None, False
     now = time.time()
     store.exec("INSERT OR IGNORE INTO meta(k, v) VALUES(?, ?)", (CUTOVER_KEY, str(now)))

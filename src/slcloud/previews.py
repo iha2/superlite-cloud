@@ -83,8 +83,12 @@ def url_template(settings) -> str:
 
 # --- detection -----------------------------------------------------------
 
+# Matches `superlite-cli preview <port> [label]` and the plugin's quoted-path form
+# `bash "$SUPERLITE/.../superlite-cli" preview <port> [label]`, on any line. A CLI path held
+# in a variable (`bash "$CLI" preview 3000`) is not recognised.
 _PATTERN = re.compile(
-    r"(?:^|[\s;&|/])superlite-cli\s+preview\s+(\d{1,5})(?:\s+(.*?))?\s*(?:$|[;&|])"
+    r"(?:^|[\s;&|/])superlite-cli[\"']?\s+preview\s+([1-9]\d{0,4})(?:\s+(.*?))?\s*(?:$|[;&|<>])",
+    re.M,
 )
 _BASH_TOOLS = {"bash", "shell", "run_shell_command", "command_execution"}
 _LABEL_MAX = 60
@@ -165,6 +169,11 @@ def record_sandbox(store, task_id: str, container: str) -> None:
     started = datetime.now(timezone.utc).isoformat(timespec="seconds")
     store.exec("INSERT OR REPLACE INTO sandboxes(task, container, started) VALUES(?,?,?)",
                (task_id, container, started))
+
+
+def clear_all_sandboxes(store) -> None:
+    """Drop every row; called at worker start, since only one worker owns sandboxes."""
+    store.exec("DELETE FROM sandboxes")
 
 
 def clear_sandbox(store, task_id: str, container: str) -> None:

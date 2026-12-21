@@ -54,10 +54,10 @@ async def big(request):
 UPSTREAM = Starlette(routes=[Route("/", echo), Route("/p", echo), Route("/setc", setc), Route("/big", big)])
 
 
-def build(*, resolve=None, announced=None, can_view=None, upstream=UPSTREAM, run_ref=None):
+def build(*, resolve=None, announced=None, can_view=None, upstream=UPSTREAM, run_ref=None, public=PUBLIC):
     client = httpx.AsyncClient(transport=httpx.ASGITransport(app=upstream))
     return make_preview_app(
-        DOMAIN, KEY, PUBLIC,
+        DOMAIN, KEY, public,
         resolve or (lambda t, p: "127.0.0.1:41234"),
         announced or (lambda t: {3000}),
         can_view or (lambda m, t: True),
@@ -220,6 +220,45 @@ def test_ws_relays_to_real_upstream():
         assert "slc_preview" not in str(up.seen["headers"])
 
 
+def test_forwarded_proto_from_https_public_url():
+    SEEN.clear()
+    assert get(build(public="https://app.example.com")).status_code == 200
+    assert SEEN["headers"]["x-forwarded-proto"] == "https"
+    with Upstream(echo) as up:
+        app = build(resolve=lambda t, p: f"127.0.0.1:{up.port}", public="https://app.example.com")
+        with _ws(app) as s:
+            s.send_text("hi")
+            assert s.receive_text() == "hi"
+        assert up.seen["headers"]["x-forwarded-proto"] == "https"
+
+
+def _off_loop(calls, name, value):
+    def f(*a):
+        try:
+            asyncio.get_running_loop()
+            calls.append((name, "loop"))
+        except RuntimeError:
+            calls.append((name, "thread"))
+        return value(*a) if callable(value) else value
+    return f
+
+
+def test_resolvers_run_off_event_loop():
+    calls = []
+    app = build(can_view=_off_loop(calls, "can_view", True), announced=_off_loop(calls, "announced", {3000}),
+                resolve=_off_loop(calls, "resolve", "127.0.0.1:41234"))
+    assert get(app).status_code == 200
+    assert sorted(calls) == [("announced", "thread"), ("can_view", "thread"), ("resolve", "thread")]
+    calls.clear()
+    with Upstream(echo) as up:
+        app = build(can_view=_off_loop(calls, "can_view", True), announced=_off_loop(calls, "announced", {3000}),
+                    resolve=_off_loop(calls, "resolve", f"127.0.0.1:{up.port}"))
+        with _ws(app) as s:
+            s.send_text("hi")
+            assert s.receive_text() == "hi"
+    assert sorted(calls) == [("announced", "thread"), ("can_view", "thread"), ("resolve", "thread")]
+
+
 def test_ws_stopped_closes():
     assert _close_code(build(resolve=lambda t, p: None)) == 4404
 
@@ -347,6 +386,16 @@ def test_no_cookie_forwarded():
         assert "slc_preview" not in h.get("cookie", "")
         assert "secret" not in str(h)
         assert "theme=dark" in h["cookie"]
+
+
+def test_ws_drops_forwarding_and_connection_named_headers():
+    from slcloud.preview import _ws_upstream_headers
+    scope = {"type": "websocket", "scheme": "ws", "headers": [
+        (b"host", HOST.encode()), (b"connection", b"Upgrade, X-Secret"), (b"x-secret", b"s"),
+        (b"forwarded", b"for=1.2.3.4"), (b"x-real-ip", b"1.2.3.4"), (b"x-keep", b"k")]}
+    names = [k for k, _ in _ws_upstream_headers(scope, 3000)]
+    assert "forwarded" not in names and "x-real-ip" not in names and "x-secret" not in names
+    assert "x-keep" in names
 
 
 # --- callback_app ---

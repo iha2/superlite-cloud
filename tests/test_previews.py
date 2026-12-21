@@ -93,6 +93,30 @@ def test_detect_rejects():
     assert detect_preview({"kind": "tool", "tool": "Bash", "target": None}) is None
 
 
+def test_detect_plugin_invocations():
+    quoted = 'bash "$SUPERLITE/skills/swarm/scripts/superlite-cli" preview 3000 dashboard'
+    assert detect_preview(bash(quoted)) == (3000, "dashboard")
+    assert detect_preview(bash("superlite-cli preview 5173")) == (5173, "")
+
+
+def test_detect_multiline_command():
+    cmd = "npm run dev &\nsuperlite-cli preview 3000 web\necho done"
+    assert detect_preview(bash(cmd)) == (3000, "web")
+
+
+def test_detect_rejects_leading_zero_port():
+    assert detect_preview(bash("superlite-cli preview 080")) is None
+
+
+def test_detect_label_ends_at_redirect():
+    assert detect_preview(bash("superlite-cli preview 3000 dash > /tmp/o 2>&1")) == (3000, "dash")
+
+
+def test_detect_variable_cli_path_unsupported():
+    # Documented limitation: only paths ending in superlite-cli are recognised.
+    assert detect_preview(bash('bash "$CLI" preview 3000')) is None
+
+
 def test_label_clamped():
     assert detect_preview(bash("superlite-cli preview 3000 he\x07llo")) == (3000, "hello")
     assert detect_preview(bash("superlite-cli preview 3000 " + "x" * 100)) == (3000, "x" * 60)

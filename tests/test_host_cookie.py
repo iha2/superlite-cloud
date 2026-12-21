@@ -67,6 +67,28 @@ def test_pre_cutover_plain_sid_is_swapped_once(tmp_path):
         assert r2.status_code == 200 and not r2.headers.get_list("set-cookie")
 
 
+def test_pre_cutover_plain_sid_not_migrated_same_site(tmp_path):
+    # A preview page (sibling host) can plant a plain `sid`; a navigation from it is Sec-Fetch-Site: same-site.
+    app, store, m = make(tmp_path, URL)
+    plain_session(store, m, "OLDSID", time.time() - 3600)
+    with TestClient(app, base_url=URL) as c:
+        c.cookies.set("sid", "OLDSID", domain="x.test")
+        for site in ("same-site", "cross-site"):
+            r = c.get("/web/api/me", headers={"Sec-Fetch-Site": site})
+            assert r.status_code == 401
+            assert not any(h.startswith("__Host-sid=") for h in r.headers.get_list("set-cookie"))
+
+
+def test_pre_cutover_plain_sid_migrated_same_origin(tmp_path):
+    app, store, m = make(tmp_path, URL)
+    plain_session(store, m, "OLDSID", time.time() - 3600)
+    with TestClient(app, base_url=URL) as c:
+        c.cookies.set("sid", "OLDSID", domain="x.test")
+        r = c.get("/web/api/me", headers={"Sec-Fetch-Site": "same-origin"})
+        assert r.status_code == 200
+        assert any(h.startswith("__Host-sid=OLDSID") for h in r.headers.get_list("set-cookie"))
+
+
 def test_post_cutover_plain_sid_ignored(tmp_path):
     app, store, m = make(tmp_path, URL)
     with TestClient(app, base_url=URL) as c:

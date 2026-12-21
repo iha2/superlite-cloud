@@ -40,3 +40,21 @@ def test_caddyfile_preview_site_and_ask():
     env = _load("compose.yaml")["services"]["caddy"]["environment"]
     assert "SLCLOUD_PREVIEW_DOMAIN" in env
     assert text.count("reverse_proxy server:8787") == 2
+
+
+def test_worker_image_puts_superlite_cli_on_path():
+    text = (ROOT / "Dockerfile.worker").read_text()
+    assert text.index("/opt/superlite") < text.index("/usr/local/bin/superlite-cli")
+    assert "exec bash /opt/superlite/skills/swarm/scripts/superlite-cli" in text
+    assert "chmod +x /usr/local/bin/superlite-cli" in text or "install -m 0755" in text
+
+
+def test_caddy_refuses_sandbox_subnet_on_both_sites():
+    text = (ROOT / "Caddyfile").read_text()
+    subnet = _load("compose.yaml")["networks"]["slcloud-sandbox"]["ipam"]["config"][0]["subnet"]
+    main = text.split("{$SLCLOUD_DOMAIN} {")[1].split("*.{$SLCLOUD_PREVIEW_DOMAIN}")[0]
+    preview = text.split("*.{$SLCLOUD_PREVIEW_DOMAIN} {")[1]
+    for site in (main, preview):
+        assert f"@sandbox remote_ip {subnet}" in site
+        assert "respond @sandbox 403" in site
+        assert site.index("respond @sandbox 403") < site.index("reverse_proxy")

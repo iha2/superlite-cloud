@@ -51,6 +51,7 @@ class Deps:
     last_purge: float | None = None
     cleanup_every: float = 900.0
     last_cleanup: float | None = None
+    started: bool = False  # set once the worker's startup housekeeping has run
     cli: list[str] = field(default_factory=lambda: [
         "bash", "/opt/superlite/skills/swarm/scripts/superlite-cli"])
 
@@ -635,7 +636,18 @@ def _purge(deps: Deps) -> None:
         pass
 
 
+def _start(deps: Deps) -> None:
+    """Worker startup: rows left by a crashed or killed worker would report runs as live."""
+    deps.started = True
+    try:
+        previews.clear_all_sandboxes(deps.engine.store)
+    except Exception:  # noqa: BLE001 - housekeeping must never stop the worker
+        _log.warning("Unable to clear stale sandbox rows", exc_info=True)
+
+
 def loop_once(deps: Deps) -> bool:
+    if not deps.started:
+        _start(deps)
     _purge(deps)
     now = deps.clock()
     if deps.last_cleanup is None or now - deps.last_cleanup >= deps.cleanup_every:
