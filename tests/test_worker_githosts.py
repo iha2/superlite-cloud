@@ -175,7 +175,7 @@ def test_agent_already_pushed_branch(gh, monkeypatch):
     real = gitops.safe_hand_back
 
     def spy_hb(cache, run_dir, name, task_id, own, rename, commit, log, bundle_dir, live=None,
-               git_env=None):
+               git_env=None, member_push_failed=None):
         seen.update(own=own, name=name, tip=cache.tip(seen["branch"]), git_env=git_env)
         return real(cache, run_dir, name, task_id, own, rename, commit, log, bundle_dir, live=live)
 

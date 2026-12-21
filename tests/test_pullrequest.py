@@ -194,3 +194,36 @@ def test_bitbucket_query_escapes_branch_quotes():
     open_pr(BBCRED, BBURL, 'x" OR state="MERGED', "main", "t", "b", f)
     q = unquote(f.calls[0][1])
     assert 'name="x\\" OR state=\\"MERGED"' in q
+
+
+# ---- C11: truthful notices when nothing was pushed ----
+
+def test_no_cred_not_pushed_notice():
+    assert run(cred=None, pushed=False) == [("notice", {"text": (
+        "No GitHub credential for ada: not pushed (handed back as a bundle), no PR opened. "
+        "Connect it in Settings \u2192 Git hosts.")})]
+
+
+def test_unsupported_host_not_pushed_notice():
+    for h in ("gitlab", None):
+        assert run(host=h, pushed=False) == [("notice", {"text":
+            "Repo host not supported for PRs yet: not pushed (handed back as a bundle), no PR opened."})]
+
+
+def test_bitbucket_no_cred_not_pushed_notice():
+    assert bb(cred=None, pushed=False)[0][1]["text"].startswith(
+        "No Bitbucket credential for ada: not pushed (handed back as a bundle), no PR opened.")
+
+
+def test_member_push_failed_worker_push_landed():
+    f = Fake()
+    out = hand_off(CRED, "github", "ada", URL, BR, "main", False, "refused by origin", f, worker_pushed=True)
+    assert out == [("notice", {"text": "Push with ada's GitHub credential failed (refused by origin): "
+                                       "pushed with worker credentials, no PR opened."})]
+    assert f.calls == []
+
+
+def test_member_push_failed_worker_push_failed_too():
+    out = hand_off(CRED, "github", "ada", URL, BR, "main", False, "refused by origin", Fake(), worker_pushed=False)
+    assert out[0][1]["text"] == ("Push with ada's GitHub credential failed (refused by origin): "
+                                 "not pushed (handed back as a bundle), no PR opened.")

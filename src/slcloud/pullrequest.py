@@ -83,21 +83,24 @@ def _notice(text: str) -> list[tuple[str, dict]]:
 
 
 def hand_off(cred: RunCred | None, host: str | None, handle: str, repo_url: str, branch: str, base: str,
-             pushed: bool, push_msg: str, http) -> list[tuple[str, dict]]:
+             pushed: bool, push_msg: str, http, worker_pushed: bool = True) -> list[tuple[str, dict]]:
+    """`pushed`: the branch reached origin (with the member's credential when `cred` is given).
+    `worker_pushed`: after a failed member push, whether the worker-credential retry landed."""
+    def tail(landed: bool) -> str:
+        return ("pushed with worker credentials, no PR opened." if landed
+                else "not pushed (handed back as a bundle), no PR opened.")
+
     if host not in _NAMES:
-        return _notice("Repo host not supported for PRs yet: pushed with worker credentials, no PR opened.")
+        return _notice(f"Repo host not supported for PRs yet: {tail(pushed)}")
     name = _NAMES[host]
     if cred is None:
         return _notice(
-            f"No {name} credential for {handle}: pushed with worker credentials, no PR opened. "
+            f"No {name} credential for {handle}: {tail(pushed)} "
             "Connect it in Settings \u2192 Git hosts."
         )
     if not pushed:
         detail = mask(push_msg, [cred.token]).strip()
-        return _notice(
-            f"Push with {handle}'s {name} credential failed ({detail}): "
-            "pushed with worker credentials, no PR opened."
-        )
+        return _notice(f"Push with {handle}'s {name} credential failed ({detail}): {tail(worker_pushed)}")
     try:
         pr = open_pr(cred, repo_url, branch, base, f"superlite: {branch}",
                      f"Opened by superlite-cloud for {handle}.", http)

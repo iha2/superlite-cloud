@@ -151,3 +151,81 @@ def test_serve_remote_accepts_extra_env(tmp_path, monkeypatch):
     serve_remote(monkeypatch, bare)
     p = repocache._git(["var", "GIT_AUTHOR_IDENT"], extra_env={"GIT_AUTHOR_NAME": "zed", "GIT_AUTHOR_EMAIL": "z@e.com"})
     assert "zed" in p.stdout
+
+
+# ---- C6: a refused member push retries with the worker's own credentials ----
+
+@pytest.fixture
+def revoking(tmp_path, monkeypatch):
+    """A local origin that refuses the member's (revoked) credential but takes the worker push."""
+    real = repocache._git
+
+    def local(args, *a, **kw):
+        if kw.get("protocols") == "https:ssh":
+            kw["protocols"] = "file"
+        return real(args, *a, **kw)
+
+    monkeypatch.setattr(repocache, "_git", local)
+    o = tmp_path / "origin.git"
+    git("init", "-q", "--bare", "-b", "main", str(o))
+    hook = o / "hooks" / "pre-receive"
+    hook.write_text('#!/bin/sh\n[ "$SLTEST_TOKEN" = "revoked" ] && { echo revoked >&2; exit 1; }\nexit 0\n')
+    hook.chmod(0o755)
+    w = tmp_path / "w"
+    git("init", "-q", "-b", "main", str(w))
+    (w / "a.txt").write_text("1")
+    git("add", ".", cwd=w)
+    git("commit", "-qm", "one", cwd=w)
+    git("branch", "superlite/sessions/n", cwd=w)  # the run's branch, as the sandbox commit leaves it
+    return repocache.cache_for(str(tmp_path / "data"), "w_ab12", str(o)), str(w), str(o), tmp_path
+
+
+def _real(c, w, tmp, **kw):
+    logs = []
+    hb = gitops.safe_hand_back(c, w, "n", "t_1", set(), lambda a, b: None, lambda: None, logs.append,
+                               str(tmp / "bundles"), **kw)
+    return hb, logs
+
+
+def test_member_push_refused_retries_with_worker(revoking):
+    c, w, o, tmp = revoking
+    failed = []
+    hb, logs = _real(c, w, tmp, git_env={"SLTEST_TOKEN": "revoked"}, member_push_failed=failed.append)
+    assert hb.pushed is True and hb.bundle is None
+    assert failed == ["refused by origin"]
+    assert git("-C", o, "rev-parse", f"refs/heads/{hb.branch}")
+
+
+def test_member_push_ok_no_failure_callback(revoking):
+    c, w, o, tmp = revoking
+    failed = []
+    hb, _ = _real(c, w, tmp, git_env={"SLTEST_TOKEN": "fine"}, member_push_failed=failed.append)
+    assert hb.pushed is True and failed == []
+
+
+def test_member_and_worker_both_refused_bundle():
+    class Refuse(Fake):
+        def push(self, ref, branch, expect="", env=None):
+            self.envs.append(env)
+            return False
+
+        def bundle(self, ref, out):
+            return out
+    c, failed = Refuse(), []
+    hb = _run(c, [], git_env={"SLTEST_TOKEN": "x"}, member_push_failed=failed.append)
+    assert hb.pushed is False and hb.bundle
+    assert c.envs[-1] is None and c.envs[0] == {"SLTEST_TOKEN": "x"}
+    assert failed == ["refused by origin"]
+
+
+def test_no_git_env_no_worker_retry():
+    class Refuse(Fake):
+        def push(self, ref, branch, expect="", env=None):
+            self.envs.append(env)
+            return False
+
+        def bundle(self, ref, out):
+            return out
+    c = Refuse()
+    hb = _run(c, [])
+    assert hb.pushed is False and c.envs == [None, None]

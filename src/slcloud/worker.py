@@ -628,16 +628,18 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
             except Exception as exc:  # noqa: BLE001
                 log(f"could not check for an agent-pushed branch: {type(exc).__name__}")
         notes: list[str] = []
+        member_failed: list[str] = []  # set when the member push was refused (worker retry followed)
         hb = gitops.safe_hand_back(cache, run_dir, task.name, task.id, own, rename, commit,
                                    lambda m: (notes.append(m), log(m))[1],
                                    os.path.join(st.data_dir, "bundles"),
-                                   live=lambda: eng.live_names(task.id), git_env=push_env)
+                                   live=lambda: eng.live_names(task.id), git_env=push_env,
+                                   **({"member_push_failed": member_failed.append} if push_env else {}))
         eng.add_live_event(task.id, "handback", {"text": f"handed back on {hb.branch}"})
         eng.add_live_event(task.id, "result", {"text": final})
         result = {k: mask(v, secrets) if isinstance(v, str) else v
                   for k, v in dataclasses.asdict(hb).items()}
         _keep_final(task, deps, cache, hb, box)
-        for kind, data in _hand_off(task, deps, cred, host, hb, notes, secrets):
+        for kind, data in _hand_off(task, deps, cred, host, hb, notes, secrets, member_failed):
             eng.add_live_event(task.id, kind, data)
             if kind == "pr" and data.get("url"):
                 result["pr_url"] = data["url"]
@@ -646,7 +648,8 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
         return _fail(task, deps, f"{type(exc).__name__}: {exc}", secrets)
 
 
-def _hand_off(task, deps: Deps, cred, host, hb, notes: list[str], secrets: list[str]):
+def _hand_off(task, deps: Deps, cred, host, hb, notes: list[str], secrets: list[str],
+              member_failed: list[str] | None = None):
     """The PR (or the fallback notice) for a finished run; never fails the run."""
     try:
         from slcloud import hostapi, pullrequest
@@ -654,8 +657,12 @@ def _hand_off(task, deps: Deps, cred, host, hb, notes: list[str], secrets: list[
         starter = deps.engine.store.query(
             "SELECT COALESCE(started_by, owner) AS m FROM tasks WHERE id=?", (task.id,))
         handle = _handle(deps, starter[0]["m"]) if starter else ""
-        out = pullrequest.hand_off(cred, host, handle, task.repo, hb.branch, task.base, hb.pushed,
-                                   notes[-1] if notes and not hb.pushed else "", http)
+        if member_failed:  # member push refused; hb.pushed says whether the worker retry landed
+            out = pullrequest.hand_off(cred, host, handle, task.repo, hb.branch, task.base, False,
+                                       member_failed[-1], http, worker_pushed=hb.pushed)
+        else:
+            out = pullrequest.hand_off(cred, host, handle, task.repo, hb.branch, task.base, hb.pushed,
+                                       notes[-1] if notes and not hb.pushed else "", http)
         return [(k, {key: mask(v, secrets) if isinstance(v, str) else v for key, v in d.items()})
                 for k, d in out]
     except Exception as exc:  # noqa: BLE001 - a PR problem must not fail a handed-back run

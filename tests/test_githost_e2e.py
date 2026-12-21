@@ -104,3 +104,30 @@ def test_run_summary_exposes_only_github_pr_url():
     assert runviews._pr_result("not json") is None
     assert runviews._clean_result({"pr_url": "https://github.com/o/r/pull/7"}) == {
         "pr_url": "https://github.com/o/r/pull/7"}
+
+
+def test_revoked_member_token_falls_back_to_worker_push(e2e, caplog, capfd):
+    """C6: origin refuses the member's credential; the worker push lands, no PR, a push-failed notice."""
+    hook = os.path.join(e2e.origin, "hooks", "pre-receive")
+    with open(hook, "w") as f:  # the member's push carries GH_TOKEN: refuse it as a revoked token would
+        f.write('#!/bin/sh\n[ -n "$GH_TOKEN" ] && { echo "token revoked" >&2; exit 1; }\nexit 0\n')
+    os.chmod(hook, 0o755)
+    e2e.creds.save(e2e.chris, "github", TOKEN, "ada@x.io")
+    t = submit(e2e, "Fix the login redirect")
+    from slcloud import worker
+    with caplog.at_level(logging.DEBUG):
+        r = worker.run_task(t, e2e.deps)
+    assert r.status == "done", r.error
+    assert r.result["pushed"] is True and r.result["bundle"] is None and "pr_url" not in r.result
+    assert subprocess.run(["git", "-C", e2e.origin, "rev-parse", r.result["branch"]],
+                          capture_output=True).returncode == 0
+    evs = e2e.eng.events(t.id)
+    assert not [ev for ev in evs if ev["kind"] == "pr"]
+    notes = [ev["data"]["text"] for ev in evs if ev["kind"] == "notice"]
+    assert ("Push with chris's GitHub credential failed (refused by origin): "
+            "pushed with worker credentials, no PR opened.") in notes
+    assert e2e.http.calls == []
+    assert TOKEN not in repr(evs) and TOKEN not in repr(r.result)
+    out = capfd.readouterr()
+    assert TOKEN not in caplog.text and TOKEN not in out.out and TOKEN not in out.err
+    assert TOKEN not in (e2e.tmp / "claude.log").read_text()
