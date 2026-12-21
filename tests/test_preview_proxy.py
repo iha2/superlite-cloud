@@ -363,6 +363,35 @@ def test_client_close_closes_upstream():
         assert up.closed.wait(20)  # returns on close; 5 s was tight under a loaded CI box
 
 
+def test_cancelled_relay_still_closes_upstream():
+    """A relay cancelled mid-stream (server shutdown, test client teardown) must still close upstream."""
+    import anyio
+
+    with Upstream(echo) as up:
+        async def main():
+            got = asyncio.Event()
+            msgs = [{"type": "websocket.connect"}]
+
+            async def receive():
+                if msgs:
+                    return msgs.pop(0)
+                await asyncio.Event().wait()  # the client never says anything more
+
+            async def send(m):
+                if m["type"] == "websocket.accept":
+                    got.set()
+
+            scope = {"type": "websocket", "headers": [], "subprotocols": []}
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(relay_ws, scope, receive, send, f"127.0.0.1:{up.port}", "/", 3000)
+                await got.wait()
+                await asyncio.sleep(0.05)
+                tg.cancel_scope.cancel()
+
+        asyncio.run(main())
+        assert up.closed.wait(5)
+
+
 def test_upstream_close_code_forwarded():
     async def closer(ws):
         await ws.close(4000, "bye")

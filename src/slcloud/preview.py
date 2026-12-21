@@ -14,6 +14,7 @@ import time
 from collections.abc import Callable
 from urllib.parse import quote, urlsplit
 
+import anyio
 import httpx
 import websockets
 from starlette.concurrency import run_in_threadpool
@@ -153,10 +154,14 @@ async def relay_ws(scope: Scope, receive: Receive, send: Send, upstream: str,
     try:
         await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
     finally:
-        for t in tasks:
-            t.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        await up.close()
+        # Shielded: when the relay itself is cancelled (server shutdown, client teardown) the
+        # upstream must still get its close frame, or it holds the socket open.
+        with anyio.CancelScope(shield=True):
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            with anyio.move_on_after(5):
+                await up.close()
 
 
 # --- http proxy ----------------------------------------------------------
