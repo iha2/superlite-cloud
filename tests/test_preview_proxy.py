@@ -1,0 +1,438 @@
+import asyncio
+import threading
+import time
+from urllib.parse import parse_qs, quote, urlsplit
+
+import httpx
+import websockets
+import pytest
+from starlette.applications import Starlette
+from starlette.responses import PlainTextResponse, Response, StreamingResponse
+from starlette.routing import Route
+from starlette.responses import RedirectResponse
+from starlette.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+
+from slcloud.preview import callback_app, make_preview_app, relay_ws, store_resolvers
+from slcloud.previews import preview_key, sign, verify
+
+
+DOMAIN = "preview.localhost"
+TID = "t_0123456789ab"
+HOST = "0123456789ab-3000.preview.localhost"
+KEY = preview_key("master")
+PUBLIC = "http://app.localhost:8787"
+
+
+def cookie(host=HOST, member="mem_1", tid=TID, ttl=3600, now=None, purpose="cookie"):
+    return sign(KEY, {"p": purpose, "h": host, "m": member, "t": tid}, ttl, time.time() if now is None else now)
+
+
+SEEN: dict = {}
+
+
+async def echo(request):
+    SEEN.update(headers=dict(request.headers), path=request.url.path, qs=request.url.query)
+    return PlainTextResponse("hello")
+
+
+async def setc(request):
+    r = Response("x")
+    r.raw_headers.append((b"set-cookie", b"a=1; Domain=preview.localhost"))
+    r.raw_headers.append((b"set-cookie", b"b=2; Path=/"))
+    r.raw_headers.append((b"set-cookie", b"slc_preview=evil; Path=/"))
+    return r
+
+
+async def big(request):
+    async def gen():
+        for _ in range(32):
+            yield b"x" * 65536
+    return StreamingResponse(gen(), media_type="application/octet-stream")
+
+
+UPSTREAM = Starlette(routes=[Route("/", echo), Route("/p", echo), Route("/setc", setc), Route("/big", big)])
+
+
+def build(*, resolve=None, announced=None, can_view=None, upstream=UPSTREAM, run_ref=None):
+    client = httpx.AsyncClient(transport=httpx.ASGITransport(app=upstream))
+    return make_preview_app(
+        DOMAIN, KEY, PUBLIC,
+        resolve or (lambda t, p: "127.0.0.1:41234"),
+        announced or (lambda t: {3000}),
+        can_view or (lambda m, t: True),
+        client=client, run_ref=run_ref)
+
+
+def get(app, path="/", host=HOST, cookies="auto", headers=None):
+    h = {"host": host, **(headers or {})}
+    if cookies == "auto":
+        cookies = cookie()
+    if cookies:
+        h["cookie"] = h.get("cookie", "") + f"slc_preview={cookies}"
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://x") as c:
+            return await c.get(path, headers=h)
+    return asyncio.run(go())
+
+
+def test_no_cookie_redirects():
+    r = get(build(), "/", cookies=None)
+    assert r.status_code == 302
+    assert r.headers["location"] == f"{PUBLIC}/web/api/preview-auth?host={HOST}&to=%2F"
+
+
+def test_redirect_to_is_local_path():
+    sent = []
+
+    async def go():
+        async def send(m):
+            sent.append(m)
+
+        async def receive():
+            return {"type": "http.disconnect"}
+        scope = {"type": "http", "method": "GET", "path": "//evil.com/a", "raw_path": b"//evil.com/a",
+                 "query_string": b"b=1", "headers": [(b"host", HOST.encode())], "scheme": "http"}
+        await build()(scope, receive, send)
+    asyncio.run(go())
+    loc = dict(sent[0]["headers"])[b"location"].decode()
+    assert sent[0]["status"] == 302
+    assert loc.endswith("to=" + quote("/evil.com/a?b=1", safe=""))
+
+
+def test_cookie_other_host():
+    r = get(build(), cookies=cookie(host="0123456789ab-4000.preview.localhost"))
+    assert r.status_code == 302
+
+
+def test_cookie_other_task_or_expired():
+    assert get(build(), cookies=cookie(tid="t_aaaaaaaaaaaa")).status_code == 302
+    assert get(build(), cookies=cookie(now=time.time() - 7200)).status_code == 302
+
+
+def test_handoff_token_is_not_a_cookie():
+    assert get(build(), cookies=cookie(purpose="handoff")).status_code == 302
+
+
+def test_no_view_404():
+    views = iter([True, False])
+    app = build(can_view=lambda m, t: next(views))
+    assert get(app).status_code == 200
+    r = get(app)
+    assert r.status_code == 404 and "Preview not found" in r.text
+
+
+def test_unannounced_404():
+    r = get(build(announced=lambda t: {5173}))
+    assert r.status_code == 404 and "Preview not found" in r.text
+
+
+def test_foreign_host_404():
+    assert get(build(), host="evil.com").status_code == 404
+
+
+def test_stopped_503():
+    r = get(build(resolve=lambda t, p: None))
+    assert r.status_code == 503 and "Preview stopped" in r.text
+    assert f'href="{PUBLIC}/runs/{TID}"' in r.text and "listen on 0.0.0.0" in r.text
+
+
+def test_connect_error_503():
+    def boom(request):
+        raise httpx.ConnectError("nope")
+    client = httpx.AsyncClient(transport=httpx.MockTransport(boom))
+    app = make_preview_app(DOMAIN, KEY, PUBLIC, lambda t, p: "127.0.0.1:1", lambda t: {3000},
+                           lambda m, t: True, client=client)
+    r = get(app)
+    assert r.status_code == 503 and "Preview stopped" in r.text
+
+
+def test_cookie_stripped_and_host_rewritten():
+    SEEN.clear()
+    r = get(build(), "/p?x=1", headers={"cookie": "a=1; ", "x-forwarded-host": "spoof"})
+    assert r.status_code == 200
+    h = SEEN["headers"]
+    assert "slc_preview" not in h.get("cookie", "")
+    assert "a=1" in h["cookie"]
+    assert h["host"] == "localhost:3000"
+    assert h["x-forwarded-host"] == HOST
+    assert h["x-forwarded-proto"] == "http"
+    assert SEEN["qs"] == "x=1"
+
+
+def test_only_preview_cookie_removed_entirely():
+    SEEN.clear()
+    get(build())
+    assert "cookie" not in SEEN["headers"]
+
+
+def test_set_cookie_domain_dropped():
+    r = get(build(), "/setc")
+    sc = r.headers.get_list("set-cookie")
+    assert sc == ["b=2; Path=/"]
+
+
+def test_streams_body():
+    r = get(build(), "/big")
+    assert r.status_code == 200 and len(r.content) == 32 * 65536
+
+
+def _ws(app, host=HOST, ck="auto"):
+    h = {"host": host}
+    if ck == "auto":
+        ck = cookie()
+    if ck:
+        h["cookie"] = f"slc_preview={ck}"
+    return TestClient(app, base_url="http://x").websocket_connect("/ws?x=1", headers=h)
+
+
+def _close_code(app, **kw):
+    from starlette.websockets import WebSocketDisconnect
+    with pytest.raises(WebSocketDisconnect) as e:
+        with _ws(app, **kw) as s:
+            s.receive_text()
+    return e.value.code
+
+
+def test_ws_no_cookie_4401():
+    assert _close_code(build(), ck=None) == 4401
+
+
+def test_ws_no_view_4404():
+    assert _close_code(build(can_view=lambda m, t: False)) == 4404
+
+
+def test_ws_unannounced_4404():
+    assert _close_code(build(announced=lambda t: set())) == 4404
+
+
+
+
+def test_ws_relays_to_real_upstream():
+    with Upstream(echo) as up:
+        app = build(resolve=lambda t, p: f"127.0.0.1:{up.port}")
+        with _ws(app) as s:
+            s.send_text("hi")
+            assert s.receive_text() == "hi"
+        assert up.seen["path"] == "/ws?x=1"
+        assert up.seen["headers"]["host"] == "localhost:3000"
+        assert "slc_preview" not in str(up.seen["headers"])
+
+
+def test_ws_stopped_closes():
+    assert _close_code(build(resolve=lambda t, p: None)) == 4404
+
+
+# --- relay_ws ---
+
+class Upstream:
+    """Real local websockets server running in its own thread and loop."""
+
+    def __init__(self, handler, subprotocols=None):
+        self.handler = handler
+        self.subprotocols = subprotocols
+        self.seen = {}
+        self.closed = threading.Event()
+        self.close_code = None
+        self.loop = asyncio.new_event_loop()
+        self.ready = threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self):
+        asyncio.set_event_loop(self.loop)
+
+        async def h(ws):
+            self.seen["headers"] = {k.lower(): v for k, v in ws.request.headers.items()}
+            self.seen["path"] = ws.request.path
+            self.seen["subprotocol"] = ws.subprotocol
+            try:
+                await self.handler(ws)
+            finally:
+                self.closed.set()
+
+        async def main():
+            self.server = await websockets.serve(
+                h, "127.0.0.1", 0, subprotocols=self.subprotocols
+            )
+            self.port = self.server.sockets[0].getsockname()[1]
+            self.ready.set()
+            await self.server.wait_closed()
+
+        self.loop.run_until_complete(main())
+
+    def __enter__(self):
+        self.thread.start()
+        assert self.ready.wait(5)
+        return self
+
+    def __exit__(self, *a):
+        self.loop.call_soon_threadsafe(self.server.close)
+        self.thread.join(5)
+
+
+async def echo(ws):
+    async for m in ws:
+        await ws.send(m)
+
+
+async def echo(ws):
+    async for m in ws:
+        await ws.send(m)
+
+
+def client_for(upstream, path_qs="/ws?x=1", host_port=3000):
+    async def app(scope, receive, send):
+        await relay_ws(scope, receive, send, upstream, path_qs, host_port)
+
+    return TestClient(app)
+
+
+def test_echo_text_and_bytes():
+    with Upstream(echo) as up:
+        with client_for(f"127.0.0.1:{up.port}").websocket_connect("/") as c:
+            c.send_text("hi")
+            assert c.receive_text() == "hi"
+            c.send_bytes(b"\x00\x01")
+            assert c.receive_bytes() == b"\x00\x01"
+        assert up.seen["path"] == "/ws?x=1"
+
+
+def test_subprotocol_passed():
+    with Upstream(echo, subprotocols=["vite-hmr"]) as up:
+        cl = client_for(f"127.0.0.1:{up.port}")
+        with cl.websocket_connect("/", subprotocols=["vite-hmr"]) as c:
+            assert c.accepted_subprotocol == "vite-hmr"
+            c.send_text("a")
+            assert c.receive_text() == "a"
+        assert up.seen["subprotocol"] == "vite-hmr"
+
+
+def test_upstream_down_closes_1011():
+    cl = client_for("127.0.0.1:1")
+    with cl.websocket_connect("/") as c:
+        with pytest.raises(WebSocketDisconnect) as e:
+            c.receive_text()
+    assert e.value.code == 1011
+
+
+def test_client_close_closes_upstream():
+    with Upstream(echo) as up:
+        with client_for(f"127.0.0.1:{up.port}").websocket_connect("/") as c:
+            c.send_text("x")
+            c.receive_text()
+        assert up.closed.wait(5)
+
+
+def test_upstream_close_code_forwarded():
+    async def closer(ws):
+        await ws.close(4000, "bye")
+
+    with Upstream(closer) as up:
+        with client_for(f"127.0.0.1:{up.port}").websocket_connect("/") as c:
+            with pytest.raises(WebSocketDisconnect) as e:
+                c.receive_text()
+    assert e.value.code == 4000
+
+
+def test_no_cookie_forwarded():
+    with Upstream(echo) as up:
+        cl = client_for(f"127.0.0.1:{up.port}", host_port=3000)
+        hdrs = {"cookie": "slc_preview=secret; theme=dark"}
+        with cl.websocket_connect("/", headers=hdrs) as c:
+            c.send_text("x")
+            c.receive_text()
+        h = up.seen["headers"]
+        assert h["host"] == "localhost:3000"
+        assert "slc_preview" not in h.get("cookie", "")
+        assert "secret" not in str(h)
+        assert "theme=dark" in h["cookie"]
+
+
+# --- callback_app ---
+
+CB_HOST = "0123456789ab-3000.preview.localhost"
+
+
+def _cb(host=CB_HOST + ":8787", scheme="http", public="http://app.localhost:8787"):
+    return TestClient(callback_app(DOMAIN, KEY, public), base_url=f"{scheme}://{host}", follow_redirects=False)
+
+
+def _handoff(host=CB_HOST, member="mem_1", p="handoff", ttl=60, tid=TID):
+    return sign(KEY, {"p": p, "h": host, "m": member, "t": tid}, ttl, time.time())
+
+
+def test_callback_sets_cookie():
+    r = _cb().get("/__slcloud/auth", params={"t": _handoff(), "to": "/x?a=1"})
+    assert r.status_code == 302 and r.headers["location"] == "/x?a=1"
+    sc = r.headers["set-cookie"]
+    assert sc.startswith("slc_preview=")
+    assert "HttpOnly" in sc and "samesite=lax" in sc.lower() and "Path=/" in sc
+    assert "Max-Age=43200" in sc and "Domain" not in sc and "Secure" not in sc
+    d = verify(KEY, sc.split(";")[0].split("=", 1)[1], time.time())
+    assert d == {"p": "cookie", "h": CB_HOST, "m": "mem_1", "t": TID}
+
+
+def test_callback_secure_on_https():
+    r = _cb(scheme="https").get("/__slcloud/auth", params={"t": _handoff()})
+    assert "Secure" in r.headers["set-cookie"]
+    r = _cb(public="https://app.example.com").get("/__slcloud/auth", params={"t": _handoff()})
+    assert "Secure" in r.headers["set-cookie"]
+
+
+@pytest.mark.parametrize("to", ["//evil.com", "https://evil.com", "\\\\evil", "/\\evil", "x", ""])
+def test_callback_to_must_be_path(to):
+    r = _cb().get("/__slcloud/auth", params={"t": _handoff(), "to": to})
+    assert r.status_code == 302 and r.headers["location"] == "/"
+
+
+def test_callback_rejects():
+    other = "0123456789ab-4000.preview.localhost"
+    for t, host in ((_handoff(), other + ":8787"), (_handoff(ttl=-1), CB_HOST), ("nope", CB_HOST),
+                    (_handoff(p="cookie"), CB_HOST), (_handoff(tid="t_aaaaaaaaaaaa"), CB_HOST)):
+        r = _cb(host).get("/__slcloud/auth", params={"t": t})
+        assert r.status_code == 400 and "set-cookie" not in r.headers
+
+
+def test_callback_routed_through_app():
+    r = TestClient(build(), base_url=f"http://{CB_HOST}", follow_redirects=False).get(
+        "/__slcloud/auth", params={"t": _handoff(), "to": "/p"})
+    assert r.status_code == 302 and r.headers["location"] == "/p" and "slc_preview=" in r.headers["set-cookie"]
+
+
+# --- store_resolvers ---
+
+def test_store_resolvers(tmp_path):
+    import json
+    from slcloud import members as real_members
+    from slcloud.engine import Engine
+    from slcloud.previews import record_sandbox
+    from slcloud.store import Store
+
+    st = Store(str(tmp_path / "s.db"))
+    eng = Engine(st)
+    ids = {h: real_members.create_member(st, "w_ab12", h, f"{h}@example.com", "member") for h in ("chris", "pat", "sam")}
+    ids["other"] = real_members.create_member(st, "w_zz", "other", "other@example.com", "member")
+    from slcloud import repos, runs
+    from slcloud.auth import Principal
+    repos.add_repo(st, "w_ab12", "https://github.com/acme/app", ids["chris"])
+    t = eng.submit("w_ab12", "https://github.com/acme/app", "Fix it", "claude", "main", owner=ids["chris"])
+    runs.share(st, Principal("w_ab12", "member", ids["chris"], "chris"), t.id, "pat", "view")
+    resolve, announced, can_view, run_ref = store_resolvers(st, None)
+
+    assert resolve(t.id, 3000) is None
+    record_sandbox(st, t.id, "slcloud-abc123")
+    assert resolve(t.id, 3000) == "slcloud-abc123:3000"
+    assert announced(t.id) == set()
+    st.exec("INSERT INTO events(task, kind, data, at) VALUES(?,?,?,?)",
+            (t.id, "preview", json.dumps({"port": 3000, "label": "app"}), "now"))
+    assert announced(t.id) == {3000}
+
+    assert can_view(ids["chris"], t.id) and can_view(ids["pat"], t.id)
+    assert not can_view(ids["sam"], t.id) and not can_view(ids["other"], t.id)
+    assert not can_view("m_nobody", t.id) and not can_view(ids["chris"], "t_nope")
+    runs.unshare(st, Principal("w_ab12", "member", ids["chris"], "chris"), t.id, "pat")
+    assert not can_view(ids["pat"], t.id)  # rechecked every call
+    st.exec("UPDATE members SET locked=1 WHERE id=?", (ids["chris"],))
+    assert not can_view(ids["chris"], t.id)
+    assert run_ref(t.id) == f"chris/{t.name}" and run_ref("t_nope") == "t_nope"

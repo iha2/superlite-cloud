@@ -1,0 +1,114 @@
+import json
+
+import test_worker as tw
+from test_worker import env, submit  # noqa: F401 - fixture
+from slcloud import previews, worker
+
+FAKE = tw.FAKE_CLAUDE.replace(
+    'open("out.txt", "a")',
+    '''say({{"type": "assistant", "session_id": sess, "message": {{"content": [
+    {{"type": "tool_use", "name": "Bash", "input": {{"command": "superlite-cli preview 3000 web"}}}}]}}}})
+if prompt.startswith("boom"):
+    sys.exit(3)
+open("out.txt", "a")''', 1)
+
+
+class Named:
+    """Wraps a runner and announces a container name, as DockerRunner does."""
+    def __init__(self, inner, store, task_ids, seen):
+        self.inner, self.store, self.seen, self.envs = inner, store, seen, []
+
+    def workdir_for(self, d):
+        return self.inner.workdir_for(d)
+
+    def start(self, job, on_name=None):
+        if on_name and job.command and "claude" in job.command[0]:
+            self.envs.append(job.env)
+            on_name("slcloud-abc123")
+            self.seen.append(self.store.query("SELECT task, container FROM sandboxes"))
+        return self.inner.start(job)
+
+
+def _prep(env, monkeypatch):
+    # fixture wrote the old fake claude; rewrite it
+    claude = env.tmp / "bin" / "claude"
+    claude.write_text(FAKE.format(py=__import__("sys").executable, log=env.tmp / "claude.log"))
+    seen = []
+    env.deps.runner = Named(env.deps.runner, env.store, None, seen)
+    env.deps.settings.public_url = "http://localhost:8787"
+    env.deps.settings.preview_domain = "preview.localhost"
+    env.named = env.deps.runner
+    return seen
+
+
+def previews_of(env, tid):
+    return [json.loads(r["data"]) for r in env.store.query(
+        "SELECT data FROM events WHERE task=? AND kind='preview'", (tid,))]
+
+
+def test_one_preview_event_and_row_lifecycle(env, monkeypatch):
+    seen = _prep(env, monkeypatch)
+    t = submit(env, "go")
+    worker.run_task(t, env.deps)
+    evs = previews_of(env, t.id)
+    assert len(evs) == 1 and evs[0]["port"] == 3000 and evs[0]["label"] == "web"
+    assert evs[0]["url"] == f"http://{t.id.removeprefix('t_')}-3000.preview.localhost:8787/"
+    assert seen and seen[0][0]["task"] == t.id  # row existed while the turn ran
+    assert previews.live_container(env.store, t.id) is None
+
+
+def test_row_cleared_when_turn_fails(env, monkeypatch):
+    _prep(env, monkeypatch)
+    t = submit(env, "boom")
+    worker.run_task(t, env.deps)
+    assert previews.live_container(env.store, t.id) is None
+
+
+def test_row_cleared_when_run_raises(env, monkeypatch):
+    _prep(env, monkeypatch)
+    t = submit(env, "go")
+    monkeypatch.setattr(worker, "_announce", lambda *a: 1 / 0)
+    worker.run_task(t, env.deps)
+    assert previews.live_container(env.store, t.id) is None
+
+
+def test_preview_env_and_prompt_hint(env, monkeypatch):
+    _prep(env, monkeypatch)
+    t = submit(env, "go")
+    worker.run_task(t, env.deps)
+    url = env.named.envs[0]["SLCLOUD_PREVIEW_URL"]
+    assert url == f"http://{{id}}-{{port}}.preview.localhost:8787/".replace("{id}", t.id.removeprefix("t_"))
+    assert worker._PREVIEW_HINT.strip() == ("To share a running server for testing, run "
+        "`superlite-cli preview <port> [label]` after it listens on 0.0.0.0.")
+
+
+class Plain:
+    """A runner whose start() predates on_name."""
+    def __init__(self, inner):
+        self.inner = inner
+
+    def workdir_for(self, d):
+        return self.inner.workdir_for(d)
+
+    def start(self, job):
+        return self.inner.start(job)
+
+
+def test_runner_without_on_name_still_completes(env, monkeypatch):
+    _prep(env, monkeypatch)
+    env.deps.runner = Plain(env.named.inner)
+    t = submit(env, "go")
+    worker.run_task(t, env.deps)
+    assert env.store.query("SELECT status FROM tasks WHERE id=?", (t.id,))[0]["status"] != "failed"
+    assert env.store.query("SELECT * FROM sandboxes") == []
+
+
+def test_accepts_on_name_tracks_current_start_not_type():
+    class R:
+        def start(self, job, on_name=None):
+            pass
+
+    r = R()
+    assert worker._accepts_on_name(r) is True
+    r.start = lambda job: None
+    assert worker._accepts_on_name(r) is False

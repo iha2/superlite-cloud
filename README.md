@@ -212,6 +212,9 @@ Set these in `.env`. Provider keys are never set here: store them with `slcloud 
 | `SLCLOUD_DOCKER_BIN` | `docker` | The container CLI for sandboxes: `docker` or `podman` |
 | `SLCLOUD_DOCKER_SOCK` | `/var/run/docker.sock` | Host socket mounted into the worker. For Podman: `/run/user/<uid>/podman/podman.sock` |
 | `SLCLOUD_WORKER_IMAGE` | `slcloud-worker:0.1.0` | The sandbox image |
+| `SLCLOUD_PREVIEW_DOMAIN` | `preview.<host of SLCLOUD_URL>` | Domain for run preview URLs, see "Run previews" |
+| `SLCLOUD_SANDBOX_NETWORK` | empty (Compose sets `slcloud-sandbox`) | Container network sandboxes join, so the server can reach their dev servers |
+| `SLCLOUD_SANDBOX_SUBNET` | empty (Compose sets `10.89.42.0/24`) | That network's subnet. The server refuses requests that come from it |
 
 The worker periodically probes the configured sandbox image (or the worker host in process
 mode) and publishes its agent versions in the shared data directory. The operator token page
@@ -228,6 +231,18 @@ these checks. `NO_PROXY` routes directly, still to the verified IP. Private and 
 allowed; only webhooks refuse private addresses. HTTPS proxy TLS certificates must chain to the
 system trust store. Credential helpers, custom SSH identities, and custom CA settings configured
 in global Git/SSH configuration are unavailable to these checks.
+
+### Run previews
+
+An agent can publish a dev server it started in its sandbox by running `superlite-cli preview <port> [label]`. The run then shows a link, `https://<run id>-<port>.preview.<domain>/`, that only people who can view the run can open. A preview is live while the run's sandbox is up; after that the link shows a "Preview stopped" page. The dev server must listen on `0.0.0.0`, not only on `localhost`.
+
+Setup:
+
+- DNS: point a wildcard record `*.preview.<domain>` at the same machine as `<domain>`. To use another name, set `SLCLOUD_PREVIEW_DOMAIN`.
+- TLS: the `https` profile's Caddy issues each certificate on demand, after asking the server (`/internal/preview-ask`) whether the host is a real preview host. That is already in the `Caddyfile`. For one wildcard certificate instead, build Caddy with your DNS provider's module and use `tls { dns <provider> ... }` on the `*.preview.` site.
+- Prefer a separate registrable domain for previews (for example `example-previews.net`, with `SLCLOUD_PREVIEW_DOMAIN` set to it) if you control one. Browsers then treat previews as a different site from the app. Under a subdomain of the app domain, previews are same-site with it; the session cookie is host-locked on https for that reason (see SECURITY.md).
+- Local: `*.preview.localhost` resolves to your machine in most browsers, so `http://<run id>-<port>.preview.localhost:8787/` works with the defaults.
+- Compose creates the `slcloud-sandbox` network (`10.89.42.0/24`) and starts sandboxes on it. Outside Compose, set `SLCLOUD_SANDBOX_NETWORK` and `SLCLOUD_SANDBOX_SUBNET` yourself.
 
 ### Using Podman
 

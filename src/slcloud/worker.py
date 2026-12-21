@@ -4,6 +4,7 @@ and hands the branch back through the shared repo cache."""
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import logging
 import os
 import shutil
@@ -14,7 +15,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from slcloud import files, filestore, gitops, names, repocache, repos
+from urllib.parse import urlsplit
+
+from slcloud import files, filestore, gitops, names, previews, repocache, repos
 from slcloud.adapters import PLAN_MARKER, get_adapter, is_question, redact
 from slcloud.capture import Capture
 from slcloud.drivers import get_driver
@@ -246,10 +249,27 @@ def run_task(task, deps: Deps):
                 status = deps.engine._load(task.id).status
             except Exception:  # noqa: BLE001
                 status = None
+        if box.get("sandbox") is not None:
+            box["sandbox"].clear()
         _record_metrics(task, deps, status, box)
         if not keep:
             shutil.rmtree(run_dir, ignore_errors=True)
             remove_state(run_dir)
+
+
+_PREVIEW_HINT = ("\n\nTo share a running server for testing, run `superlite-cli preview <port> [label]` "
+                 "after it listens on 0.0.0.0.")
+
+
+def _announce(task, deps: Deps, ev: dict) -> None:
+    found = previews.detect_preview(ev)
+    if found is None:
+        return
+    port, label = found
+    u = urlsplit(getattr(deps.settings, "public_url", "") or "http://localhost")
+    url = previews.preview_url(task.id, port, previews.preview_domain(deps.settings),
+                               u.scheme or "http", u.port)
+    deps.engine.add_live_event(task.id, "preview", {"port": port, "label": label, "url": url})
 
 
 def _turn_end(ev: dict) -> str | None:
@@ -260,9 +280,20 @@ def _turn_end(ev: dict) -> str | None:
     return kind if kind in ("done", "error") else None
 
 
+def _accepts_on_name(runner) -> bool:
+    """Whether runner.start takes `on_name` (injected or older runners may not); inspected per call."""
+    try:
+        params = inspect.signature(runner.start).parameters
+    except (TypeError, ValueError):
+        return False
+    return "on_name" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 class _Sandbox:
     def __init__(self, task, deps: Deps, run_dir: str, cache, env: dict[str, str]):
         self.deps, self.run_dir, self.env = deps, run_dir, env
+        self.task_id, self.containers = getattr(task, "id", None), []
         self.mounts = [Mount(cache.path, cache.path, True)]
 
     @property
@@ -276,7 +307,23 @@ class _Sandbox:
                    self.run_dir, mounts=list(self.mounts))
 
     def start(self, command: list[str]):
-        return self.deps.runner.start(self.job(command))
+        """The long-lived agent process: its container is registered so previews can reach it."""
+        job = self.job(command)
+        if _accepts_on_name(self.deps.runner):
+            return self.deps.runner.start(job, on_name=self._named)
+        return self.deps.runner.start(job)
+
+    def _named(self, name: str) -> None:
+        self.containers.append(name)
+        previews.record_sandbox(self.deps.engine.store, self.task_id, name)
+
+    def clear(self) -> None:
+        for name in self.containers:
+            try:
+                previews.clear_sandbox(self.deps.engine.store, self.task_id, name)
+            except Exception:  # noqa: BLE001 - cleanup must not mask the run's outcome
+                pass
+        self.containers.clear()
 
     def sh(self, command: list[str], env: dict[str, str] | None = None) -> None:
         p = self.deps.runner.start(self.job(command, env))
@@ -408,7 +455,11 @@ def _run_task(task, deps: Deps, run_dir: str, box: dict | None = None):
         except Rejected as e:
             return _fail(task, deps, str(e))
         cache = repocache.cache_for(st.data_dir, task.ws, task.repo)
-        sb = _Sandbox(task, deps, run_dir, cache, {**adapter.env, adapter.key_env_for(key): key})
+        penv = ({"SLCLOUD_PREVIEW_URL": previews.url_template(st).replace("{id}", task.id.removeprefix("t_"))}
+                if getattr(st, "public_url", None) else {})
+        sb = _Sandbox(task, deps, run_dir, cache, {
+            **adapter.env, adapter.key_env_for(key): key, **penv})
+        box["sandbox"] = sb
         if not task.base or task.base.startswith("-") or any(c.isspace() or ord(c) < 32 for c in task.base):
             return _fail(task, deps, "invalid base")  # never let a base act as a git option
         state = {"name": task.name}
@@ -430,7 +481,7 @@ def _run_task(task, deps: Deps, run_dir: str, box: dict | None = None):
                     files.drop_refs(cache, task.id)
                     filestore.clear(eng.store, task.id)
         else:
-            prompt, session = task.prompt, None
+            prompt, session = task.prompt + _PREVIEW_HINT, None
             shutil.rmtree(run_dir, ignore_errors=True)
             remove_state(run_dir)
             os.makedirs(os.path.dirname(run_dir), exist_ok=True)
@@ -486,6 +537,7 @@ def _run_task(task, deps: Deps, run_dir: str, box: dict | None = None):
                     end = _turn_end(ev) or end
                     if _turn_end(ev) is None:
                         cap.feed(ev)
+                        _announce(task, deps, ev)
                 if end or cancel.is_set():
                     break
         finally:
@@ -499,6 +551,7 @@ def _run_task(task, deps: Deps, run_dir: str, box: dict | None = None):
                 driver.stop()
         proc = getattr(driver, "proc", None)
         r = proc.wait() if proc is not None else None
+        sb.clear()  # the turn's container is gone; the preview is stopped
         if cancel.is_set() or _cancelled(task, deps):
             return _gone(task, deps)
         if r is not None and r.timed_out:

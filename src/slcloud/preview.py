@@ -1,0 +1,376 @@
+"""Run previews: the Host-routed HTTP and websocket proxy, the preview-host auth callback and the
+store-backed resolvers.
+
+Every request is gated: a valid `slc_preview` cookie for this host and run, current view access
+on the run, an announced port and a live sandbox. The cookie never reaches the upstream.
+"""
+from __future__ import annotations
+
+import asyncio
+import html
+import re
+import time
+from collections.abc import Callable
+from urllib.parse import quote
+
+import httpx
+import websockets
+from starlette.requests import Request
+from starlette.responses import PlainTextResponse, RedirectResponse, Response
+from starlette.routing import Route
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+from .previews import (announced_ports, bare_host, live_container, parse_preview_host, sign, verify)
+
+COOKIE_TTL = 43200
+_now = time.time
+
+
+def safe_to(to: str | None) -> str:
+    """Only a same-origin absolute path survives; anything else becomes '/'."""
+    if not to or not to.startswith("/") or to.startswith("//"):
+        return "/"
+    if "\\" in to or any(ord(c) < 32 or ord(c) == 127 for c in to):
+        return "/"
+    return to
+
+
+def callback_app(domain: str, key: bytes, public_url: str = "") -> ASGIApp:
+    """`/__slcloud/auth` on a preview host: trade a handoff token for the host-only cookie."""
+    https = public_url.lower().startswith("https://")
+
+    async def auth(request: Request) -> Response:
+        host = bare_host(request.headers.get("host") or "")
+        data = verify(key, request.query_params.get("t", ""), _now())
+        parsed = parse_preview_host(host, domain)
+        if (not data or parsed is None or data.get("p") != "handoff"
+                or data.get("h") != host or data.get("t") != parsed[0]
+                or not isinstance(data.get("m"), str)):
+            return PlainTextResponse("Invalid or expired link", status_code=400)
+        value = sign(key, {"p": "cookie", "h": host, "m": data["m"], "t": data["t"]}, COOKIE_TTL, _now())
+        resp = RedirectResponse(safe_to(request.query_params.get("to")), 302)
+        secure = https or request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
+        resp.set_cookie("slc_preview", value, max_age=COOKIE_TTL, path="/", httponly=True,
+                        samesite="lax", secure=secure)
+        return resp
+
+    inner = Route("/__slcloud/auth", auth, methods=["GET"])
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and inner.matches(scope)[0].name == "FULL":
+            await inner.handle(scope, receive, send)
+        elif scope["type"] == "http":
+            await PlainTextResponse("Not found", status_code=404)(scope, receive, send)
+
+    return app
+
+
+# --- websocket relay -----------------------------------------------------
+
+_WS_COOKIE = re.compile(r"^\s*slc_preview=")
+_WS_SKIP = {
+    "host", "cookie", "connection", "upgrade", "origin", "sec-websocket-key",
+    "sec-websocket-version", "sec-websocket-protocol", "sec-websocket-extensions",
+}
+
+
+def _ws_upstream_headers(scope: Scope, host_port: int) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    cookies: list[str] = []
+    for k, v in scope.get("headers", []):
+        k, v = k.decode("latin-1").lower(), v.decode("latin-1")
+        if k == "cookie":
+            cookies += [c for c in v.split(";") if c.strip() and not _WS_COOKIE.match(c)]
+        elif k not in _WS_SKIP and not k.startswith("x-forwarded-"):
+            out.append((k, v))
+    if cookies:
+        out.append(("cookie", ";".join(cookies).strip()))
+    host = dict(scope.get("headers", [])).get(b"host", b"").decode("latin-1")
+    out.append(("x-forwarded-host", host))
+    out.append(("x-forwarded-proto", "https" if scope.get("scheme") == "wss" else "http"))
+    return out
+
+
+async def relay_ws(scope: Scope, receive: Receive, send: Send, upstream: str,
+                   path_qs: str, host_port: int) -> None:
+    msg = await receive()
+    if msg["type"] != "websocket.connect":
+        return
+    host, _, port = upstream.rpartition(":")
+    if not path_qs.startswith("/"):
+        path_qs = "/" + path_qs
+    try:
+        up = await websockets.connect(
+            f"ws://localhost:{host_port}{path_qs}",
+            host=host, port=int(port),
+            subprotocols=[websockets.Subprotocol(p) for p in scope.get("subprotocols", [])] or None,
+            additional_headers=_ws_upstream_headers(scope, host_port),
+            origin=None, compression=None, max_size=None, open_timeout=10,
+        )
+    except Exception:
+        await send({"type": "websocket.accept"})
+        await send({"type": "websocket.close", "code": 1011})
+        return
+
+    await send({"type": "websocket.accept", "subprotocol": up.subprotocol})
+
+    async def client_to_up() -> None:
+        while True:
+            m = await receive()
+            if m["type"] == "websocket.disconnect":
+                await up.close(m.get("code") or 1000)
+                return
+            if m.get("text") is not None:
+                await up.send(m["text"])
+            elif m.get("bytes") is not None:
+                await up.send(m["bytes"])
+
+    async def up_to_client() -> None:
+        try:
+            async for data in up:
+                if isinstance(data, str):
+                    await send({"type": "websocket.send", "text": data})
+                else:
+                    await send({"type": "websocket.send", "bytes": bytes(data)})
+        except websockets.ConnectionClosedError:
+            pass
+        code = up.close_code if up.close_code not in (None, 1005, 1006) else 1000
+        if up.close_code == 1006:
+            code = 1011
+        await send({"type": "websocket.close", "code": code})
+
+    tasks = [asyncio.create_task(client_to_up()), asyncio.create_task(up_to_client())]
+    try:
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await up.close()
+
+
+# --- http proxy ----------------------------------------------------------
+
+COOKIE = "slc_preview"
+AUTH_PATH = "/__slcloud/auth"
+HOP = frozenset({"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te",
+                 "trailer", "trailers", "transfer-encoding", "upgrade", "proxy-connection"})
+DROP_IN = HOP | {"host", "forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip"}
+
+
+def _named_in_connection(headers) -> set[str]:
+    out: set[str] = set()
+    for k, v in headers:
+        if k.lower() == b"connection":
+            out |= {t.strip().lower() for t in v.decode("latin-1").split(",") if t.strip()}
+    return out
+
+
+def _hdr(scope: Scope, name: bytes) -> str:
+    for k, v in scope["headers"]:
+        if k.lower() == name:
+            return v.decode("latin-1")
+    return ""
+
+
+def _cookie_value(scope: Scope) -> str | None:
+    for k, v in scope["headers"]:
+        if k.lower() == b"cookie":
+            for part in v.decode("latin-1").split(";"):
+                name, _, val = part.strip().partition("=")
+                if name == COOKIE:
+                    return val
+    return None
+
+
+def _strip_cookie(value: bytes) -> bytes:
+    parts = [p for p in value.decode("latin-1").split(";") if p.strip().partition("=")[0].strip() != COOKIE]
+    return ";".join(parts).strip().encode("latin-1")
+
+
+def _set_cookie_ok(value: bytes) -> bool:
+    attrs = [a.strip().lower() for a in value.decode("latin-1").split(";")]
+    if any(a.partition("=")[0].strip() == "domain" for a in attrs[1:]):
+        return False  # cookie tossing onto the parent domain
+    return attrs[0].partition("=")[0].strip() != COOKIE
+
+
+async def _text(send: Send, status: int, body: str, ctype: str = "text/html; charset=utf-8") -> None:
+    data = body.encode()
+    await send({"type": "http.response.start", "status": status, "headers": [
+        (b"content-type", ctype.encode()), (b"content-length", str(len(data)).encode()),
+        (b"cache-control", b"no-store")]})
+    await send({"type": "http.response.body", "body": data})
+
+
+def make_preview_app(domain: str, key: bytes, public_url: str,
+                     resolve: Callable[[str, int], str | None],
+                     announced: Callable[[str], set[int]],
+                     can_view: Callable[[str, str], bool],
+                     client: httpx.AsyncClient | None = None,
+                     run_ref: Callable[[str], str] | None = None) -> ASGIApp:
+    public = public_url.rstrip("/")
+    callback = callback_app(domain, key, public)
+    own: list[httpx.AsyncClient] = []
+
+    def _client() -> httpx.AsyncClient:
+        if client is not None:
+            return client
+        if not own:
+            own.append(httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=None), follow_redirects=False))
+        return own[0]
+
+    async def aclose() -> None:
+        while own:
+            await own.pop().aclose()
+
+    async def deny(scope: Scope, send: Send, status: int, ws_code: int, tid: str = "") -> None:
+        if scope["type"] == "websocket":
+            await send({"type": "websocket.close", "code": ws_code})
+        elif status == 503:
+            ref = html.escape(quote(run_ref(tid) if run_ref else tid, safe="/"))
+            await _text(send, 503, "<!doctype html><title>Preview stopped</title><h1>Preview stopped</h1>"
+                        '<p>This run is not running, so nothing is listening on this port.</p>'
+                        "<p>Dev servers must listen on 0.0.0.0, not only on localhost.</p>"
+                        f'<p><a href="{html.escape(public)}/runs/{ref}">Open the run</a></p>')
+        else:
+            await _text(send, 404, "<!doctype html><title>Preview not found</title><h1>Preview not found</h1>")
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] not in ("http", "websocket"):
+            return
+        raw_host = _hdr(scope, b"host").lower()
+        host = bare_host(raw_host)
+        parsed = parse_preview_host(raw_host, domain)
+        if parsed is None:
+            return await deny(scope, send, 404, 4404)
+        tid, port = parsed
+        path = scope["path"]
+        if scope["type"] == "http" and path == AUTH_PATH:
+            if callback is None:
+                return await deny(scope, send, 404, 4404)
+            return await callback(scope, receive, send)
+
+        tok = _cookie_value(scope)
+        claims = verify(key, tok, _now()) if tok else None
+        if not claims or claims.get("p") != "cookie" or claims.get("h") != host or claims.get("t") != tid or not isinstance(claims.get("m"), str):
+            if scope["type"] == "websocket":
+                return await deny(scope, send, 404, 4401)
+            to = "/" + path.lstrip("/")
+            if scope.get("query_string"):
+                to += "?" + scope["query_string"].decode("latin-1")
+            loc = f"{public}/web/api/preview-auth?host={quote(raw_host, safe='')}&to={quote(to, safe='')}"
+            await send({"type": "http.response.start", "status": 302, "headers": [
+                (b"location", loc.encode("latin-1")), (b"cache-control", b"no-store"), (b"content-length", b"0")]})
+            return await send({"type": "http.response.body", "body": b""})
+        if not can_view(claims["m"], tid) or port not in announced(tid):
+            return await deny(scope, send, 404, 4404)
+        upstream = resolve(tid, port)
+        if upstream is None:
+            return await deny(scope, send, 503, 4404, tid)
+
+        raw = scope.get("raw_path") or path.encode()
+        if not raw.startswith(b"/"):
+            raw = b"/" + raw
+        qs = scope.get("query_string") or b""
+        if scope["type"] == "websocket":
+            pq = raw.decode("latin-1") + ("?" + qs.decode("latin-1") if qs else "")
+            return await relay_ws(scope, receive, send, upstream, pq, port)
+
+        drop = DROP_IN | _named_in_connection(scope["headers"])
+        headers: list[tuple[bytes, bytes]] = []
+        for k, v in scope["headers"]:
+            n = k.decode("latin-1").lower()
+            if n in drop:
+                continue
+            if n == "cookie":
+                v = _strip_cookie(v)
+                if not v:
+                    continue
+            headers.append((k, v))
+        headers += [(b"host", f"localhost:{port}".encode()), (b"x-forwarded-host", raw_host.encode("latin-1")),
+                    (b"x-forwarded-proto", scope.get("scheme", "http").encode())]
+        client_ip = (scope.get("client") or ("", 0))[0]
+        if client_ip:
+            headers.append((b"x-forwarded-for", client_ip.encode()))
+
+        async def body():
+            while True:
+                msg = await receive()
+                if msg["type"] == "http.disconnect":
+                    return
+                if msg.get("body"):
+                    yield msg["body"]
+                if not msg.get("more_body"):
+                    return
+
+        url = httpx.URL(f"http://{upstream}").copy_with(raw_path=raw + (b"?" + qs if qs else b""))
+        started = False
+        try:
+            c = _client()
+            req = c.build_request(scope["method"], url, headers=headers,
+                                  content=body() if scope["method"] not in ("GET", "HEAD") else None)
+            resp = await c.send(req, stream=True)
+            try:
+                out_drop = HOP | _named_in_connection(resp.headers.raw)
+                out = []
+                for k, v in resp.headers.raw:
+                    n = k.decode("latin-1").lower()
+                    if n in out_drop or (n == "set-cookie" and not _set_cookie_ok(v)):
+                        continue
+                    out.append((k, v))
+                await send({"type": "http.response.start", "status": resp.status_code, "headers": out})
+                started = True
+                async for chunk in resp.aiter_raw():
+                    await send({"type": "http.response.body", "body": chunk, "more_body": True})
+                await send({"type": "http.response.body", "body": b""})
+            finally:
+                await resp.aclose()
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            if not started:
+                await deny(scope, send, 503, 4404, tid)
+        except httpx.HTTPError:
+            if not started:
+                await _text(send, 502, "preview upstream error", "text/plain; charset=utf-8")
+
+    app.aclose = aclose  # type: ignore[attr-defined]
+    return app
+
+
+# --- store-backed resolvers ----------------------------------------------
+
+def store_resolvers(store, settings):
+    """(resolve, announced, can_view, run_ref) over the Store; see make_preview_app."""
+    from .auth import Principal
+    from .runs import get_run
+
+    def resolve(task: str, port: int) -> str | None:
+        c = live_container(store, task)
+        return f"{c}:{port}" if c else None
+
+    def announced(task: str) -> set[int]:
+        return announced_ports(store, task)
+
+    def can_view(member: str, task: str) -> bool:
+        try:
+            rows = store.query(
+                "SELECT m.workspace, m.role, m.handle, m.locked, m.removed FROM members m WHERE m.id=? AND "
+                "NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.id=m.workspace AND w.deleted_at IS NOT NULL)",
+                (member,))
+            if not rows or rows[0]["locked"] or rows[0]["removed"]:
+                return False
+            r = rows[0]
+            who = Principal(workspace=r["workspace"], role=r["role"], member=member, handle=r["handle"])
+            get_run(store, who, task, need="view")
+            return True
+        except Exception:
+            return False
+
+    def run_ref(task: str) -> str:
+        rows = store.query("SELECT t.name, m.handle FROM tasks t LEFT JOIN members m ON m.id=t.owner "
+                           "WHERE t.id=?", (task,))
+        if rows and rows[0]["handle"]:
+            return f"{rows[0]['handle']}/{rows[0]['name']}"
+        return task
+
+    return resolve, announced, can_view, run_ref

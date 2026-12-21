@@ -276,6 +276,19 @@ export function RunView({ ws }: { ws?: string }) {
         <Text type="supporting">
           {`Started by ${run.started_by} · owned by ${run.owner_handle} · ${run.repo} · ${run.agent}`}
         </Text>
+        {(run.previews ?? []).length > 0 ? (
+          <Stack gap={1} data-testid="run-previews">
+            {(run.previews ?? []).map((pv) => (
+              <Stack key={`${pv.port}-${pv.url}`} direction="horizontal" gap={2} align="center">
+                <Text type="supporting">{`Preview: ${pv.label || pv.port}`}</Text>
+                {/^https?:\/\//i.test(pv.url) ? (
+                  <Link href={pv.url} target="_blank" rel="noopener">{pv.url}</Link>
+                ) : null}
+                <Badge label={pv.live ? "live" : "stopped"} className={styles.square} />
+              </Stack>
+            ))}
+          </Stack>
+        ) : null}
         <TabList value={cur} onChange={(v: string) => setTab(v as TabId)} hasDivider role="tablist">
           {tabs.map((t) => (
             <Tab key={t} value={t} label={TAB_LABEL[t]} panelId={`${tabsId}-${t}`} />

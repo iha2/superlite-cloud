@@ -32,6 +32,7 @@ TABLES = {
                     "updated_by TEXT, updated_at TEXT)",
     "operators": "operators(member TEXT PRIMARY KEY, granted_by TEXT, at TEXT)",
     "run_usage": "run_usage(id INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT NOT NULL, usage TEXT NOT NULL, at TEXT)",
+    "sandboxes": "sandboxes(task TEXT PRIMARY KEY, container TEXT NOT NULL, started TEXT NOT NULL)",
 }
 
 # (table, column, type) in the order they are reported

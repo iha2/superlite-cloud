@@ -10,10 +10,11 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from slcloud import accounts, auth, members
+from slcloud.webauth import request_sid
 from slcloud.errors import Forbidden, HandleTaken
 
 from . import common
-from .common import COOKIE, ApiError, audit, deps_of, err, need_admin, need_session
+from .common import COOKIE, ApiError, audit, cookie_name, deps_of, err, need_admin, need_session
 
 router = APIRouter()
 _pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="slcloud-web-scrypt")
@@ -41,8 +42,9 @@ def _s(b: dict, key: str) -> str:
 
 def _with_cookie(request: Request, sid: str) -> JSONResponse:
     resp = JSONResponse({}, headers={"Cache-Control": "no-store"})
-    secure = deps_of(request)["settings"].public_url.lower().startswith("https://")
-    resp.set_cookie(COOKIE, sid, max_age=MAX_AGE, httponly=True, samesite="strict", secure=secure, path="/")
+    url = deps_of(request)["settings"].public_url
+    secure = url.lower().startswith("https://")
+    resp.set_cookie(cookie_name(url), sid, max_age=MAX_AGE, httponly=True, samesite="strict", secure=secure, path="/")
     return resp
 
 
@@ -58,11 +60,15 @@ async def signin(request: Request):
 
 @router.post("/signout")
 async def signout(request: Request):
-    sid = request.cookies.get(COOKIE)
+    settings = deps_of(request)["settings"]
+    sid, _ = request_sid(deps_of(request)["store"], settings, request)
     if sid:
         accounts.sign_out(deps_of(request)["store"], sid)
     resp = JSONResponse({}, headers={"Cache-Control": "no-store"})
-    resp.delete_cookie(COOKIE, path="/", httponly=True, samesite="strict")
+    name = cookie_name(settings.public_url)
+    resp.delete_cookie(name, path="/", httponly=True, samesite="strict", secure=name != COOKIE)
+    if name != COOKIE:  # also clear a leftover pre-migration plain `sid`
+        resp.delete_cookie(COOKIE, path="/", httponly=True, samesite="strict")
     return resp
 
 

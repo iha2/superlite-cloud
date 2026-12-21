@@ -1,0 +1,199 @@
+import hmac
+import inspect
+import json
+import re
+
+import pytest
+
+from slcloud import previews
+from slcloud.config import Settings, load_settings
+from slcloud.previews import (announced_ports, bare_host, clear_sandbox, detect_preview, live_container,
+                              parse_preview_host, preview_key, preview_url, previews_for, record_sandbox,
+                              sign, url_template, verify)
+from slcloud.store import Store
+
+D = "preview.localhost"
+
+
+def test_parse_ok():
+    assert parse_preview_host("0123456789ab-3000.preview.localhost:8787", D) == ("t_0123456789ab", 3000)
+    assert parse_preview_host("0123456789ab-65535.preview.localhost", D) == ("t_0123456789ab", 65535)
+
+
+@pytest.mark.parametrize("h", [
+    "0123456789ab-0.preview.localhost", "0123456789ab-65536.preview.localhost",
+    "0123456789ab-03000.preview.localhost", "XYZ-3000.preview.localhost",
+    "a.0123456789ab-3000.preview.localhost", "0123456789ab-3000.preview.localhost.evil.com",
+    "evil.com", "", "preview.localhost", "0123456789ab-3000.preview.localhost:abc",
+    "0123456789ab-3000.preview.localhost:", "0123456789ab-3000.preview.localhost:1:2",
+])
+def test_parse_rejects(h):
+    assert parse_preview_host(h, D) is None
+
+
+def test_parse_case_insensitive():
+    assert parse_preview_host("0123456789AB-3000.PREVIEW.LOCALHOST", D) == ("t_0123456789ab", 3000)
+    assert parse_preview_host("0123456789ab-3000.preview.localhost", "PREVIEW.LOCALHOST") == ("t_0123456789ab", 3000)
+
+
+def test_preview_url():
+    assert preview_url("t_0123456789ab", 3000, D, "http", 8787) == "http://0123456789ab-3000.preview.localhost:8787/"
+    assert preview_url("t_0123456789ab", 5173, "preview.example.com", "https") == "https://0123456789ab-5173.preview.example.com/"
+
+
+def ev(port, label=None, kind="preview"):
+    d = {"port": port}
+    if label is not None:
+        d["label"] = label
+    return {"kind": kind, "data": d}
+
+
+def test_previews_for():
+    r = previews_for("t_0123456789ab", [ev(3000, "dashboard")], True, D, "http", 8787)
+    assert r == [{"port": 3000, "label": "dashboard", "url": "http://0123456789ab-3000.preview.localhost:8787/", "live": True}]
+    assert previews_for("t_0123456789ab", [ev(3000, "x")], False, D)[0]["live"] is False
+
+
+def test_previews_relabel():
+    r = previews_for("t_0123456789ab", [ev(3000, "a"), ev(4000, "c"), ev(3000, "b")], True, D)
+    assert [(p["port"], p["label"]) for p in r] == [(3000, "b"), (4000, "c")]
+
+
+def test_previews_ignore_bad():
+    evs = [ev("3000", "s"), ev(0), ev(65536), ev(True), ev(3000.0), ev(5000, "x", kind="tool"),
+           {"kind": "preview"}, {"kind": "preview", "data": "x"}, ev(6000, "ok")]
+    assert [p["port"] for p in previews_for("t_0123456789ab", evs, True, D)] == [6000]
+
+
+def bash(target, tool="Bash"):
+    return {"kind": "tool", "tool": tool, "target": target}
+
+
+def test_detect_variants():
+    assert detect_preview(bash("superlite-cli preview 3000 dashboard")) == (3000, "dashboard")
+    assert detect_preview(
+        bash("bash /opt/superlite/skills/swarm/scripts/superlite-cli preview 5173")
+    ) == (5173, "")
+    assert detect_preview({"kind": "text", "text": "superlite-cli preview 3000"}) is None
+    assert detect_preview(bash("cd app && superlite-cli preview 3000 my app")) == (3000, "my app")
+    assert detect_preview(bash("npm run dev & superlite-cli preview 3000 web")) == (3000, "web")
+    assert detect_preview(bash('superlite-cli preview 3000 "Admin UI"')) == (3000, "Admin UI")
+    assert detect_preview(bash("superlite-cli preview 3000 web; echo done")) == (3000, "web")
+    for tool in ["bash", "shell", "run_shell_command", "command_execution", "BASH"]:
+        assert detect_preview(bash("superlite-cli preview 3000 web", tool=tool)) == (3000, "web")
+
+
+def test_detect_rejects():
+    assert detect_preview(bash("superlite-cli preview 0")) is None
+    assert detect_preview(bash("superlite-cli preview 70000")) is None
+    assert detect_preview(bash("superlite-cli previewer 3000")) is None
+    assert detect_preview(bash("echo superlite-cli-preview 3000")) is None
+    assert detect_preview(bash("superlite-cli preview 3000", tool="Edit")) is None
+    assert detect_preview({"kind": "tool", "tool": "Bash"}) is None
+    assert detect_preview({"kind": "tool", "tool": "Bash", "target": None}) is None
+
+
+def test_label_clamped():
+    assert detect_preview(bash("superlite-cli preview 3000 he\x07llo")) == (3000, "hello")
+    assert detect_preview(bash("superlite-cli preview 3000 " + "x" * 100)) == (3000, "x" * 60)
+
+
+K = preview_key("master")
+P = {"h": "0123456789ab-3000.preview.localhost", "m": "mem_1", "t": "t_0123456789ab"}
+
+
+def test_roundtrip_and_expiry():
+    t = sign(K, P, 60, 1000.0)
+    assert verify(K, t, 1030.0) == P
+    assert verify(K, t, 1061.0) is None
+
+
+def test_tamper():
+    t = sign(K, P, 60, 1000.0)
+    for i, ch in enumerate(t):
+        if ch == ".":
+            continue
+        bad = t[:i] + ("A" if ch != "A" else "B") + t[i + 1:]
+        assert verify(K, bad, 1001.0) is None, i
+
+
+def test_wrong_key():
+    assert verify(preview_key("other"), sign(K, P, 60, 1000.0), 1001.0) is None
+
+
+@pytest.mark.parametrize("g", ["", "a.b", "...", "x" * 10240, "a.b.c", "é.é", None, 5])
+def test_garbage(g):
+    assert verify(K, g, 1.0) is None
+
+
+def test_constant_time():
+    assert "compare_digest" in inspect.getsource(previews)
+
+
+def test_url_safe():
+    assert re.fullmatch(r"[A-Za-z0-9_\-\.]+", sign(K, {"x": "ü/+?="}, 60, 1.0))
+
+
+def test_preview_key():
+    assert preview_key("m") == hmac.new(b"m", b"slc-preview", "sha256").digest()
+    assert preview_key("m") != preview_key("n")
+
+
+def test_exp_not_returned_and_payload_exp_cannot_extend():
+    t = sign(K, {"exp": 10**12, "a": 1}, 60, 1000.0)
+    assert verify(K, t, 1061.0) is None
+    assert "exp" not in (verify(K, t, 1001.0) or {})
+
+
+def test_bare_host():
+    assert bare_host("ABC.Preview.localhost:8787") == "abc.preview.localhost"
+    assert bare_host(" a.b ") == "a.b"
+
+
+@pytest.fixture
+def store():
+    return Store(":memory:")
+
+
+def _ev(store, task, kind, data):
+    store.exec("INSERT INTO events(task,kind,data,at) VALUES(?,?,?,?)", (task, kind, data, "x"))
+
+
+def test_registry(store):
+    assert live_container(store, "t_a") is None
+    record_sandbox(store, "t_a", "c1")
+    assert live_container(store, "t_a") == "c1"
+    record_sandbox(store, "t_a", "c2")
+    assert live_container(store, "t_a") == "c2"
+    clear_sandbox(store, "t_a", "c1")
+    assert live_container(store, "t_a") == "c2"
+    clear_sandbox(store, "t_a", "c2")
+    assert live_container(store, "t_a") is None
+    clear_sandbox(store, "t_a", "c2")
+
+
+def test_announced_ports(store):
+    _ev(store, "t_a", "preview", json.dumps({"port": 3000}))
+    _ev(store, "t_a", "preview", json.dumps({"port": 4000, "label": "x"}))
+    _ev(store, "t_a", "tool", json.dumps({"port": 5000}))
+    _ev(store, "t_b", "preview", json.dumps({"port": 6000}))
+    _ev(store, "t_a", "preview", "not json")
+    _ev(store, "t_a", "preview", None)
+    _ev(store, "t_a", "preview", json.dumps({"port": "7000"}))
+    _ev(store, "t_a", "preview", json.dumps({"port": 0}))
+    _ev(store, "t_a", "preview", json.dumps({"port": True}))
+    _ev(store, "t_a", "preview", json.dumps([1]))
+    assert announced_ports(store, "t_a") == {3000, 4000}
+
+
+def test_url_template():
+    s = load_settings({"SLCLOUD_MASTER_KEY": "k", "SLCLOUD_URL": "https://cloud.example.com"})
+    assert url_template(s) == "https://{id}-{port}.preview.cloud.example.com/"
+    assert url_template(load_settings({"SLCLOUD_MASTER_KEY": "k"})) == "http://{id}-{port}.preview.localhost:8787/"
+
+
+def test_preview_domain_fallback():
+    s = Settings(data_dir="d", db_path="d/x.db", work_dir="d/w", master_key="k",
+                 public_url="https://Cloud.Example.com:9000")
+    assert previews.preview_domain(s) == "preview.cloud.example.com"
+    assert url_template(s) == "https://{id}-{port}.preview.cloud.example.com:9000/"
