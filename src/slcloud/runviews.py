@@ -293,6 +293,10 @@ def delete_run(store: Store, who: Principal, ref: str, data_dir: str | None = No
         with store._lock:
             db = store._db
             try:
+                # The write lock first: a reopen (any process) can no longer commit between the status
+                # check below and the DELETE, after the run's refs and bundles are already gone.
+                if not db.in_transaction:
+                    db.execute("BEGIN IMMEDIATE")
                 # The caller may have lost run access or operator privileges while waiting for
                 # the cache lock. Rebuild the principal from current membership before resolving.
                 member = store.query(

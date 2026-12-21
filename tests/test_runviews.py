@@ -248,3 +248,28 @@ def test_plan_docs_base_only_while_waiting_on_plan(env):
     t = _waiting_on_plan(env, "see docs/plans/2026-12-14-mid.md")
     setstatus(st, t, "waiting", waiting_on="question")
     assert runviews.plan_docs(st, data, who["chris"], "login_fix") == []
+
+
+def test_delete_holds_the_write_lock_against_a_reopen_elsewhere(env, monkeypatch):
+    """A reopen in another server process, landing while delete_run drops the artifacts, must not
+    commit: the run would be reopened without its refs and bundles."""
+    import sqlite3
+    st, eng, ids, who, tmp = env
+    t = sub(eng, ids["chris"])
+    setstatus(st, t, "done")
+    other = Store(st.path, migrate=False)
+    other._db.execute("PRAGMA busy_timeout=200")
+    real, seen = runviews._drop_run_artifacts_locked, []
+
+    def reopen_elsewhere(*a, **k):
+        try:
+            Engine(other).reopen(t.id, ids["chris"], "again")
+            seen.append("reopened")
+        except sqlite3.OperationalError:
+            seen.append("blocked")
+        return real(*a, **k)
+
+    monkeypatch.setattr(runviews, "_drop_run_artifacts_locked", reopen_elsewhere)
+    runviews.delete_run(st, who["chris"], "login_fix")
+    assert seen == ["blocked"]
+    assert not st.query("SELECT 1 FROM tasks WHERE id=?", (t.id,))
