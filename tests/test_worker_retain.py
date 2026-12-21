@@ -222,10 +222,12 @@ def _claim_lands_during_delete(env, t, monkeypatch):
     real = worker._drop_detached
 
     def reopen_then_drop(paths):
-        env.eng.reopen(t.id, env.chris, "again")
-        env.eng.claim()
-        os.makedirs(run_dir(env, t.id), exist_ok=True)
-        open(os.path.join(run_dir(env, t.id), "new.txt"), "w").close()
+        if paths and not env.store.query(  # once: the first real detach
+                "SELECT 1 FROM tasks WHERE id=? AND status='running'", (t.id,)):
+            env.eng.reopen(t.id, env.chris, "again")
+            env.eng.claim()
+            os.makedirs(run_dir(env, t.id), exist_ok=True)
+            open(os.path.join(run_dir(env, t.id), "new.txt"), "w").close()
         real(paths)
 
     monkeypatch.setattr(worker, "_drop_detached", reopen_then_drop)
@@ -257,3 +259,40 @@ def test_sweep_drops_branch_state_of_deleted_runs(env):
     os.makedirs(os.path.join(gs, t.id))
     worker._expire_retained(env.deps)
     assert not os.path.exists(os.path.join(gs, "t_0123456789ab")) and os.path.isdir(os.path.join(gs, t.id))
+
+
+def test_terminal_transition_saves_session_retention_and_usage(env, monkeypatch):
+    """A reopen claimed right after done must already see the session, retention and attempt usage."""
+    seen = {}
+    real = env.eng._fire
+
+    def fire(task):
+        if task.status == "done":
+            seen["row"] = dict(env.store.query("SELECT session, retain_until FROM tasks WHERE id=?",
+                                               (task.id,))[0])
+            seen["usage"] = env.store.query("SELECT COUNT(*) n FROM run_usage WHERE task=?", (task.id,))[0]["n"]
+        real(task)
+
+    monkeypatch.setattr(env.eng, "_fire", fire)
+    claude = env.tmp / "bin" / "claude"
+    claude.write_text(claude.read_text().replace(
+        '"result": text, "is_error": False',
+        '"result": text, "is_error": False, "total_cost_usd": 0.1, '
+        '"usage": {"input_tokens": 100, "output_tokens": 10}'))
+    t = submit(env, "Fix the login redirect")
+    assert worker.run_task(t, env.deps).status == "done"
+    m = env.store.query("SELECT tokens_in FROM run_metrics WHERE task=?", (t.id,))[0]
+    assert m["tokens_in"] == 100  # the saved attempt is counted once
+    assert seen["row"]["session"] == "s_abc" and seen["row"]["retain_until"]
+    assert seen["usage"] == 1
+    assert env.store.query("SELECT COUNT(*) n FROM run_usage WHERE task=?", (t.id,))[0]["n"] == 1
+
+
+def test_sweep_drops_stale_agent_state_trash(env):
+    agent = os.path.join(env.deps.settings.work_dir, ".slcloud-agent")
+    os.makedirs(os.path.join(agent, ".trash-t_0123456789ab-deadbeef"))
+    os.makedirs(os.path.join(env.deps.settings.work_dir, ".trash-t_0123456789ab-deadbeef"))
+    os.makedirs(os.path.join(agent, "t_0123456789cd"))
+    worker._expire_retained(env.deps)
+    assert not [n for n in os.listdir(agent) if n.startswith(".trash")]
+    assert not [n for n in os.listdir(env.deps.settings.work_dir) if n.startswith(".trash")]

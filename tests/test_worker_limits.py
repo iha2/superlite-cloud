@@ -82,3 +82,29 @@ def test_limits_cover_teardown(env):
     r = worker.run_task(submit(env, "Fix the login redirect"), env.deps)
     assert _t.monotonic() - t0 < 30
     assert r.status == "done", r.error
+
+
+def test_kill_kills_before_closing_a_blocked_stdin():
+    """Closing stdin waits for a write blocked on a full pipe; only the kill unblocks it."""
+    import threading
+    killed, order = threading.Event(), []
+
+    class Proc:
+        def kill(self):
+            order.append("kill")
+            killed.set()
+
+        def close_stdin(self):
+            assert killed.wait(5), "close_stdin ran before the kill: it would block forever"
+            order.append("close")
+
+    class Driver:
+        stopped = False
+        proc = Proc()
+
+        def stop(self):
+            assert self.stopped
+            self.proc.close_stdin()
+
+    worker._kill(Driver())
+    assert order == ["kill", "close"]

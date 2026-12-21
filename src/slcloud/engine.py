@@ -21,7 +21,7 @@ ALLOWED = {
     "failed": set(),
     "cancelled": set(),
 }
-FIELDS = {"session", "plan", "answer", "result", "error", "dir", "waiting_on"}
+FIELDS = {"session", "plan", "answer", "result", "error", "dir", "waiting_on", "retain_until"}
 PUBLIC = ("id", "name", "owner", "repo", "prompt", "agent", "base", "status", "plan", "result", "error", "created", "updated",
           "orchestrator", "waiting_on")
 

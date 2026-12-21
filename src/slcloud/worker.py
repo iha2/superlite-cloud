@@ -95,6 +95,26 @@ def _remove_if(deps, tid, check_sql: str, params: tuple, update_sql: str | None 
     return True
 
 
+def _stale_trash(deps) -> list[str]:
+    """Paths left renamed aside by a delete that died midway, in the work dir and the agent-state dir.
+    Listed under the write lock: a detach renames only inside its transaction, so none listed here can
+    belong to one still in flight (and about to roll back)."""
+    roots = [deps.settings.work_dir, os.path.join(deps.settings.work_dir, ".slcloud-agent")]
+    store, found = deps.engine.store, []
+    with store._lock:
+        db = store._db
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            for root in roots:
+                try:
+                    found += [os.path.join(root, n) for n in os.listdir(root) if n.startswith(_TRASH)]
+                except OSError:
+                    pass
+        finally:
+            db.rollback()
+    return found
+
+
 def _drop_detached(paths: list[str]) -> None:
     """Delete renamed-aside run paths; a symlink is unlinked, never followed."""
     for p in paths:
@@ -248,11 +268,45 @@ def _gone(task, deps: Deps):
     return deps.engine._load(task.id)
 
 
-def _fail(task, deps: Deps, message: str, secrets: list[str] | None = None):
+def _fail(task, deps: Deps, message: str, secrets: list[str] | None = None, box: dict | None = None):
     if _cancelled(task, deps):
         return _gone(task, deps)
     text = mask(message, secrets or [])
-    return deps.engine.transition(task.id, "failed", error=text[-2000:])
+    return _end(task, deps, "failed", box, error=text[-2000:])
+
+
+def _end(task, deps: Deps, status: str, box: dict | None, **fields):
+    """Move to done or failed with the attempt's session, retention and usage saved in the same write,
+    as _pause does: a reopen claimed right after the transition must find them all."""
+    eng, box = deps.engine, box if box is not None else {}
+    driver = box.get("driver")
+    if driver is not None:  # an agent that never started has no real session (see _forget_unstarted)
+        fields["session"] = (getattr(driver, "session", None) or task.session) if box.get("started") else None
+    hours = getattr(deps.settings, "retain_hours", 12)
+    if hours and hours > 0:
+        fields["retain_until"] = (datetime.fromtimestamp(deps.clock(), timezone.utc)
+                                  + timedelta(hours=hours)).isoformat()
+    saved = False
+
+    def save(db):
+        nonlocal saved
+        if box.get("usage_saved"):
+            return
+        try:
+            from slcloud import metrics
+            usage, total = usage_of(driver), getattr(driver, "process_cost", None)
+            if usage is not None and total is not None:
+                usage["process_cost"] = total
+            metrics.save_usage(eng.store, task.id, usage, db=db)
+            saved = usage is not None
+        except Exception:  # noqa: BLE001 - bookkeeping must not fail the run
+            pass
+
+    done, _ = eng._move(task.id, status, fields, before=save)
+    if saved:
+        box["usage_saved"] = True
+    eng._fire(done)
+    return done
 
 
 def _record_metrics(task, deps: Deps, status: str | None, box: dict) -> None:
@@ -761,13 +815,16 @@ def _resolve_key(deps: Deps, task, provider: str) -> str | None:
 
 
 def _kill(driver) -> None:
-    """Stop the agent now: end its input, then kill the sandbox job (container removed too)."""
+    """Stop the agent now: kill the sandbox job (container removed too), then end its input. Killing
+    first: closing stdin waits for a write blocked on a full pipe, which only the kill unblocks.
+    `stopped` is set first, so the driver starts no queued turn meanwhile."""
     try:
-        driver.stop()
-    finally:
+        driver.stopped = True
         proc = getattr(driver, "proc", None)
         if proc is not None:
             proc.kill()
+    finally:
+        driver.stop()
 
 
 def _pump_nudges(task, deps: Deps, driver, stop: threading.Event, secrets: list[str],
@@ -928,20 +985,20 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
         try:
             who = starter_env(deps, task)  # before anything is cloned or started
         except Rejected as e:
-            return _fail(task, deps, str(e))
+            return _fail(task, deps, str(e), box=box)
         adapter = get_adapter(task.agent)
         key = _resolve_key(deps, task, adapter.provider)
         if not key:
             try:
                 from slcloud import keys  # noqa: F401
-                return _fail(task, deps, f"no key for {adapter.provider}")
+                return _fail(task, deps, f"no key for {adapter.provider}", box=box)
             except ImportError:
-                return _fail(task, deps, f"no {adapter.provider} key")
+                return _fail(task, deps, f"no {adapter.provider} key", box=box)
         secrets.append(key)
         try:
             _check_repo(deps, task)  # every attempt, resume included: before any fetch or push
         except Rejected as e:
-            return _fail(task, deps, str(e))
+            return _fail(task, deps, str(e), box=box)
         cache = repocache.cache_for(st.data_dir, task.ws, task.repo)
         cred, gitenv, host = git_identity(deps, task, tokdir)
         if cred is not None:  # the hand-back commit is authored by the host profile name
@@ -959,7 +1016,7 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
             sb.mounts.append(Mount(tokdir, GIT_TOKEN_DIR, True))
         box["sandbox"] = sb
         if not task.base or task.base.startswith("-") or any(c.isspace() or ord(c) < 32 for c in task.base):
-            return _fail(task, deps, "invalid base")  # never let a base act as a git option
+            return _fail(task, deps, "invalid base", box=box)  # never let a base act as a git option
         state = {"name": task.name}
         # A reopened run's kept checkout is reused even when its session was dropped (a launch
         # failure): _session_alive then starts a fresh session there instead of re-cloning.
@@ -1101,14 +1158,14 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
         if cancel.is_set() or _cancelled(task, deps):
             return _gone(task, deps)
         if dog.why and end is None:  # a hang after the result only cost the teardown: the result stands
-            return _fail(task, deps, dog.why)
+            return _fail(task, deps, dog.why, box=box)
         if r is not None and r.timed_out:
-            return _fail(task, deps, "timed out")
+            return _fail(task, deps, "timed out", box=box)
         res = driver.result()
         if end is None:
-            return _fail(task, deps, _exit_reason(r, res.text), secrets)
+            return _fail(task, deps, _exit_reason(r, res.text), secrets, box=box)
         if end == "error" or not res.ok:
-            return _fail(task, deps, res.text or _exit_reason(r), secrets)
+            return _fail(task, deps, res.text or _exit_reason(r), secrets, box=box)
         final = mask(res.text or res.plan or "", secrets)
         if res.plan or PLAN_MARK in (res.text or ""):
             eng.add_live_event(task.id, "result", {"text": final})
@@ -1172,9 +1229,9 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
             eng.add_live_event(task.id, kind, data)
             if kind == "pr" and data.get("url"):
                 result["pr_url"] = data["url"]
-        return eng.transition(task.id, "done", result=result)
+        return _end(task, deps, "done", box, result=result)
     except Exception as exc:  # noqa: BLE001 - any failure fails the task, masked
-        return _fail(task, deps, f"{type(exc).__name__}: {exc}", secrets)
+        return _fail(task, deps, f"{type(exc).__name__}: {exc}", secrets, box=box)
 
 
 def _hand_off(task, deps: Deps, cred, host, hb, notes: list[str], secrets: list[str],
@@ -1241,9 +1298,7 @@ def _expire_retained(deps: Deps) -> int:
             continue
         _safe_remove(st.work_dir, name)
         removed += 1
-    for name in names_:  # leftovers of a delete that died midway
-        if name.startswith(_TRASH):
-            _drop_detached([os.path.join(st.work_dir, name)])
+    _drop_detached(_stale_trash(deps))
     gitstate = os.path.join(st.data_dir, "gitstate")
     try:
         kept = os.listdir(gitstate)
