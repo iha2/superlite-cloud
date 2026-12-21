@@ -60,6 +60,8 @@ COLUMNS = [
     ("webhooks", "events", "TEXT"),
     ("webhooks", "last_status", "INTEGER"),
     ("webhooks", "last_at", "TEXT"),
+    ("tasks", "retain_until", "TEXT"),
+    ("tasks", "reopens", "INTEGER NOT NULL DEFAULT 0"),
 ]
 OLD_COLUMNS = [("tasks", "orchestrator", "TEXT"), ("tasks", "waiting_on", "TEXT")]
 PENDING_MOVES = "cache_moves.pending"  # meta key: raw-URL caches still to carry to their canonical path

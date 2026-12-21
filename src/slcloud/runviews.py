@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from contextlib import nullcontext
 from datetime import datetime, timezone
@@ -21,6 +22,8 @@ if TYPE_CHECKING:
     from .store import Store
 
 PLAN_CAP = 256 * 1024
+BASE_PLANS_MAX = 3  # newest base plan docs shown when the plan text names none
+_DATED = re.compile(r"(\d{4}-\d{2}-\d{2})")
 DEAD = ("done", "failed", "cancelled")
 SCOPES = ("mine", "shared", "team")
 
@@ -201,6 +204,29 @@ def _plans_of(cache, task: Task, sha: str) -> list[str]:
     return [n for n in files.changed(cache, base, sha) if n.startswith("docs/plans/") and n.endswith(".md")]
 
 
+def _mentioned(name: str, text: str) -> bool:
+    return re.search(r"(?<![\w.-])" + re.escape(name) + r"(?![\w-])", text) is not None
+
+
+def _base_plans(cache, task: Task, sha: str) -> tuple[str, list[str]]:
+    """Plan docs a run waiting on plan works from when they were committed to its base before it
+    started: the docs/plans/*.md at the base that its plan text or prompt names, else the newest few."""
+    base = files.artifact_merge_base(cache, task.id, task.base, sha)
+    if not base:
+        return "", []
+    out = files._git(cache, ["ls-tree", "--name-only", base, "docs/plans/"], check=False).stdout
+    docs = sorted(n for n in out.splitlines() if n.startswith("docs/plans/") and n.endswith(".md")
+                  and "/" not in n[len("docs/plans/"):])
+    text = f"{task.plan or ''}\n{task.prompt or ''}"
+    named = [n for n in docs if _mentioned(os.path.basename(n), text)]
+    if named:
+        return base, named
+    dated = [n for n in docs if _DATED.match(os.path.basename(n))]
+    dated.sort(key=lambda n: os.path.basename(n))  # names ascending within a date
+    dated.sort(key=lambda n: _DATED.match(os.path.basename(n)).group(1), reverse=True)  # newest date first
+    return base, dated[:BASE_PLANS_MAX]
+
+
 def plan_docs(store: Store, data_dir: str, who: Principal, ref: str) -> list[dict]:
     """Plan files at the edits-else-gate commit (else the handed-back one): secrets masked, each capped at 256 KB."""
     task: Task = runs.get_run(store, who, ref, need="view")
@@ -213,7 +239,8 @@ def plan_docs(store: Store, data_dir: str, who: Principal, ref: str) -> list[dic
         res = task.result if isinstance(task.result, dict) else {}
         sha = res.get("sha") if task.status == "done" and isinstance(res.get("sha"), str) else ""
         plans = None
-    if not sha or plans == []:
+    on_plan = task.status == "waiting" and task.waiting_on == "plan"
+    if not sha or (plans == [] and not on_plan):
         return []
     if not os.path.isdir(os.path.join(cache.path, "objects")):
         return []
@@ -224,6 +251,11 @@ def plan_docs(store: Store, data_dir: str, who: Principal, ref: str) -> list[dic
             if plans is None:
                 try:
                     plans = _plans_of(cache, task, sha)
+                except (RuntimeError, OSError):
+                    plans = []
+            if not plans and on_plan:
+                try:
+                    sha, plans = _base_plans(cache, task, sha)  # read them at the base they came from
                 except (RuntimeError, OSError):
                     plans = []
             if not sha or not plans:
@@ -261,6 +293,10 @@ def delete_run(store: Store, who: Principal, ref: str, data_dir: str | None = No
         with store._lock:
             db = store._db
             try:
+                # The write lock first: a reopen (any process) can no longer commit between the status
+                # check below and the DELETE, after the run's refs and bundles are already gone.
+                if not db.in_transaction:
+                    db.execute("BEGIN IMMEDIATE")
                 # The caller may have lost run access or operator privileges while waiting for
                 # the cache lock. Rebuild the principal from current membership before resolving.
                 member = store.query(

@@ -1,7 +1,13 @@
 """Claude driver: stream-json in and out over one long-lived process."""
 from __future__ import annotations
 
+import glob
 import json
+import os
+import re
+import threading
+import time
+from collections.abc import Callable
 
 from slcloud.adapters import CLAUDE_ISOLATION
 from slcloud.drivers.agents import AgentTracker
@@ -38,15 +44,228 @@ def _ai_note(slug: str | None, workdir: str, opening: str) -> str:
             f" in {workdir} instead. Leave your changes in {workdir}; the run commits and hands them back.")
 
 
+def _took(seconds: float) -> str:
+    return f"{int(seconds)} s" if seconds < 60 else f"{int(seconds // 60)} min"
+
+
+def _replayed_text(e: dict) -> str | None:
+    """The text of a user message claude echoed back (--replay-user-messages) as it took it in."""
+    if e.get("type") != "user" or not e.get("isReplay") or e.get("parent_tool_use_id"):
+        return None
+    msg = e.get("message")
+    content = msg.get("content") if isinstance(msg, dict) else None
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [b.get("text") for b in content if isinstance(b, dict) and b.get("type") == "text"]
+        return "\n\n".join(t for t in parts if isinstance(t, str)) or None
+    return None
+
+
 class ClaudeDriver(Driver):
+    """Nudges work like Claude Code's own mid-turn messages. A nudge is written to stdin and stays
+    `queued` until claude echoes it back (`--replay-user-messages`): only then has the agent read it.
+    If a top-level tool call that claude runs as a task (Bash, a subagent) has been running for
+    `background_after` seconds or more while a nudge waits, the driver moves that call to the
+    background (`background_tasks` control request): it keeps running and the agent reads the nudge
+    at once. A turn that ends while such a call still runs is not the end of the run: claude starts a
+    new turn when the call finishes."""
+
     name = "claude"
     orchestrator = "ai"  # the worker sets it from the task
+    background_after: float = 30  # the worker sets it from SLCLOUD_NUDGE_BACKGROUND_SECONDS; 0 = never
+
+    def __init__(self, *a, **kw) -> None:
+        super().__init__(*a, **kw)
+        self._clock: Callable[[], float] = time.monotonic
+        self._lock = threading.Lock()  # tracking state; never held while writing to claude's stdin
+        self._wlock = threading.Lock()  # one stdin write at a time
+        self._sent: list[tuple[str, bool]] = []  # user messages not yet echoed back: (text, is a nudge)
+        self._task_of: dict[str, str] = {}  # tool_use id -> its task id
+        self._tools: dict[str, tuple[str, float]] = {}  # running top-level tool_use id -> (name, started)
+        self._tasks: dict[str, str] = {}  # foreground task id -> its tool_use id
+        self._asked: dict[str, str] = {}  # background request id -> tool_use id
+        self._moved: dict[str, tuple[str, float]] = {}  # background request id -> (tool name, started)
+        self._refused: set[str] = set()  # tool_use ids whose background request claude refused
+        self._held: set[str] = set()  # task ids a nudge moved to the background, still running
+        self._owed: set[str] = set()  # moved tasks that ended; claude still owes the turn reporting it
+        self._done: set[str] = set()  # task ids that ended
+        self._turn_owed: set[str] = set()  # what was owed when the current turn started
+        self._in_turn = False
+        self._req = 0
+        self.on_resume: Callable[[int], None] | None = None  # nudges the agent read, oldest first
+        self.on_notice: Callable[[str], None] | None = None
+
+    def start(self, prompt: str) -> None:
+        with self._lock:
+            self._sent.append((prompt, False))
+        super().start(prompt)
+
+    def nudge(self, text: str) -> str:
+        if self.proc is None or self.stopped:
+            return "unsupported"
+        entry = (text, True)
+        with self._lock:
+            self._sent.append(entry)  # before the write, so its echo always finds it
+        try:
+            with self._wlock:
+                self.proc.write(self.user_line(text))
+        except BaseException:
+            with self._lock:
+                if entry in self._sent:
+                    self._sent.remove(entry)
+            raise
+        try:
+            self.tick()
+        except Exception:  # noqa: BLE001 - the nudge is sent; the pump's next tick tries the move again
+            pass
+        return "queued"
+
+    def tick(self) -> None:
+        """Move long foreground tool calls to the background while a nudge waits unread."""
+        after = self.background_after
+        if not after or after <= 0:
+            return
+        lines = []
+        with self._lock:
+            if not any(n for _, n in self._sent) or self.proc is None or self.stopped:
+                return
+            now, asked = self._clock(), set(self._asked.values())
+            for task_id, tool_id in list(self._tasks.items()):
+                tool = self._tools.get(tool_id)
+                if tool is None or tool_id in asked or now - tool[1] < after:
+                    continue
+                self._req += 1
+                rid = f"slcloud_bg_{self._req}"
+                self._asked[rid] = tool_id
+                self._moved[rid] = tool
+                lines.append((rid, json.dumps({"type": "control_request", "request_id": rid, "request": {
+                    "subtype": "background_tasks", "tool_use_id": tool_id}}, separators=(",", ":")) + "\n"))
+        with self._wlock:  # outside the tracking lock: the output reader must keep draining stdout
+            for i, (rid, line) in enumerate(lines):
+                try:
+                    self.proc.write(line)
+                except BaseException:
+                    with self._lock:  # not sent: a later tick asks again
+                        for r, _ in lines[i:]:
+                            tool_id = self._asked.pop(r, None)
+                            self._moved.pop(r, None)
+                            task = self._task_of.get(tool_id)
+                            self._held.discard(task)  # a hold claude's update added meanwhile
+                            self._owed.discard(task)
+                    raise
+
+    def _track(self, e: dict) -> None:
+        kind, sub = e.get("type"), e.get("subtype")
+        resumed = notice = None
+        with self._lock:
+            top = not e.get("parent_tool_use_id")
+            # A turn starts with claude's init or its own (top-level) message; a subagent's messages
+            # can arrive between turns.
+            if not self._in_turn and ((kind == "assistant" and top) or (kind == "system" and sub == "init")):
+                self._in_turn, self._turn_owed = True, set(self._owed)  # a turn starts
+            msg = e.get("message") if isinstance(e.get("message"), dict) else {}
+            blocks = msg.get("content") if isinstance(msg.get("content"), list) else []
+            if kind == "assistant" and top:
+                for b in blocks:
+                    if isinstance(b, dict) and b.get("type") == "tool_use" and isinstance(b.get("id"), str):
+                        self._tools[b["id"]] = (str(b.get("name") or "tool"), self._clock())
+            elif kind == "user":
+                text = _replayed_text(e)
+                if text is not None:
+                    resumed = self._echoed(text) or None
+                if top:
+                    for b in blocks:
+                        if isinstance(b, dict) and b.get("type") == "tool_result":
+                            self._drop_tool(b.get("tool_use_id"))
+            elif kind == "system" and sub == "task_started":
+                tid, tool = e.get("task_id"), e.get("tool_use_id")
+                if isinstance(tid, str) and isinstance(tool, str) and not e.get("is_backgrounded") \
+                        and tool in self._tools:
+                    self._tasks[tid] = tool
+                    self._task_of[tool] = tid
+            elif kind == "system" and sub == "task_updated":
+                patch = e.get("patch") if isinstance(e.get("patch"), dict) else {}
+                tid = e.get("task_id")
+                if patch.get("is_backgrounded"):
+                    tool = self._tasks.pop(tid, None)
+                    if tool is not None and tool in self._asked.values() and tool not in self._refused \
+                            and tid not in self._done:
+                        self._held.add(tid)  # claude may say so before its control_response
+                if patch.get("status") in ("completed", "failed", "killed", "stopped"):
+                    self._ended(tid)
+            elif kind == "system" and sub == "task_notification":
+                self._ended(e.get("task_id"))
+            elif kind == "control_response":
+                resp = e.get("response") if isinstance(e.get("response"), dict) else {}
+                tool_id = self._asked.get(resp.get("request_id"))
+                body = resp.get("response") if isinstance(resp.get("response"), dict) else {}
+                if tool_id and not (resp.get("subtype") == "success" and body.get("backgrounded")):
+                    # Refused or failed: drop a hold an earlier task_updated added for this request,
+                    # and never add one from a later update.
+                    self._refused.add(tool_id)
+                    self._held.discard(self._task_of.get(tool_id))
+                    self._owed.discard(self._task_of.get(tool_id))
+                elif tool_id:
+                    task = self._task_of.get(tool_id)
+                    if task and task not in self._done:
+                        self._tasks.pop(task, None)
+                        self._held.add(task)
+                    name, started = self._moved.get(resp.get("request_id"), ("tool", self._clock()))
+                    notice = f"a nudge moved a {_took(self._clock() - started)} {name} call to the background"
+            elif kind == "result":
+                self._tools.clear()
+                self._tasks.clear()
+                origin = e.get("origin") if isinstance(e.get("origin"), dict) else {}
+                if not self._in_turn:  # no turn start seen: the turn covers all that is owed
+                    self._turn_owed = set(self._owed)
+                if origin.get("kind") == "task-notification":
+                    # The turn claude started to report what had ended by then; anything that ended
+                    # during it still gets its own turn.
+                    self._owed -= self._turn_owed
+                self._in_turn, self._turn_owed = False, set()
+        if resumed and self.on_resume is not None:
+            self.on_resume(resumed)
+        if notice and self.on_notice is not None:
+            self.on_notice(notice)
+
+    def _echoed(self, text: str) -> int:
+        """Match one replayed user message against the messages sent, oldest first, as whole messages
+        (claude may echo several queued ones as one, joined by blank lines). Returns the nudges read."""
+        texts = [t for t, _ in self._sent]
+        # Claude takes queued messages in order: messages before the matched ones were taken already.
+        k = next((j for i in range(len(texts)) for j in range(i + 1, len(texts) + 1)
+                  if "\n\n".join(texts[i:j]) == text), 0)
+        read = sum(1 for _, n in self._sent[:k] if n)
+        del self._sent[:k]
+        return read
+
+    def _ended(self, task_id) -> None:
+        self._done.add(task_id)
+        self._tasks.pop(task_id, None)
+        if task_id in self._held:
+            self._held.discard(task_id)
+            self._owed.add(task_id)
+
+    def _drop_tool(self, tool_id) -> None:
+        self._tools.pop(tool_id, None)
+        for t, u in list(self._tasks.items()):
+            if u == tool_id:
+                del self._tasks[t]
+
+    @classmethod
+    def has_session(cls, state_path, session: str) -> bool | None:
+        """--resume reads ~/.claude/projects/<project>/<session>.jsonl; without it claude exits at once."""
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session or ""):
+            return False
+        return bool(glob.glob(os.path.join(glob.escape(state_path("claude")), "projects", "*",
+                                           session + ".jsonl")))
 
     def argv(self, prompt: str) -> list[str]:
         # Same isolation as ClaudeAdapter (see adapters.CLAUDE_ISOLATION and SECURITY.md).
         argv = ["claude", "-p", *CLAUDE_ISOLATION,
                 "--input-format", "stream-json", "--output-format", "stream-json",
-                "--verbose", "--permission-mode", "bypassPermissions",
+                "--verbose", "--replay-user-messages", "--permission-mode", "bypassPermissions",
                 # Hand-back commits the run's working directory only: work done in a worktree would be lost.
                 "--disallowedTools", *NO_WORKTREE_TOOLS, "AskUserQuestion",
                 "--append-system-prompt", headless_note(self.slug, self.workdir, self.orchestrator)]
@@ -62,11 +281,18 @@ class ClaudeDriver(Driver):
         e = _json(line)
         if not e:
             return
+        try:
+            self._track(e)
+        except Exception:  # noqa: BLE001 - nudge bookkeeping must never break the stream
+            pass
         self._stream_usage(e, cumulative=True)
         if isinstance(e.get("session_id"), str):
             self.session = e["session_id"]
         if e.get("type") == "result" and isinstance(e.get("result"), str):
             self._text, self._ok = e["result"], not e.get("is_error", False)
+        elif e.get("type") == "result" and e.get("is_error"):
+            errs = [x for x in e.get("errors") or [] if isinstance(x, str) and x.strip()]
+            self._text, self._ok = "; ".join(errs)[:500], False
 
     def events(self, line: str) -> list[dict]:
         e = _json(line)
@@ -78,6 +304,11 @@ class ClaudeDriver(Driver):
 
     def _line_events(self, e: dict) -> list[dict]:
         if e.get("type") == "result":
+            with self._lock:
+                # A call a nudge moved still runs, or claude still owes the turn that reports its end:
+                # that turn follows, so this one is not the end. Errors are never deferred.
+                if (self._held or self._owed) and not e.get("is_error"):
+                    return []
             return [{"kind": "status", "status": "error" if e.get("is_error") else "done"}]
         msg = e.get("message")
         if e.get("type") != "assistant" or not isinstance(msg, dict):

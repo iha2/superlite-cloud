@@ -60,6 +60,10 @@ RUN npm install -g \
       @google/gemini-cli@${GEMINI_VERSION} \
  && npm cache clean --force
 
+# Fail the build if the claude native binary is missing (a stub from a skipped postinstall or a
+# stale cache layer prints "claude native binary not installed" and cannot exec).
+RUN claude --version
+
 # cursor-agent, pinned by CURSOR_VERSION. Installed from the versioned package, not the
 # unpinned installer script. Symlinks in /root/.local/bin expose `agent` and `cursor-agent`.
 RUN ARCH="$(dpkg --print-architecture)" \

@@ -131,5 +131,10 @@ def test_nudge_needs_edit(env):
     assert code == 202 and body["status"] == "queued" and isinstance(body["id"], int)
     assert stream.nudge(eng, st, who["pat"], "chris/login_fix", "  ")[0] == 400
     st.exec("UPDATE tasks SET status='done' WHERE id=?", (run.id,))
-    assert stream.nudge(eng, st, who["chris"], "login_fix", "x") == (409, {"error": "login_fix has ended"})
+    assert stream.nudge(eng, st, who["chris"], "login_fix", "x") == (202, {"id": None, "status": "reopened"})
+    row = st.query("SELECT status, reopens FROM tasks WHERE id=?", (run.id,))[0]
+    assert row["status"] == "queued" and row["reopens"] == 1
+    st.exec("UPDATE tasks SET status='cancelled' WHERE id=?", (run.id,))
+    assert stream.nudge(eng, st, who["chris"], "login_fix", "x") == (
+        409, {"error": "login_fix was cancelled; cancelled runs are final"})
     assert stream.nudge(eng, st, who["other"], "chris/login_fix", "x")[0] == 404

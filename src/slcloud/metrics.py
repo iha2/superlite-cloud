@@ -125,7 +125,11 @@ def record_run(store: Store, task_id: str, usage: dict | None, files_changed: in
     if not rows:
         raise NotFound(f"task {task_id}")
     t = rows[0]
-    attempts = [_attempt(store, u) for u in [*_prior_usage(store, task_id), usage if isinstance(usage, dict) else {}]]
+    prior = _prior_usage(store, task_id)
+    # No last attempt (None) when the worker already saved it with the terminal transition: an empty
+    # stand-in would count as an unpriced attempt and turn every cost source into "mixed".
+    last = [usage] if isinstance(usage, dict) else ([] if prior else [{}])
+    attempts = [_attempt(store, u) for u in [*prior, *last]]
     model = next((a[0] for a in reversed(attempts) if a[0]), None)
     tin, tout = sum(a[1] for a in attempts), sum(a[2] for a in attempts)
     known = [a for a in attempts if a[3] is not None]

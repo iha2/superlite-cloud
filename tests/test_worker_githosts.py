@@ -702,7 +702,7 @@ def test_branch_pushed_before_a_question_is_adopted_after_resume(gh):
     assert r.result["branch"] == pushed["branch"] and r.result["pushed"] is True
     assert not [e for e in gh.eng.events(t.id) if e["kind"] == "rename"]
     assert [h["branch"] for h in gh.hand_offs] == [pushed["branch"]]
-    assert not os.path.exists(state) and not os.path.exists(os.path.dirname(state))
+    assert open(state).read() == ""  # kept: a done run can be reopened and must still own its branch
 
 
 def test_resume_without_recorded_state_never_adopts(gh):
@@ -732,8 +732,16 @@ def test_resume_without_recorded_state_never_adopts(gh):
     assert [e for e in gh.eng.events(t.id) if e["kind"] == "rename"]
 
 
-def test_before_state_removed_after_unpaused_run(gh):
+def test_before_state_kept_after_done_dropped_after_cancel(gh):
+    """Done and failed runs can be reopened, so their pre-run record stays (the sweep drops it once
+    the run is deleted); a cancelled run is final and drops it."""
     connect(gh)
     t = submit(gh, "Fix the login redirect")
     assert worker.run_task(t, gh.deps).status == "done"
-    assert not os.path.exists(os.path.join(gh.deps.settings.data_dir, "gitstate", t.id))
+    assert os.path.isfile(_before_file(gh, t))
+    t2 = submit(gh, "Fix the signup page", name="other")
+    os.makedirs(os.path.dirname(_before_file(gh, t2)))
+    open(_before_file(gh, t2), "w").close()
+    gh.eng.cancel("w1", t2.id)
+    assert worker.run_task(t2, gh.deps).status == "cancelled"
+    assert not os.path.exists(os.path.dirname(_before_file(gh, t2)))

@@ -59,6 +59,8 @@ What you type in the pane: `/approve` approves the plan, `/cancel` cancels the r
 
 `/superlite:attach <run>` ties your prompt to a run. A finished run prints `<name> has ended` and does not attach. While attached, a plain line goes to the run: a nudge when it is `running`, an answer otherwise. The hook prints `→ <run>` for each line sent. `/approve` approves, `/cancel` prints `cancelled <run>`, and other `/` commands go to Claude as usual. Start a line with a backslash to send it to Claude instead; the first character is dropped.
 
+A nudge to a `done` or `failed` run reopens it; see [the life of a run](/superlite-cloud/run/lifecycle/). A `cancelled` run stays final.
+
 `>> text` nudges the current run: the attached one, or your newest running run. `>>name text` targets a named run when the first word is a run you can see.
 
 ![An attached prompt: a line typed after >> and the arrow that confirms it was sent.](../../../assets/screens/attach-nudge.png)

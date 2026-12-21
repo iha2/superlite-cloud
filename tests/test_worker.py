@@ -32,10 +32,18 @@ FAKE_CLAUDE = textwrap.dedent('''\
 
     def user():
         line = sys.stdin.readline()
-        return json.loads(line)["message"]["content"] if line else None
+        if not line:
+            return None
+        text = json.loads(line)["message"]["content"]
+        if "--replay-user-messages" in sys.argv:  # claude echoes a user message as it takes it in
+            say({{"type": "user", "isReplay": True, "message": {{"role": "user", "content": text}}}})
+        return text
 
     prompt = user()
     sess = "s_abc"
+    tdir = os.path.join(os.environ["HOME"], ".claude", "projects", "-work")
+    os.makedirs(tdir, exist_ok=True)
+    open(os.path.join(tdir, sess + ".jsonl"), "a").write("{{}}\\n")  # the transcript --resume reads
     say({{"type": "assistant", "session_id": sess, "message": {{"content": [
         {{"type": "tool_use", "name": "Edit", "input": {{"file_path": "out.txt"}}}}]}}}})
     open("out.txt", "a").write(prompt + "\\n")
@@ -54,6 +62,34 @@ FAKE_CLAUDE = textwrap.dedent('''\
         text = "Plan ready. Reply approve to start\\nReply to answer"
     if prompt == "web":
         text = "Plan ready. Reply approve to start"
+    if prompt.startswith("bgnudge"):
+        # A long Bash call that only a background_tasks control request lets go of.
+        say({{"type": "assistant", "session_id": sess, "message": {{"content": [
+            {{"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {{"command": "sleep 540"}}}}]}}}})
+        say({{"type": "system", "subtype": "task_started", "task_id": "b1", "tool_use_id": "toolu_1",
+              "is_backgrounded": False}})
+        queued = []
+        while True:
+            o = json.loads(sys.stdin.readline())
+            if o["type"] == "user":
+                queued.append(o["message"]["content"])
+            elif o["type"] == "control_request":
+                assert o["request"] == {{"subtype": "background_tasks", "tool_use_id": "toolu_1"}}, o
+                say({{"type": "control_response", "response": {{"subtype": "success",
+                      "request_id": o["request_id"], "response": {{"backgrounded": True}}}}}})
+                break
+        say({{"type": "system", "subtype": "task_updated", "task_id": "b1", "patch": {{"is_backgrounded": True}}}})
+        say({{"type": "user", "message": {{"role": "user", "content": [
+            {{"type": "tool_result", "tool_use_id": "toolu_1", "content": "Command was manually backgrounded"}}]}}}})
+        for q in queued:
+            say({{"type": "user", "isReplay": True, "message": {{"role": "user", "content": q}}}})
+        say({{"type": "result", "session_id": sess, "result": "ack " + queued[0], "is_error": False}})
+        time.sleep(0.3)
+        say({{"type": "system", "subtype": "task_notification", "task_id": "b1", "tool_use_id": "toolu_1",
+              "status": "completed"}})
+        say({{"type": "result", "session_id": sess, "result": "tests passed", "is_error": False,
+              "origin": {{"kind": "task-notification", "producer": "session-task"}}}})
+        sys.exit(0)
     if prompt.startswith("wait"):
         say({{"type": "assistant", "session_id": sess, "message": {{"content": [
             {{"type": "text", "text": "waiting for you"}}]}}}})
@@ -102,7 +138,7 @@ def env(tmp_path, monkeypatch):
     vault = Vault(store, "mk")
     vault.set("w1", "anthropic", KEY)
     settings = SimpleNamespace(work_dir=str(tmp_path / "work"), data_dir=str(tmp_path / "data"),
-                               worker_image="img:1")
+                               worker_image="img:1", retain_hours=0)
     deps = worker.Deps(eng, vault, ProcessRunner(), settings, poll=0.1,
                        cli=[sys.executable, str(cli)])
     chris = members.create_member(store, "w1", "chris", "chris@example.com", "member")
@@ -198,7 +234,7 @@ def test_pause_saves_usage_before_notification(env, prompt, orchestrator, action
         assert row == {"outcome": "cancelled", "tokens_in": 100, "tokens_out": 10, "cost_usd": 0.1}
     else:
         assert row == {"outcome": "done", "tokens_in": 200, "tokens_out": 20, "cost_usd": 0.2}
-    assert len(env.store.query("SELECT id FROM run_usage WHERE task=?", (task.id,))) == 1
+    assert len(env.store.query("SELECT id FROM run_usage WHERE task=?", (task.id,))) == (1 if action == "cancel" else 2)
 
 
 def test_cancel_before_pause_records_usage_once(env, monkeypatch):
@@ -299,6 +335,77 @@ def test_nudge_delivered(env):
     assert row["status"] == "delivered"
     assert box[0].status == "done", box[0].error
     assert any(e["kind"] == "text" and e["data"]["text"] for e in env.eng.events(t.id))
+
+
+def test_nudge_moves_long_tool_call_to_background(env):
+    """Like Claude Code's own mid-turn messages: the long Bash call keeps running in the background, the
+    agent reads the nudge at once, and the run ends only after the moved call finishes."""
+    env.deps.settings.nudge_background_seconds = 0.2
+    t = submit(env, "bgnudge please", name="bg_nudge")
+    box = []
+    th = threading.Thread(target=lambda: box.append(worker.run_task(t, env.deps)))
+    th.start()
+    deadline = time.time() + 20
+    while time.time() < deadline and not any(e["kind"] == "tool" for e in env.eng.events(t.id)):
+        time.sleep(0.02)
+    nid = env.eng.add_nudge(t.id, env.chris, "read the logs instead")
+    th.join(30)
+    assert box[0].status == "done", box[0].error
+    row = env.store.query("SELECT status FROM nudges WHERE id=?", (nid,))[0]
+    assert row["status"] == "delivered"
+    assert ("nudge", "read the logs instead") in texts(env, t.id)
+    notices = [x for k, x in texts(env, t.id) if k == "notice"]
+    assert any(n.startswith("a nudge moved a ") and n.endswith(" Bash call to the background") for n in notices)
+    assert ("result", "tests passed") in texts(env, t.id)
+
+
+def test_pump_does_not_hold_its_lock_while_handing_over(env):
+    """review: Copilot - driver.nudge() can block on a full stdin pipe; the output reader calls
+    on_resume() meanwhile, so the pump must not hold the lock on_resume needs."""
+    t = submit(env, "x", name="pump_lock")
+    nid = env.eng.add_nudge(t.id, env.chris, "big")
+    stop, seen = threading.Event(), []
+
+    class Driver:
+        on_resume = None
+
+        def nudge(self, text):
+            done = threading.Event()
+            threading.Thread(target=lambda: (self.on_resume(1), done.set()), daemon=True).start()
+            seen.append(done.wait(2))  # the agent read it while nudge() was still "writing"
+            stop.set()
+            return "queued"
+
+    worker._pump_nudges(t, env.deps, Driver(), stop, [])
+    assert seen == [True]
+    assert env.store.query("SELECT status FROM nudges WHERE id=?", (nid,))[0]["status"] == "delivered"
+
+
+def test_unread_nudge_stays_queued(env):
+    """`delivered` means the agent read it: a nudge claude never echoed back stays queued."""
+    t = submit(env, "slow one", name="slow_unread")
+    real = worker.get_driver
+
+    def no_echo(*a, **kw):
+        d = real(*a, **kw)
+        d.argv = lambda prompt, _f=d.argv: [x for x in _f(prompt) if x != "--replay-user-messages"]
+        return d
+
+    worker.get_driver, saved = no_echo, worker.get_driver
+    try:
+        box = []
+        th = threading.Thread(target=lambda: box.append(worker.run_task(t, env.deps)))
+        th.start()
+        deadline = time.time() + 20
+        while time.time() < deadline and not any(e["kind"] == "tool" for e in env.eng.events(t.id)):
+            time.sleep(0.02)
+        nid = env.eng.add_nudge(t.id, env.chris, "late")
+        th.join(30)
+    finally:
+        worker.get_driver = saved
+    assert box[0].status == "done", box[0].error
+    assert env.store.query("SELECT status FROM nudges WHERE id=?", (nid,))[0]["status"] == "queued"
+    assert ("nudge", "late") not in texts(env, t.id)
 
 
 def test_driver_fail_watch_only(env, monkeypatch):

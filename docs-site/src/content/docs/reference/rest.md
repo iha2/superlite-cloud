@@ -48,7 +48,7 @@ Authorization: Bearer slc_…
 | `POST /api/webhooks` | Admin | Body `url` (http or https), `secret`. |
 | `POST /mcp` | Bearer | The MCP endpoint; see [MCP tools](/superlite-cloud/reference/mcp/). |
 | `GET /api/runs/{ref}/events` | Owner or admin | Server-sent events. `?after=N` or `Last-Event-ID` resumes. Closes at a terminal state or when the member is locked. |
-| `POST /api/runs/{ref}/nudge` | Owner or admin | Body `text`. Returns 202 `{id, status: "queued"}`; 409 if the run has ended. |
+| `POST /api/runs/{ref}/nudge` | Edit permission | Body `text`. Returns 202 `{id, status: "queued"}`. On a `done` or `failed` run it reopens the run and returns 202 `{"id": null, "status": "reopened"}`. 409 `<name> was cancelled; cancelled runs are final` for a cancelled run, and 409 `name in use` when a live run holds the name. |
 | `GET /api/agents` | Bearer | Version info for the four agent CLIs. |
 | `POST /api/agents/{name}/check` | Bearer | 404 for an unknown agent. |
 | `GET /api/keys` | Bearer | Provider and last 4 characters for the workspace. |

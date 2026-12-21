@@ -35,3 +35,6 @@ docs-site/_main/
 web/node_modules/
 web/next-env.d.ts
 !tests/fixtures/main_db/slcloud.db
+
+# superlite: dependency, build and cache folders
+*.sqlite

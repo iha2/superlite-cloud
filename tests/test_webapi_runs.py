@@ -162,3 +162,18 @@ def test_give(env):
     r = c.post("/web/api/runs/chris/login_fix/give", json={"to": "pat"}, headers=ORIGIN)
     assert r.status_code == 200 and r.json() == {"ref": "pat/login_fix"}
     assert c.get("/web/api/runs/pat/login_fix").json()["access"] == "none"
+
+
+def test_nudge_reopens_ended_run(env):
+    c, store, engine, ws, ids, t = env
+    ref = "chris/login_fix"
+    store.exec("UPDATE tasks SET status='failed' WHERE id=?", (t.id,))
+    login(c, "chris")
+    calls = []
+    engine.reopen = lambda tid, member, text: calls.append((tid, member, text))
+    r = c.post(f"/web/api/runs/{ref}/nudge", json={"text": "again"}, headers=ORIGIN)
+    assert r.status_code == 202 and r.json() == {"id": None, "status": "reopened"}
+    assert calls == [(t.id, ids["chris"], "again")]
+    store.exec("UPDATE tasks SET status='cancelled' WHERE id=?", (t.id,))
+    r = c.post(f"/web/api/runs/{ref}/nudge", json={"text": "again"}, headers=ORIGIN)
+    assert r.status_code == 409 and r.json() == {"error": "login_fix was cancelled; cancelled runs are final"}

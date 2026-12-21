@@ -10,7 +10,7 @@ import anyio
 from fastapi import APIRouter, Body, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from .errors import NotFound
+from .errors import BadTransition, Conflict, NotFound
 
 
 def _get_run(store, who, ref, need="owner"):
@@ -46,8 +46,10 @@ def sse_lines(engine, task_id: str, after: int, alive: Callable[[], bool],
             return
         if fresh:
             for e in fresh:
-                if e["kind"] == "status" and (e.get("data") or {}).get("to") in TERMINAL:
-                    ending = True
+                if e["kind"] == "status":
+                    # Only a terminal status that is still the latest ends the stream: a reopen
+                    # moves the run on to queued after its old done or failed.
+                    ending = (e.get("data") or {}).get("to") in TERMINAL
                 data = dict(e.get("data") or {})
                 if transform is not None:
                     data = transform(data)
@@ -220,7 +222,8 @@ def workspace_stream(engine, store, who, after: int | None):
 
 
 def nudge(engine, store, who, ref: str, text: str) -> tuple[int, dict]:
-    """Queue a nudge for a run the caller may edit: (202, body), or (400|404|409, {"error": ...})."""
+    """Queue a nudge for a run the caller may edit, or reopen it if done or failed:
+    (202, body), or (400|404|409, {"error": ...}). Cancelled runs are final."""
     try:
         task = _get_run(store, who, ref, need="edit")
     except NotFound:
@@ -228,8 +231,20 @@ def nudge(engine, store, who, ref: str, text: str) -> tuple[int, dict]:
     text = str(text or "").strip()
     if not text:
         return 400, {"error": "text required"}
-    if getattr(task, "status", None) in TERMINAL:
-        return 409, {"error": f"{task.name} has ended"}
+    status = getattr(task, "status", None)
+    if status == "cancelled":
+        return 409, {"error": f"{task.name} was cancelled; cancelled runs are final"}
+    if status in ("done", "failed"):
+        try:
+            engine.reopen(task.id, who.member, text)
+        except NotFound:
+            return 404, {"error": "not found"}
+        except Conflict as e:
+            return 409, {"error": str(e)}
+        except BadTransition:  # the status moved under us (another reopen, a cancel)
+            return 409, {"error": f"{task.name} is live again; refresh and retry"}
+        _seen(store, who, task)
+        return 202, {"id": None, "status": "reopened"}
     _seen(store, who, task)
     return 202, {"id": engine.add_nudge(task.id, who.member, text), "status": "queued"}
 

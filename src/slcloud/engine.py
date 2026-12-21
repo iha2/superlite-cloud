@@ -10,18 +10,18 @@ from datetime import datetime, timezone
 
 from . import names, repos
 from .adapters import get_adapter
-from .errors import BadTransition, NotFound
+from .errors import BadTransition, Conflict, NotFound
 from .store import Store
 
 ALLOWED = {
     "queued": {"running", "cancelled"},
     "running": {"waiting", "done", "failed", "cancelled"},
     "waiting": {"queued", "cancelled"},
-    "done": set(),
+    "done": set(),  # done and failed leave only through Engine.reopen, which has its own CAS
     "failed": set(),
     "cancelled": set(),
 }
-FIELDS = {"session", "plan", "answer", "result", "error", "dir", "waiting_on"}
+FIELDS = {"session", "plan", "answer", "result", "error", "dir", "waiting_on", "retain_until"}
 PUBLIC = ("id", "name", "owner", "repo", "prompt", "agent", "base", "status", "plan", "result", "error", "created", "updated",
           "orchestrator", "waiting_on")
 
@@ -52,6 +52,8 @@ class Task:
     orchestrator: str = "ai"
     waiting_on: str | None = None
     started_by: str | None = None  # not in PUBLIC: /api shapes are frozen
+    reopens: int = 0  # not in PUBLIC
+    retain_until: str | None = None  # not in PUBLIC
 
     @classmethod
     def from_row(cls, r: dict) -> "Task":
@@ -59,7 +61,8 @@ class Task:
         return cls(r["id"], r["workspace"], r["repo"], r["prompt"], r["agent"], r["base"], r["status"],
                    r["session"], r["plan"], r["answer"], json.loads(res) if res else None,
                    r["error"], r["created"], r["updated"], r["name"], r["owner"], r.get("dir"),
-                   r.get("orchestrator") or "ai", r.get("waiting_on"), r.get("started_by"))
+                   r.get("orchestrator") or "ai", r.get("waiting_on"), r.get("started_by"),
+                   r.get("reopens") or 0, r.get("retain_until"))
 
     def public(self) -> dict:
         out = {k: getattr(self, k) for k in PUBLIC}
@@ -220,6 +223,48 @@ class Engine:
                 db.rollback()
                 raise
         return task, cur.status
+
+    def reopen(self, task_id: str, member: str, text: str) -> Task:
+        """Put a done or failed run back in the queue with `text` as its next instruction.
+
+        Compare-and-set on the status, so of two concurrent reopens exactly one wins. Cancelled
+        runs are final."""
+        with self.store._lock:
+            db = self.store._db
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self._load(task_id)  # NotFound if delete_run got there first
+                if cur.status == "cancelled":
+                    raise Conflict(f"{cur.name} was cancelled; cancelled runs are final")
+                if cur.status not in ("done", "failed"):
+                    raise BadTransition(f"reopen needs done or failed, task is {cur.status}")
+                if cur.name in self._live_names_of(cur.ws, cur.repo, skip=task_id):
+                    raise Conflict("name in use")
+                now = _now()
+                n = db.execute(
+                    "UPDATE tasks SET status='queued', answer=?, error=NULL, waiting_on=NULL, retain_until=NULL, "
+                    "reopens=COALESCE(reopens,0)+1, updated=? WHERE id=? AND status=?",
+                    (text, now, task_id, cur.status)).rowcount
+                if not n:
+                    raise BadTransition(f"{cur.name} has ended")
+                db.execute("INSERT INTO events(task,kind,data,at) VALUES(?,?,?,?)",
+                           (task_id, "status", json.dumps({"to": "queued"}), now))
+                # The feed gets the instruction redacted, like a nudge event; `answer` keeps it whole for
+                # the agent. The error the run ended with is cleared from the row, so the event keeps it
+                # (already masked when it was recorded) for the worker's reopen brief.
+                from slcloud.adapters import redact
+                data = {"from": cur.status, "by": member, "text": redact(text)}
+                if cur.error:
+                    data["error"] = cur.error
+                db.execute("INSERT INTO events(task,kind,data,at) VALUES(?,?,?,?)",
+                           (task_id, "reopened", json.dumps(data), now))
+                task = self._load(task_id)
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+        self._fire(task)
+        return task
 
     def respond(self, ws: str, task_id: str, answer: str) -> Task:
         cur = self.get(ws, task_id)

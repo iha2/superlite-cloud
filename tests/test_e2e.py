@@ -43,6 +43,10 @@ FAKE_CLAUDE = textwrap.dedent("""\
         return json.loads(line)["message"]["content"] if line else None
 
     prompt = user()
+    import os
+    tdir = os.path.join(os.environ["HOME"], ".claude", "projects", "-work")
+    os.makedirs(tdir, exist_ok=True)
+    open(os.path.join(tdir, "s1.jsonl"), "a").write("{{}}\\n")  # the transcript --resume reads
     say({{"type": "assistant", "session_id": "s1", "message": {{"content": [
         {{"type": "tool_use", "name": "Edit", "input": {{"file_path": "x.txt"}}}}]}}}})
     open("x.txt", "a").write(prompt + "\\n")

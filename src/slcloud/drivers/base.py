@@ -44,6 +44,13 @@ def usage_of(result: object) -> dict | None:
 class Driver:
     name = ""
     supports_nudge = True
+    handshake = False  # True when start() returns only after the agent answered (it has started)
+
+    @classmethod
+    def has_session(cls, state_path, session: str) -> bool | None:
+        """Whether the agent state still holds `session`, so a resume can work; None if unknown.
+        `state_path(name)` maps a sandbox state dir name to its host path."""
+        return None
 
     def __init__(self, start: Callable[[list[str]], Proc], session: str | None = None,
                  slug: str | None = None, workdir: str = "/work") -> None:

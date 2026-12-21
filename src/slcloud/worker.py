@@ -9,29 +9,124 @@ import fcntl
 import inspect
 import logging
 import os
+import re
 import shutil
 import subprocess
 import threading
 import time
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from urllib.parse import urlsplit
 
 from slcloud import files, filestore, gitops, names, previews, repocache, repos
+from slcloud import rebuild as rebuild_mod
+from slcloud import reopen
 from slcloud.adapters import PLAN_MARKER, get_adapter, is_question, redact
 from slcloud.capture import Capture
 from slcloud.drivers import get_driver
 from slcloud.drivers.base import usage_of
 from slcloud.errors import Rejected
-from slcloud.sandbox import Job, Mount, remove_state
+from slcloud.sandbox import Job, Mount, remove_state, state_root
 from slcloud.vault import mask
 
 PLAN_MARK = PLAN_MARKER
 _log = logging.getLogger(__name__)
 _TERMINAL = ("done", "failed", "cancelled")
+_RUN_DIR = re.compile(r"t_[0-9a-f]{12}")
+
+
+def _safe_remove(work_dir: str, tid) -> None:
+    """Remove work_dir/<tid> only when tid is a plain run id and the path is a real directory under
+    work_dir; a symlink is unlinked, never followed."""
+    if not isinstance(tid, str) or not _RUN_DIR.fullmatch(tid):
+        return
+    run_dir = os.path.join(work_dir, tid)
+    if os.path.islink(run_dir):
+        try:
+            os.unlink(run_dir)
+        except OSError:
+            pass
+    else:
+        shutil.rmtree(run_dir, ignore_errors=True)
+    remove_state(run_dir)
+
+
+_TRASH = ".trash-"
+
+
+def _remove_if(deps, tid, check_sql: str, params: tuple, update_sql: str | None = None) -> bool:
+    """Remove a run's dir and agent state only while `check_sql` still finds its row, with no reopen
+    or claim able to land in between: inside one write transaction the row is re-checked, updated, and
+    the paths are renamed aside; they are deleted after the commit. A reopen that lands after it then
+    finds no dir and rebuilds. True if removed."""
+    if not isinstance(tid, str) or not _RUN_DIR.fullmatch(tid):
+        return False
+    work_dir, store = deps.settings.work_dir, deps.engine.store
+    moved: list[str] = []
+    with store._lock:
+        db = store._db
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            if db.execute(check_sql, params).fetchone() is None:
+                db.rollback()
+                return False
+            if update_sql:
+                db.execute(update_sql, (tid,))
+            tag = f"{_TRASH}{tid}-{uuid.uuid4().hex[:8]}"
+            run_dir = os.path.join(work_dir, tid)
+            for src, dst in ((run_dir, os.path.join(work_dir, tag)),
+                             (state_root(run_dir), os.path.join(os.path.dirname(state_root(run_dir)), tag))):
+                if os.path.lexists(src):
+                    os.rename(src, dst)
+                    moved.append(dst)
+            db.commit()
+        except BaseException:
+            db.rollback()
+            for dst in moved:  # put back what moved, so a failed attempt never half-detaches
+                try:
+                    os.rename(dst, os.path.join(os.path.dirname(dst), tid))
+                except OSError:
+                    pass
+            raise
+    _drop_detached(moved)
+    return True
+
+
+def _stale_trash(deps) -> list[str]:
+    """Paths left renamed aside by a delete that died midway, in the work dir and the agent-state dir.
+    Listed under the write lock: a detach renames only inside its transaction, so none listed here can
+    belong to one still in flight (and about to roll back)."""
+    roots = [deps.settings.work_dir, os.path.join(deps.settings.work_dir, ".slcloud-agent")]
+    store, found = deps.engine.store, []
+    with store._lock:
+        db = store._db
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            for root in roots:
+                try:
+                    found += [os.path.join(root, n) for n in os.listdir(root) if n.startswith(_TRASH)]
+                except OSError:
+                    pass
+        finally:
+            db.rollback()
+    return found
+
+
+def _drop_detached(paths: list[str]) -> None:
+    """Delete renamed-aside run paths; a symlink is unlinked, never followed."""
+    for p in paths:
+        if os.path.islink(p):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+        else:
+            shutil.rmtree(p, ignore_errors=True)
+
+
 # The factory identity: it commits every run, but never authors one (the starter does).
 _GIT_ENV = {"GIT_TERMINAL_PROMPT": "0", "GIT_AUTHOR_NAME": "superlite",
             "GIT_AUTHOR_EMAIL": "superlite@localhost", "GIT_COMMITTER_NAME": "superlite",
@@ -173,11 +268,45 @@ def _gone(task, deps: Deps):
     return deps.engine._load(task.id)
 
 
-def _fail(task, deps: Deps, message: str, secrets: list[str] | None = None):
+def _fail(task, deps: Deps, message: str, secrets: list[str] | None = None, box: dict | None = None):
     if _cancelled(task, deps):
         return _gone(task, deps)
     text = mask(message, secrets or [])
-    return deps.engine.transition(task.id, "failed", error=text[-2000:])
+    return _end(task, deps, "failed", box, error=text[-2000:])
+
+
+def _end(task, deps: Deps, status: str, box: dict | None, **fields):
+    """Move to done or failed with the attempt's session, retention and usage saved in the same write,
+    as _pause does: a reopen claimed right after the transition must find them all."""
+    eng, box = deps.engine, box if box is not None else {}
+    driver = box.get("driver")
+    if driver is not None:  # an agent that never started has no real session (see _forget_unstarted)
+        fields["session"] = (getattr(driver, "session", None) or task.session) if box.get("started") else None
+    hours = getattr(deps.settings, "retain_hours", 12)
+    if hours and hours > 0:
+        fields["retain_until"] = (datetime.fromtimestamp(deps.clock(), timezone.utc)
+                                  + timedelta(hours=hours)).isoformat()
+    saved = False
+
+    def save(db):
+        nonlocal saved
+        if box.get("usage_saved"):
+            return
+        try:
+            from slcloud import metrics
+            usage, total = usage_of(driver), getattr(driver, "process_cost", None)
+            if usage is not None and total is not None:
+                usage["process_cost"] = total
+            metrics.save_usage(eng.store, task.id, usage, db=db)
+            saved = usage is not None
+        except Exception:  # noqa: BLE001 - bookkeeping must not fail the run
+            pass
+
+    done, _ = eng._move(task.id, status, fields, before=save)
+    if saved:
+        box["usage_saved"] = True
+    eng._fire(done)
+    return done
 
 
 def _record_metrics(task, deps: Deps, status: str | None, box: dict) -> None:
@@ -241,6 +370,85 @@ def _keep_final(task, deps: Deps, cache, hb, box: dict) -> None:
         pass
 
 
+def _save_attempt(task, deps: Deps, status: str | None, box: dict) -> None:
+    """Keep a finished run's last attempt in run_usage, so a later reopen sums it with its own."""
+    if status not in ("done", "failed") or box.get("usage_saved"):
+        return
+    try:
+        from slcloud import metrics
+        usage, total = usage_of(box.get("driver")), getattr(box.get("driver"), "process_cost", None)
+        if usage is not None and total is not None:
+            usage["process_cost"] = total
+        metrics.save_usage(deps.engine.store, task.id, usage)
+        box["usage_saved"] = usage is not None
+    except Exception:  # noqa: BLE001 - bookkeeping must not fail the run
+        pass
+
+
+def _same_gen(deps: Deps, task_id: str, gen: int) -> bool:
+    """True while no reopen has been claimed since the attempt of generation `gen` started."""
+    try:
+        rows = deps.engine.store.query("SELECT COALESCE(reopens,0) AS n FROM tasks WHERE id=?", (task_id,))
+        return bool(rows) and rows[0]["n"] == gen
+    except Exception:  # noqa: BLE001 - on any doubt, leave the row alone
+        return False
+
+
+def _retain(task, deps: Deps, status: str | None, box: dict, gen: int | None = None) -> bool:
+    """Keep the run dir of a done or failed run for retain_hours and save its session; True if kept."""
+    hours = getattr(deps.settings, "retain_hours", 12)
+    if status not in ("done", "failed") or not hours or hours < 0:
+        return False
+    try:
+        until = (datetime.fromtimestamp(deps.clock(), timezone.utc) + timedelta(hours=hours)).isoformat()
+        session = getattr(box.get("driver"), "session", None) if box.get("started") else None
+        n = deps.engine.store.exec(
+            "UPDATE tasks SET session=COALESCE(?, session), retain_until=? "
+            "WHERE id=? AND status IN ('done','failed') AND COALESCE(reopens,0)=COALESCE(?, COALESCE(reopens,0))",
+            (session, until, task.id, gen))
+        return n == 1
+    except Exception:  # noqa: BLE001 - on any doubt the dir is removed as before
+        return False
+
+
+def _forget_unstarted(task, deps: Deps, status: str | None, box: dict, gen: int | None = None) -> None:
+    """An attempt whose agent never ran (exec or launch failure) has no real session: drop the one
+    the row holds, so the next attempt does not --resume a session the agent never wrote."""
+    if status not in ("done", "failed") or "driver" not in box or box.get("started"):
+        return
+    try:
+        deps.engine.store.exec("UPDATE tasks SET session=NULL WHERE id=? AND status IN ('done','failed') "
+                               "AND COALESCE(reopens,0)=COALESCE(?, COALESCE(reopens,0))", (task.id, gen))
+    except Exception:  # noqa: BLE001 - bookkeeping must not fail the run
+        pass
+
+
+def _session_alive(deps: Deps, task, run_dir: str, session: str | None) -> bool:
+    """False when the run's agent state no longer holds `session` (resume would exit at once);
+    True when it does or when the runner or agent cannot tell."""
+    path = getattr(deps.runner, "state_path", None)
+    if not session or path is None:
+        return bool(session)
+    try:
+        from slcloud.drivers import _DRIVERS
+        cls = _DRIVERS.get(task.agent)
+        got = cls.has_session(lambda name: path(run_dir, name), session) if cls else None
+    except Exception:  # noqa: BLE001 - unknown: try the resume as before
+        got = None
+    return got is not False
+
+
+def _exit_reason(r, text: str | None = None) -> str:
+    """A short reason for an agent that failed: its exit code and the tail of its stderr."""
+    code = getattr(r, "code", None)
+    head = f"agent failed (exit {code})" if code is not None else "agent failed"
+    detail = (text or "").strip()[:400]
+    if not detail and r is not None and r.stderr:
+        lines = [ln for ln in r.stderr.strip().splitlines() if ln.strip()]
+        detail = "\n".join(lines[-5:])[-400:]
+    return redact(f"{head}: {detail}" if detail else head)
+
+
 def run_task(task, deps: Deps):
     run_dir = os.path.join(deps.settings.work_dir, task.id)
     keep, box, status = False, {}, None
@@ -257,10 +465,66 @@ def run_task(task, deps: Deps):
                 status = None
         if box.get("sandbox") is not None:
             box["sandbox"].clear()
-        _record_metrics(task, deps, status, box)
-        if not keep:
-            shutil.rmtree(run_dir, ignore_errors=True)
-            remove_state(run_dir)
+        # This attempt's reopen generation: a reopen claimed since (by any worker) bumped it, and the
+        # newer attempt's session, usage and dir are then not this finalizer's to touch.
+        gen = getattr(task, "reopens", 0) or 0
+        with deps.engine.store._lock:  # in-process writers wait; the check and the writes stay together
+            if _same_gen(deps, task.id, gen):
+                _record_metrics(task, deps, status, box)
+                _save_attempt(task, deps, status, box)
+        _forget_unstarted(task, deps, status, box, gen)
+        if not keep and not _retain(task, deps, status, box, gen):
+            # Detached only while the row is still ended and still this attempt's.
+            try:
+                _remove_if(deps, task.id, "SELECT 1 FROM tasks WHERE id=? AND status NOT IN "
+                                          "('queued','running','waiting') AND COALESCE(reopens,0)=?",
+                           (task.id, gen))
+            except Exception:  # noqa: BLE001 - housekeeping: the sweep removes it later as an orphan or expiry
+                _log.warning("Unable to remove run dir %s", task.id, exc_info=True)
+
+
+def _num(v) -> float:
+    return v if isinstance(v, (int, float)) and v > 0 else 0
+
+
+class _Watchdog:
+    """The agent run's limits: no output line for run_idle_minutes, or longer than run_max_hours.
+    On a hit it records why and calls on_hit (which kills the sandbox)."""
+
+    def __init__(self, settings, on_hit: Callable[[], None], clock: Callable[[], float] = time.monotonic):
+        self.idle_s = _num(getattr(settings, "run_idle_minutes", 60)) * 60
+        self.cap_s = _num(getattr(settings, "run_max_hours", 0)) * 3600
+        self._idle_min = getattr(settings, "run_idle_minutes", 60)
+        self._cap_h = getattr(settings, "run_max_hours", 0)
+        self._on_hit, self._clock = on_hit, clock
+        self.why: str | None = None
+        self._start = self._last = clock()
+        self._stop = threading.Event()
+        self._thread = None
+        if self.idle_s or self.cap_s:
+            self._thread = threading.Thread(target=self._watch, daemon=True)
+            self._thread.start()
+
+    def seen(self) -> None:
+        self._last = self._clock()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def _watch(self) -> None:
+        tick = max(0.05, min(5.0, *(s / 4 for s in (self.idle_s, self.cap_s) if s)))
+        while not self._stop.wait(tick):
+            now = self._clock()
+            if self.cap_s and now - self._start >= self.cap_s:
+                self.why = f"hit the {self._cap_h:g} h run cap"
+            elif self.idle_s and now - self._last >= self.idle_s:
+                self.why = f"no output for {self._idle_min:g} min"
+            if self.why:
+                try:
+                    self._on_hit()
+                except Exception:  # noqa: BLE001 - the run fails on `why` either way
+                    pass
+                return
 
 
 _PREVIEW_HINT = ("\n\nTo share a running server for testing, run `superlite-cli preview <port> [label]` "
@@ -316,8 +580,10 @@ class _Sandbox:
                    self.run_dir, mounts=list(self.mounts))
 
     def start(self, command: list[str]):
-        """The long-lived agent process: its container is registered so previews can reach it."""
+        """The long-lived agent process: no wall-clock timeout on the job (_Watchdog enforces the run
+        limits); its container is registered so previews can reach it."""
         job = self.job(command)
+        job.timeout_s = 0
         if _accepts_on_name(self.deps.runner):
             return self.deps.runner.start(job, on_name=self._named)
         return self.deps.runner.start(job)
@@ -565,13 +831,16 @@ def _resolve_key(deps: Deps, task, provider: str) -> str | None:
 
 
 def _kill(driver) -> None:
-    """Stop the agent now: end its input, then kill the sandbox job (container removed too)."""
+    """Stop the agent now: kill the sandbox job (container removed too), then end its input. Killing
+    first: closing stdin waits for a write blocked on a full pipe, which only the kill unblocks.
+    `stopped` is set first, so the driver starts no queued turn meanwhile."""
     try:
-        driver.stop()
-    finally:
+        driver.stopped = True
         proc = getattr(driver, "proc", None)
         if proc is not None:
             proc.kill()
+    finally:
+        driver.stop()
 
 
 def _pump_nudges(task, deps: Deps, driver, stop: threading.Event, secrets: list[str],
@@ -594,8 +863,16 @@ def _pump_nudges(task, deps: Deps, driver, stop: threading.Event, secrets: list[
             except Exception:  # noqa: BLE001 - bookkeeping must not break the turn
                 pass
 
+    def notice(text: str) -> None:
+        try:
+            eng.add_live_event(task.id, "notice", {"text": text})
+        except Exception:  # noqa: BLE001 - bookkeeping must not break the turn
+            pass
+
     if hasattr(driver, "on_resume"):
         driver.on_resume = resumed
+    if hasattr(driver, "on_notice"):
+        driver.on_notice = notice
     while not stop.is_set():
         try:
             if _cancelled(task, deps):
@@ -609,15 +886,22 @@ def _pump_nudges(task, deps: Deps, driver, stop: threading.Event, secrets: list[
                 with lock:
                     if n["id"] in handed:
                         continue  # queued in the driver or already delivered: stale snapshot
-                    try:
-                        res = driver.nudge(n["text"])
-                    except Exception:  # noqa: BLE001 - a broken driver means watch-only
-                        res = "unsupported"
-                    if res in ("queued", "delivered"):
-                        handed.add(n["id"])
-                    if res == "queued":
-                        accepted.append(n)
-                        continue
+                    # Registered before the hand-over, so resumed() finds it however soon the agent
+                    # reads it; the lock is not held during driver.nudge(), which may block on a full
+                    # stdin pipe while the output reader (which calls resumed()) must keep draining.
+                    handed.add(n["id"])
+                    accepted.append(n)
+                try:
+                    res = driver.nudge(n["text"])
+                except Exception:  # noqa: BLE001 - a broken driver means watch-only
+                    res = "unsupported"
+                if res == "queued":
+                    continue
+                with lock:
+                    if n in accepted:
+                        accepted.remove(n)
+                    if res != "delivered":
+                        handed.discard(n["id"])
                 if res == "delivered":
                     eng.mark_nudge(n["id"], "delivered")
                     eng.add_live_event(task.id, "nudge",
@@ -627,6 +911,8 @@ def _pump_nudges(task, deps: Deps, driver, stop: threading.Event, secrets: list[
                     off = True
                     eng.mark_nudge(n["id"], "unsupported")
                     eng.add_live_event(task.id, "notice", {"text": "nudges are off"})
+            if hasattr(driver, "tick"):
+                driver.tick()  # a nudge still unread may now move a long tool call to the background
         except Exception:  # noqa: BLE001 - polling must never kill the run
             pass
         stop.wait(deps.poll)
@@ -647,7 +933,9 @@ def _run_task(task, deps: Deps, run_dir: str, box: dict | None = None):
     finally:
         if tokdir:
             _remove_attempt(tokdir, fd)
-        if getattr(out, "status", None) != "waiting":  # the task's last attempt: drop its state
+        # Waiting, done and failed runs can run again (an answer, a reopen) and must still know which
+        # branch they pushed; the sweep drops the record once the run is deleted.
+        if getattr(out, "status", None) not in ("waiting", "done", "failed"):
             _drop_branch_before(deps, task.id)
 
 
@@ -713,20 +1001,20 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
         try:
             who = starter_env(deps, task)  # before anything is cloned or started
         except Rejected as e:
-            return _fail(task, deps, str(e))
+            return _fail(task, deps, str(e), box=box)
         adapter = get_adapter(task.agent)
         key = _resolve_key(deps, task, adapter.provider)
         if not key:
             try:
                 from slcloud import keys  # noqa: F401
-                return _fail(task, deps, f"no key for {adapter.provider}")
+                return _fail(task, deps, f"no key for {adapter.provider}", box=box)
             except ImportError:
-                return _fail(task, deps, f"no {adapter.provider} key")
+                return _fail(task, deps, f"no {adapter.provider} key", box=box)
         secrets.append(key)
         try:
             _check_repo(deps, task)  # every attempt, resume included: before any fetch or push
         except Rejected as e:
-            return _fail(task, deps, str(e))
+            return _fail(task, deps, str(e), box=box)
         cache = repocache.cache_for(st.data_dir, task.ws, task.repo)
         cred, gitenv, host = git_identity(deps, task, tokdir)
         if cred is not None:  # the hand-back commit is authored by the host profile name
@@ -744,12 +1032,18 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
             sb.mounts.append(Mount(tokdir, GIT_TOKEN_DIR, True))
         box["sandbox"] = sb
         if not task.base or task.base.startswith("-") or any(c.isspace() or ord(c) < 32 for c in task.base):
-            return _fail(task, deps, "invalid base")  # never let a base act as a git option
+            return _fail(task, deps, "invalid base", box=box)  # never let a base act as a git option
         state = {"name": task.name}
-        resuming = bool(task.session and task.answer) and os.path.isdir(run_dir)
+        # A reopened run's kept checkout is reused even when its session was dropped (a launch
+        # failure): _session_alive then starts a fresh session there instead of re-cloning.
+        kept = getattr(task, "reopens", 0) > 0 and os.path.isdir(os.path.join(run_dir, ".git"))
+        resuming = bool((task.session or kept) and task.answer) and os.path.isdir(run_dir)
         pushed_gate = bool(_published(cache, task.id)) if resuming else False
+        if resuming and getattr(task, "reopens", 0) > 0 and isinstance(task.result, dict):
+            pushed_gate = pushed_gate or bool(task.result.get("pushed"))  # its own branch is its own
+        rebuild = getattr(task, "reopens", 0) > 0 and not resuming  # a reopened run whose checkout is gone
         if resuming:
-            prompt, session = task.answer, task.session
+            prompt, session, plans = task.answer, task.session, []
             with cache.lock():
                 row = filestore.get(eng.store, task.id)
                 if row:
@@ -761,19 +1055,35 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
                         sb.sh(["git", "merge", "--ff-only", "-q", sha])
                         edited = list(row["edits"]["files"])
                     prompt = answer_for(task.answer, edited)
+                    plans = list(row.get("plans") or [])
                     files.drop_refs(cache, task.id)
                     filestore.clear(eng.store, task.id)
+            if not _session_alive(deps, task, run_dir, session):
+                # --resume of a session the agent no longer has exits at once: start a fresh session
+                # in the kept checkout from the brief instead.
+                session = None
+                prompt = reopen.brief(task, eng.events(task.id), prompt, plans, intro=reopen.INTRO_KEPT)
+                eng.add_live_event(task.id, "notice", {
+                    "text": "the agent's earlier session was gone, so it starts a fresh one in the kept checkout"})
         else:
             prompt, session = task.prompt + _PREVIEW_HINT, None
+            plans: list[str] = []
             shutil.rmtree(run_dir, ignore_errors=True)
             remove_state(run_dir)
             os.makedirs(os.path.dirname(run_dir), exist_ok=True)
             with cache.lock():
                 lost = filestore.get(eng.store, task.id)
+                sha, src = "", ""
+                if rebuild:
+                    # Read what the cleared gate row holds before it goes.
+                    pushed_gate = (rebuild_mod.was_pushed(eng.store, task) or bool(_published(cache, task.id))
+                                   or pushed_gate)
+                    plans = list((lost or {}).get("plans") or [])
+                    sha, src = rebuild_mod.start_point(cache, task)
                 if lost is not None or _has_run_refs(cache, task.id):
                     files.drop_refs(cache, task.id)
                     filestore.clear(eng.store, task.id)
-                    if lost and lost["edits"]:
+                    if lost and lost["edits"] and not rebuild:
                         eng.add_live_event(task.id, "notice", {
                             "text": "the checkout was gone, so the edits you pushed were not applied"})
                 cache.fetch()
@@ -785,15 +1095,20 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
                 if pinned and not files._has(cache, pinned) and not cache.fetch_commit(pinned):
                     return _fail(task, deps, f"the checkout was gone and its base commit {pinned[:12]} "
                                              "is no longer available, so the run cannot restart on it")
-                start = pinned or task.base
+                start = sha or pinned or task.base
                 cache.light_clone(start, run_dir)
-                if not pinned:
+                if src == "base":
+                    eng.add_live_event(task.id, "notice",
+                                       {"text": "rebuilt from the base; the final commit was gone"})
+                if not pinned and not sha:  # never pin the base to a final commit
                     base_sha = subprocess.run(
                         ["git", "-C", run_dir, "rev-parse", "--verify", "HEAD^{commit}"],
                         capture_output=True, text=True, timeout=60, check=True).stdout.strip()
                     files._git(cache, ["update-ref", base_ref, base_sha])
             sb.sh([*deps.cli, "session", "create", "--slug", names.slug(task.name),
                    "--base", start, "--branch-name", "superlite"])
+            if rebuild:
+                prompt = reopen.brief(task, eng.events(task.id), task.answer or "", plans)
 
         # origin's session branch before the task's first attempt ("" = absent, None = unknown):
         # recorded once per task, so a resumed attempt sees a branch the agent pushed before the pause
@@ -809,53 +1124,103 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
         if _cancelled(task, deps):
             return _gone(task, deps)
         cap = Capture(task.id, eng.add_live_event, secrets, deps.clock)
-        driver = get_driver(task.agent, sb.start, session, slug=names.slug(task.name),
+        # Every agent job this attempt launches, and a kill that outlives them: a job started after the
+        # kill (a slow launch, a later turn) is killed as it appears, before any stdin write.
+        jobs, jobs_lock, killing = [], threading.Lock(), threading.Event()
+
+        def start_job(command):
+            p = sb.start(command)
+            with jobs_lock:
+                jobs.append(p)
+                if killing.is_set():
+                    p.kill()
+            return p
+
+        def kill_all() -> None:
+            with jobs_lock:
+                killing.set()
+                for p in jobs:
+                    p.kill()
+            _kill(driver)
+
+        driver = get_driver(task.agent, start_job, session, slug=names.slug(task.name),
                             workdir=sb.workdir)
         box["driver"] = driver
         if session:
             driver.resume_cost = _resume_cost(deps, task)
         driver.orchestrator = getattr(task, "orchestrator", None) or "ai"
+        if hasattr(driver, "background_after"):
+            driver.background_after = _num(getattr(st, "nudge_background_seconds", 30))
+        # The limits and cancellation hold from launch: start() writes the prompt (it can block on a full
+        # pipe) and may wait for a handshake, and agent jobs have no timeout of their own.
+        dog = _Watchdog(st, kill_all)
+        stop, cancel, watching = threading.Event(), threading.Event(), threading.Event()
+
+        def watch_cancel() -> None:
+            # Its own thread for the whole attempt: a nudge write blocked on a full pipe holds the
+            # pump, so the pump's own cancel check alone could miss a cancel.
+            while not watching.wait(deps.poll):
+                if _cancelled(task, deps):
+                    cancel.set()
+                    kill_all()
+                    return
+
+        threading.Thread(target=watch_cancel, daemon=True).start()
         try:
             driver.start(prompt)
         except BaseException:
-            _kill(driver)  # a failed handshake must not leave the sandbox running
+            watching.set()
+            dog.stop()
+            kill_all()  # a failed handshake must not leave the sandbox running
+            if cancel.is_set() or _cancelled(task, deps):
+                return _gone(task, deps)
+            if dog.why:
+                return _fail(task, deps, dog.why, box=box)
             raise
-        stop, cancel = threading.Event(), threading.Event()
+        if driver.handshake:
+            box["started"] = True
         pump = threading.Thread(target=_pump_nudges, args=(task, deps, driver, stop, secrets, cancel),
                                 daemon=True)
         pump.start()
         end = None
-        try:
-            for line in driver.lines():
-                for ev in driver.events(line):
-                    end = _turn_end(ev) or end
-                    if _turn_end(ev) is None:
-                        cap.feed(ev)
-                        _announce(task, deps, ev, secrets)
-                if end or cancel.is_set():
-                    break
+        try:  # the limits hold through teardown too: agent jobs have no timeout of their own
+            try:
+                for line in driver.lines():
+                    box["started"] = True  # the agent ran: its session is real
+                    dog.seen()
+                    for ev in driver.events(line):
+                        end = _turn_end(ev) or end
+                        if _turn_end(ev) is None:
+                            cap.feed(ev)
+                            _announce(task, deps, ev, secrets)
+                    if end or cancel.is_set():
+                        break
+            finally:
+                stop.set()
+                pump.join(5)
+                if _cancelled(task, deps):
+                    cancel.set()
+                    _kill(driver)
+                else:
+                    cap.flush()
+                    driver.stop()
+            proc = getattr(driver, "proc", None)
+            r = proc.wait() if proc is not None else None
         finally:
-            stop.set()
-            pump.join(5)
-            if _cancelled(task, deps):
-                cancel.set()
-                _kill(driver)
-            else:
-                cap.flush()
-                driver.stop()
-        proc = getattr(driver, "proc", None)
-        r = proc.wait() if proc is not None else None
+            watching.set()
+            dog.stop()
         sb.clear()  # the turn's container is gone; the preview is stopped
         if cancel.is_set() or _cancelled(task, deps):
             return _gone(task, deps)
+        if dog.why and end is None:  # a hang after the result only cost the teardown: the result stands
+            return _fail(task, deps, dog.why, box=box)
         if r is not None and r.timed_out:
-            return _fail(task, deps, "timed out")
+            return _fail(task, deps, "timed out", box=box)
         res = driver.result()
         if end is None:
-            err = (r.stderr if r is not None else "") or res.text or f"exit {getattr(r, 'code', '?')}"
-            return _fail(task, deps, err, secrets)
+            return _fail(task, deps, _exit_reason(r, res.text), secrets, box=box)
         if end == "error" or not res.ok:
-            return _fail(task, deps, res.text or "agent failed", secrets)
+            return _fail(task, deps, res.text or _exit_reason(r), secrets, box=box)
         final = mask(res.text or res.plan or "", secrets)
         if res.plan or PLAN_MARK in (res.text or ""):
             eng.add_live_event(task.id, "result", {"text": final})
@@ -919,9 +1284,9 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
             eng.add_live_event(task.id, kind, data)
             if kind == "pr" and data.get("url"):
                 result["pr_url"] = data["url"]
-        return eng.transition(task.id, "done", result=result)
+        return _end(task, deps, "done", box, result=result)
     except Exception as exc:  # noqa: BLE001 - any failure fails the task, masked
-        return _fail(task, deps, f"{type(exc).__name__}: {exc}", secrets)
+        return _fail(task, deps, f"{type(exc).__name__}: {exc}", secrets, box=box)
 
 
 def _hand_off(task, deps: Deps, cred, host, hb, notes: list[str], secrets: list[str],
@@ -960,6 +1325,44 @@ def _cleanup(deps: Deps) -> None:
         repocache.cleanup(st.data_dir, in_use, now)
     except Exception:  # noqa: BLE001 - housekeeping only
         pass
+
+
+def _expire_retained(deps: Deps) -> int:
+    """Remove the run dirs of done/failed runs whose retention has passed, and orphan run dirs (no row).
+    A run reopened since is skipped: the UPDATE re-checks its status and only a hit removes the dir."""
+    st, store = deps.settings, deps.engine.store
+    now = datetime.fromtimestamp(deps.clock(), timezone.utc).isoformat()
+    removed = 0
+    for row in store.query("SELECT id FROM tasks WHERE status IN ('done','failed') "
+                           "AND retain_until IS NOT NULL AND retain_until<=?", (now,)):
+        tid = row["id"]
+        if not _RUN_DIR.fullmatch(tid):
+            continue
+        if _remove_if(deps, tid, "SELECT 1 FROM tasks WHERE id=? AND status IN ('done','failed') "
+                                 "AND retain_until IS NOT NULL AND retain_until<=?", (tid, now),
+                      "UPDATE tasks SET session=NULL, retain_until=NULL WHERE id=?"):
+            removed += 1
+    try:
+        names_ = os.listdir(st.work_dir)
+    except OSError:
+        names_ = []
+    for name in names_:
+        if not _RUN_DIR.fullmatch(name):
+            continue
+        if store.query("SELECT 1 FROM tasks WHERE id=?", (name,)):
+            continue
+        _safe_remove(st.work_dir, name)
+        removed += 1
+    _drop_detached(_stale_trash(deps))
+    gitstate = os.path.join(st.data_dir, "gitstate")
+    try:
+        kept = os.listdir(gitstate)
+    except OSError:
+        kept = []
+    for name in kept:  # a done or failed run keeps its pre-run branch record until it is deleted
+        if _RUN_DIR.fullmatch(name) and not store.query("SELECT 1 FROM tasks WHERE id=?", (name,)):
+            shutil.rmtree(os.path.join(gitstate, name), ignore_errors=True)
+    return removed
 
 
 def _purge(deps: Deps) -> None:
@@ -1014,6 +1417,10 @@ def loop_once(deps: Deps) -> bool:
         except Exception:  # noqa: BLE001 - retry abandoned builds on the next sweep
             _log.warning("Unable to sweep abandoned bundle refs", exc_info=True)
         _reap_token_dirs(deps)
+        try:
+            _expire_retained(deps)
+        except Exception:  # noqa: BLE001 - housekeeping only
+            _log.warning("Unable to expire retained run dirs", exc_info=True)
         _cleanup(deps)
     try:
         if publish_pending(deps):

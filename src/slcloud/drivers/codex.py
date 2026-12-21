@@ -20,6 +20,7 @@ class RpcError(Exception):
 
 
 class RpcDriver(Driver):
+    handshake = True
     """Line-delimited JSON-RPC client. A reader thread resolves responses to our
     requests and queues everything else for lines()."""
 
