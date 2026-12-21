@@ -79,21 +79,28 @@ class ClaudeDriver(Driver):
         super().__init__(*a, **kw)
         self._clock: Callable[[], float] = time.monotonic
         self._lock = threading.Lock()
-        self._pending: list[str] = []  # nudges written but not yet echoed back
+        self._sent: list[tuple[str, bool]] = []  # user messages not yet echoed back: (text, is a nudge)
+        self._task_of: dict[str, str] = {}  # tool_use id -> its task id
         self._tools: dict[str, tuple[str, float]] = {}  # running top-level tool_use id -> (name, started)
         self._tasks: dict[str, str] = {}  # foreground task id -> its tool_use id
         self._asked: dict[str, str] = {}  # background request id -> tool_use id
+        self._moved: dict[str, tuple[str, float]] = {}  # background request id -> (tool name, started)
         self._held: set[str] = set()  # task ids a nudge moved to the background, still running
         self._req = 0
         self.on_resume: Callable[[int], None] | None = None  # nudges the agent read, oldest first
         self.on_notice: Callable[[str], None] | None = None
+
+    def start(self, prompt: str) -> None:
+        with self._lock:
+            self._sent.append((prompt, False))
+        super().start(prompt)
 
     def nudge(self, text: str) -> str:
         if self.proc is None or self.stopped:
             return "unsupported"
         with self._lock:
             self.proc.write(self.user_line(text))
-            self._pending.append(text)
+            self._sent.append((text, True))
         self.tick()
         return "queued"
 
@@ -103,7 +110,7 @@ class ClaudeDriver(Driver):
         if not after or after <= 0:
             return
         with self._lock:
-            if not self._pending or self.proc is None or self.stopped:
+            if not any(n for _, n in self._sent) or self.proc is None or self.stopped:
                 return
             now, asked = self._clock(), set(self._asked.values())
             for task_id, tool_id in list(self._tasks.items()):
@@ -113,6 +120,7 @@ class ClaudeDriver(Driver):
                 self._req += 1
                 rid = f"slcloud_bg_{self._req}"
                 self._asked[rid] = tool_id
+                self._moved[rid] = tool
                 self.proc.write(json.dumps({"type": "control_request", "request_id": rid, "request": {
                     "subtype": "background_tasks", "tool_use_id": tool_id}}, separators=(",", ":")) + "\n")
 
@@ -129,15 +137,8 @@ class ClaudeDriver(Driver):
                         self._tools[b["id"]] = (str(b.get("name") or "tool"), self._clock())
             elif kind == "user":
                 text = _replayed_text(e)
-                if text is not None and self._pending:
-                    n, at = 0, 0
-                    for i, t in enumerate(self._pending):
-                        j = text.find(t, at)
-                        if j >= 0:
-                            n, at = i + 1, j + len(t)
-                    if n:
-                        del self._pending[:n]
-                        resumed = n
+                if text is not None:
+                    resumed = self._echoed(text) or None
                 if top:
                     for b in blocks:
                         if isinstance(b, dict) and b.get("type") == "tool_result":
@@ -147,6 +148,7 @@ class ClaudeDriver(Driver):
                 if isinstance(tid, str) and isinstance(tool, str) and not e.get("is_backgrounded") \
                         and tool in self._tools:
                     self._tasks[tid] = tool
+                    self._task_of[tool] = tid
             elif kind == "system" and sub == "task_updated":
                 patch = e.get("patch") if isinstance(e.get("patch"), dict) else {}
                 if patch.get("is_backgrounded"):
@@ -162,12 +164,15 @@ class ClaudeDriver(Driver):
                 resp = e.get("response") if isinstance(e.get("response"), dict) else {}
                 tool_id = self._asked.get(resp.get("request_id"))
                 body = resp.get("response") if isinstance(resp.get("response"), dict) else {}
-                if tool_id and resp.get("subtype") == "success" and body.get("backgrounded"):
+                if tool_id and not (resp.get("subtype") == "success" and body.get("backgrounded")):
+                    # Refused or failed: drop a hold an earlier task_updated added for this request.
+                    self._held.discard(self._task_of.get(tool_id))
+                elif tool_id:
                     task = next((t for t, u in self._tasks.items() if u == tool_id), None)
                     if task:  # still listed as foreground: no task_updated came first
                         self._tasks.pop(task)
                         self._held.add(task)
-                    name, started = self._tools.get(tool_id, ("tool", self._clock()))
+                    name, started = self._moved.get(resp.get("request_id"), ("tool", self._clock()))
                     notice = f"a nudge moved a {_took(self._clock() - started)} {name} call to the background"
             elif kind == "result":
                 self._tools.clear()
@@ -176,6 +181,17 @@ class ClaudeDriver(Driver):
             self.on_resume(resumed)
         if notice and self.on_notice is not None:
             self.on_notice(notice)
+
+    def _echoed(self, text: str) -> int:
+        """Match one replayed user message against the messages sent, oldest first, as whole messages
+        (claude may echo several queued ones as one, joined by blank lines). Returns the nudges read."""
+        texts = [t for t, _ in self._sent]
+        # Claude takes queued messages in order: messages before the matched ones were taken already.
+        k = next((j for i in range(len(texts)) for j in range(i + 1, len(texts) + 1)
+                  if "\n\n".join(texts[i:j]) == text), 0)
+        read = sum(1 for _, n in self._sent[:k] if n)
+        del self._sent[:k]
+        return read
 
     def _drop_tool(self, tool_id) -> None:
         self._tools.pop(tool_id, None)

@@ -261,3 +261,69 @@ def test_hold_survives_claudes_real_event_order():
     assert feed(d, result("PONG")) == []
     feed(d, {"type": "system", "subtype": "task_notification", "task_id": "b1", "status": "completed"})
     assert feed(d, result("done")) == [{"kind": "status", "status": "done"}]
+
+
+def test_opening_prompt_replay_does_not_deliver_a_nudge_it_contains():
+    """review: Copilot - substring matching let the prompt's replay mark a short nudge read."""
+    proc, clock = FakeProc(), Clock()
+    d = get_driver("claude", lambda argv: proc)
+    d._clock, resumed = clock, []
+    d.on_resume = resumed.append
+    d.start("please fix the tests")
+    d.nudge("tests")
+    feed(d, replay("please fix the tests"))
+    assert resumed == []
+    feed(d, replay("tests"))
+    assert resumed == [1]
+
+
+def test_replay_matches_whole_messages_in_order():
+    d, proc, clock, resumed, _ = make()
+    d.nudge("one")
+    d.nudge("two")
+    feed(d, replay("on"))  # part of a message is not that message
+    assert resumed == []
+    feed(d, replay("one"))
+    assert resumed == [1]
+    d.nudge("three")
+    feed(d, replay("three"))  # claude takes messages in order: "two" was taken before "three"
+    assert resumed == [1, 2]
+
+
+def test_refused_request_drops_the_provisional_hold():
+    """review: Copilot - claude marked the call backgrounded, then refused our request."""
+    d, proc, clock, resumed, notices = make()
+    feed(d, tool_use())
+    feed(d, task_started())
+    clock.t += 60
+    d.nudge("hi")
+    [req] = controls(proc)
+    feed(d, {"type": "system", "subtype": "task_updated", "task_id": "b1", "patch": {"is_backgrounded": True}})
+    feed(d, backgrounded(req["request_id"], ok=False))
+    assert notices == []
+    assert feed(d, result()) == [{"kind": "status", "status": "done"}]
+
+
+def test_error_response_drops_the_provisional_hold():
+    d, proc, clock, *_ = make()
+    feed(d, tool_use())
+    feed(d, task_started())
+    clock.t += 60
+    d.nudge("hi")
+    [req] = controls(proc)
+    feed(d, {"type": "system", "subtype": "task_updated", "task_id": "b1", "patch": {"is_backgrounded": True}})
+    feed(d, {"type": "control_response", "response": {"subtype": "error", "request_id": req["request_id"],
+                                                      "error": "no such task"}})
+    assert feed(d, result()) == [{"kind": "status", "status": "done"}]
+
+
+def test_notice_keeps_name_and_age_when_the_tool_result_comes_first():
+    d, proc, clock, resumed, notices = make()
+    feed(d, tool_use())
+    feed(d, task_started())
+    clock.t += 125
+    d.nudge("hi")
+    [req] = controls(proc)
+    feed(d, tool_result())
+    feed(d, backgrounded(req["request_id"]))
+    assert notices == ["a nudge moved a 2 min Bash call to the background"]
