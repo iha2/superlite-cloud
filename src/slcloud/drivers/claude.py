@@ -86,6 +86,8 @@ class ClaudeDriver(Driver):
         self._asked: dict[str, str] = {}  # background request id -> tool_use id
         self._moved: dict[str, tuple[str, float]] = {}  # background request id -> (tool name, started)
         self._held: set[str] = set()  # task ids a nudge moved to the background, still running
+        self._owed: set[str] = set()  # moved tasks that ended; claude still owes the turn reporting it
+        self._done: set[str] = set()  # task ids that ended
         self._req = 0
         self.on_resume: Callable[[int], None] | None = None  # nudges the agent read, oldest first
         self.on_notice: Callable[[str], None] | None = None
@@ -151,15 +153,15 @@ class ClaudeDriver(Driver):
                     self._task_of[tool] = tid
             elif kind == "system" and sub == "task_updated":
                 patch = e.get("patch") if isinstance(e.get("patch"), dict) else {}
+                tid = e.get("task_id")
                 if patch.get("is_backgrounded"):
-                    tool = self._tasks.pop(e.get("task_id"), None)
-                    if tool is not None and tool in self._asked.values():
-                        self._held.add(e.get("task_id"))  # claude may say so before its control_response
+                    tool = self._tasks.pop(tid, None)
+                    if tool is not None and tool in self._asked.values() and tid not in self._done:
+                        self._held.add(tid)  # claude may say so before its control_response
                 if patch.get("status") in ("completed", "failed", "killed", "stopped"):
-                    self._held.discard(e.get("task_id"))
+                    self._ended(tid)
             elif kind == "system" and sub == "task_notification":
-                self._held.discard(e.get("task_id"))
-                self._tasks.pop(e.get("task_id"), None)
+                self._ended(e.get("task_id"))
             elif kind == "control_response":
                 resp = e.get("response") if isinstance(e.get("response"), dict) else {}
                 tool_id = self._asked.get(resp.get("request_id"))
@@ -167,16 +169,20 @@ class ClaudeDriver(Driver):
                 if tool_id and not (resp.get("subtype") == "success" and body.get("backgrounded")):
                     # Refused or failed: drop a hold an earlier task_updated added for this request.
                     self._held.discard(self._task_of.get(tool_id))
+                    self._owed.discard(self._task_of.get(tool_id))
                 elif tool_id:
-                    task = next((t for t, u in self._tasks.items() if u == tool_id), None)
-                    if task:  # still listed as foreground: no task_updated came first
-                        self._tasks.pop(task)
+                    task = self._task_of.get(tool_id)
+                    if task and task not in self._done:
+                        self._tasks.pop(task, None)
                         self._held.add(task)
                     name, started = self._moved.get(resp.get("request_id"), ("tool", self._clock()))
                     notice = f"a nudge moved a {_took(self._clock() - started)} {name} call to the background"
             elif kind == "result":
                 self._tools.clear()
                 self._tasks.clear()
+                origin = e.get("origin") if isinstance(e.get("origin"), dict) else {}
+                if origin.get("kind") == "task-notification":
+                    self._owed.clear()  # the turn claude started to report the ended task(s)
         if resumed and self.on_resume is not None:
             self.on_resume(resumed)
         if notice and self.on_notice is not None:
@@ -192,6 +198,13 @@ class ClaudeDriver(Driver):
         read = sum(1 for _, n in self._sent[:k] if n)
         del self._sent[:k]
         return read
+
+    def _ended(self, task_id) -> None:
+        self._done.add(task_id)
+        self._tasks.pop(task_id, None)
+        if task_id in self._held:
+            self._held.discard(task_id)
+            self._owed.add(task_id)
 
     def _drop_tool(self, tool_id) -> None:
         self._tools.pop(tool_id, None)
@@ -251,7 +264,9 @@ class ClaudeDriver(Driver):
     def _line_events(self, e: dict) -> list[dict]:
         if e.get("type") == "result":
             with self._lock:
-                if self._held:  # a call a nudge moved to the background still runs: claude resumes after it
+                # A call a nudge moved still runs, or claude still owes the turn that reports its end:
+                # that turn follows, so this one is not the end. Errors are never deferred.
+                if (self._held or self._owed) and not e.get("is_error"):
                     return []
             return [{"kind": "status", "status": "error" if e.get("is_error") else "done"}]
         msg = e.get("message")

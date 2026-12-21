@@ -87,7 +87,9 @@ FAKE_CLAUDE = textwrap.dedent('''\
         time.sleep(0.3)
         say({{"type": "system", "subtype": "task_notification", "task_id": "b1", "tool_use_id": "toolu_1",
               "status": "completed"}})
-        text = "tests passed"
+        say({{"type": "result", "session_id": sess, "result": "tests passed", "is_error": False,
+              "origin": {{"kind": "task-notification", "producer": "session-task"}}}})
+        sys.exit(0)
     if prompt.startswith("wait"):
         say({{"type": "assistant", "session_id": sess, "message": {{"content": [
             {{"type": "text", "text": "waiting for you"}}]}}}})

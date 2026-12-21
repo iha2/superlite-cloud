@@ -77,8 +77,14 @@ def backgrounded(req_id, ok=True):
             "response": {"subtype": "success", "request_id": req_id, "response": {"backgrounded": ok}}}
 
 
-def result(text="done"):
-    return {"type": "result", "subtype": "success", "result": text, "is_error": False, "session_id": "s"}
+def result(text="done", origin=None):
+    e = {"type": "result", "subtype": "success", "result": text, "is_error": False, "session_id": "s"}
+    if origin:  # claude 2.1.325 marks the turn it starts for a finished background task
+        e["origin"] = {"kind": origin, "producer": "session-task"}
+    return e
+
+
+DONE = [{"kind": "status", "status": "done"}]
 
 
 def test_argv_replays_user_messages():
@@ -219,14 +225,15 @@ def test_turn_end_waits_for_the_call_the_nudge_backgrounded():
     assert feed(d, result("PONG")) == []
     feed(d, {"type": "system", "subtype": "task_notification", "task_id": "b1", "tool_use_id": "toolu_1",
              "status": "completed"})
-    assert feed(d, result("tests passed")) == [{"kind": "status", "status": "done"}]
+    assert feed(d, result("tests passed", origin="task-notification")) == DONE
     assert d.result().text == "tests passed"
 
 
 def test_turn_end_waits_until_a_status_patch_ends_the_call():
     d = _backgrounded_run()
     feed(d, {"type": "system", "subtype": "task_updated", "task_id": "b1", "patch": {"status": "killed"}})
-    assert feed(d, result()) == [{"kind": "status", "status": "done"}]
+    assert feed(d, result()) == []  # claude still owes the turn that reports the end
+    assert feed(d, result(origin="task-notification")) == DONE
 
 
 def test_agent_backgrounded_tasks_do_not_hold_the_run():
@@ -260,7 +267,7 @@ def test_hold_survives_claudes_real_event_order():
     assert notices == ["a nudge moved a 1 min Bash call to the background"]
     assert feed(d, result("PONG")) == []
     feed(d, {"type": "system", "subtype": "task_notification", "task_id": "b1", "status": "completed"})
-    assert feed(d, result("done")) == [{"kind": "status", "status": "done"}]
+    assert feed(d, result("done", origin="task-notification")) == DONE
 
 
 def test_opening_prompt_replay_does_not_deliver_a_nudge_it_contains():
@@ -327,3 +334,39 @@ def test_notice_keeps_name_and_age_when_the_tool_result_comes_first():
     feed(d, tool_result())
     feed(d, backgrounded(req["request_id"]))
     assert notices == ["a nudge moved a 2 min Bash call to the background"]
+    assert feed(d, result("ack")) == []  # review: Copilot - the call still runs, so the run goes on
+    feed(d, {"type": "system", "subtype": "task_notification", "task_id": "b1", "status": "completed"})
+    assert feed(d, result("done", origin="task-notification")) == DONE
+
+
+def test_call_that_finishes_mid_turn_still_waits_for_the_completion_turn():
+    """review: Copilot - claude can report the end before the current turn's result and still start
+    another turn for it (tests/fixtures/claude_stream_agents.jsonl lines 14-18)."""
+    d = _backgrounded_run()
+    feed(d, {"type": "system", "subtype": "task_updated", "task_id": "b1", "patch": {"status": "completed"}})
+    feed(d, {"type": "system", "subtype": "task_notification", "task_id": "b1", "status": "completed"})
+    assert feed(d, result("still waiting")) == []
+    assert feed(d, result("all done", origin="task-notification")) == DONE
+    assert d.result().text == "all done"
+
+
+def test_error_result_ends_the_run_even_while_a_moved_call_runs():
+    """review: Copilot - errors are never deferred."""
+    d = _backgrounded_run()
+    err = {"type": "result", "subtype": "error_during_execution", "is_error": True, "errors": ["boom"]}
+    assert feed(d, err) == [{"kind": "status", "status": "error"}]
+    assert not d.result().ok
+
+
+def test_late_success_response_does_not_hold_a_finished_call():
+    """review: Copilot - a terminal patch before the control_response must not be undone by it."""
+    d, proc, clock, resumed, notices = make()
+    feed(d, tool_use())
+    feed(d, task_started())
+    clock.t += 60
+    d.nudge("hi")
+    [req] = controls(proc)
+    feed(d, {"type": "system", "subtype": "task_updated", "task_id": "b1", "patch": {"status": "completed"}})
+    feed(d, backgrounded(req["request_id"]))
+    feed(d, tool_result())
+    assert feed(d, result()) == DONE
