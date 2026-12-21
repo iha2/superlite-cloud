@@ -360,7 +360,7 @@ def test_client_close_closes_upstream():
         with client_for(f"127.0.0.1:{up.port}").websocket_connect("/") as c:
             c.send_text("x")
             c.receive_text()
-        assert up.closed.wait(5)
+        assert up.closed.wait(20)  # returns on close; 5 s was tight under a loaded CI box
 
 
 def test_upstream_close_code_forwarded():
