@@ -81,9 +81,14 @@ def _git_host_router(store, vault):
     def whoami() -> dict:
         p = auth.current_principal()
         rows = store.query("SELECT email FROM members WHERE id=?", (p.member,))
-        return {"member": p.member, "role": p.role, "email": rows[0]["email"] if rows else None}
+        return {"member": p.member, "role": p.role, "workspace": p.workspace,
+                "email": rows[0]["email"] if rows else None}
 
-    return githost_routes.make_router(creds, whoami)
+    def record(member, workspace, action, host):
+        from .webapi.common import audit
+        audit(store, member, workspace, action, host)
+
+    return githost_routes.make_router(creds, whoami, record)
 
 
 def build(settings: Settings, runner=None) -> _Front:

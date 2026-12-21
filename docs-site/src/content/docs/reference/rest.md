@@ -54,7 +54,7 @@ Authorization: Bearer slc_…
 | `GET /api/keys` | Bearer | Provider and last 4 characters for the workspace. |
 | `PUT /api/keys/{provider}` | Admin | Body `key`. Tests the key and stores it only if it works. |
 | `GET /api/git-hosts` | Bearer | Your connected git hosts as a bare list of `{host, last4, login, source}`; never the token. |
-| `PUT /api/git-hosts/{host}` | Bearer | Body `token`, plus `email` for `bitbucket`. Checks the token with the host and stores it only if it works. Answers 200 `{host, login, last4, works, message}`; when the host rejects it, `works` is false, `message` says why and nothing is stored. A missing `token` is 422. A Bitbucket save without `email` uses your member email; if you have none it is rejected with `Bitbucket needs your Atlassian account email`. `host` is `github` or `bitbucket`; any other is 404. |
+| `PUT /api/git-hosts/{host}` | Bearer | Body `token`, plus `email` for `bitbucket`. Checks the token with the host and stores it only if it works. Answers 200 `{host, login, last4, works, message}`; when the host rejects it, `works` is false, `message` says why and nothing is stored. A missing `token` is 422. A Bitbucket save without a non-empty `email` is rejected the same way (`works` false, `Bitbucket needs your Atlassian account email`, nothing stored); a non-text `email` is 422. GitHub ignores any body `email` and commits as your member email. A successful save or delete writes an audit row with the host only. `host` is `github` or `bitbucket`; any other is 404. |
 | `DELETE /api/git-hosts/{host}` | Bearer | Removes your token. |
 | `GET /api/connect` | Bearer | `?agent=claude` returns `{command}`. |
 

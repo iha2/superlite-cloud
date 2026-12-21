@@ -144,3 +144,73 @@ def test_bearer_delete_bitbucket():
     c, creds = client()
     c.put("/api/git-hosts/bitbucket", json={"token": GOOD, "email": "atl@x.io"})
     assert c.delete("/api/git-hosts/bitbucket").status_code == 200
+
+
+def audited_client():
+    creds, rows = FakeCreds(), []
+    who = lambda: {"member": "m1", "role": "member", "email": "ada@x.io", "workspace": "w1"}
+    app = FastAPI()
+    app.include_router(githost_routes.make_router(
+        creds, who, lambda member, ws, action, host: rows.append((member, ws, action, host))))
+    return TestClient(app), creds, rows
+
+
+@pytest.mark.parametrize("body", [{}, {"email": ""}, {"email": "   "}])
+def test_bearer_put_bitbucket_without_email_rejected(body):
+    c, creds = client()
+    r = c.put("/api/git-hosts/bitbucket", json={"token": GOOD, **body})
+    assert r.status_code == 200
+    assert r.json() == {"host": "bitbucket", "login": None, "last4": None, "works": False,
+                        "message": "Bitbucket needs your Atlassian account email"}
+    assert creds.rows == {}
+
+
+def test_bearer_put_bitbucket_email_not_text_422():
+    c, creds = client()
+    assert c.put("/api/git-hosts/bitbucket", json={"token": GOOD, "email": 5}).status_code == 422
+    assert creds.rows == {}
+
+
+def test_bearer_put_github_ignores_body_email():
+    c, creds = client()
+    r = c.put("/api/git-hosts/github", json={"token": GOOD, "email": "evil@x.io"})
+    assert r.status_code == 200 and r.json()["works"] is True
+    assert creds.rows[("m1", "github")]["email"] == "ada@x.io"
+
+
+def test_bearer_set_and_delete_audit_host_only():
+    c, _, rows = audited_client()
+    c.put("/api/git-hosts/bitbucket", json={"token": GOOD, "email": "atl@x.io"})
+    c.delete("/api/git-hosts/bitbucket")
+    assert rows == [("m1", "w1", "git-host.set", "bitbucket"), ("m1", "w1", "git-host.delete", "bitbucket")]
+    assert GOOD not in repr(rows) and "atl@x.io" not in repr(rows)
+
+
+def test_bearer_rejected_or_absent_writes_no_audit():
+    c, _, rows = audited_client()
+    c.put("/api/git-hosts/github", json={"token": "ghp_bad99999"})
+    c.put("/api/git-hosts/bitbucket", json={"token": GOOD})
+    c.delete("/api/git-hosts/github")
+    assert rows == []
+
+
+def test_real_app_bearer_audits(tmp_path, monkeypatch):
+    from slcloud import app as slapp, auth, hostapi, members
+    from slcloud.config import Settings
+    from slcloud.githost_types import Account
+
+    s = Settings(data_dir=str(tmp_path), db_path=str(tmp_path / "s.db"), work_dir=str(tmp_path / "w"),
+                 master_key="k", sandbox="process")
+    monkeypatch.setattr(hostapi, "validate", lambda h, t, e, http: Account("octo", "Octo", [], None))
+    a = slapp.build(s, runner=object())
+    ws = auth.create_workspace(a.state.store, "acme")
+    bob = members.create_member(a.state.store, ws, "bob", "bob@x.io", "member")
+    h = {"Authorization": "Bearer " + auth.create_token(a.state.store, ws, "member", bob, bob)}
+    with TestClient(a) as c:
+        assert c.put("/api/git-hosts/github", json={"token": GOOD}, headers=h).json()["works"] is True
+        assert c.delete("/api/git-hosts/github", headers=h).status_code == 200
+    got = a.state.store.query("SELECT actor, workspace, action, target, detail FROM audit "
+                              "WHERE action LIKE 'git-host.%' ORDER BY rowid")
+    assert [(r["actor"], r["workspace"], r["action"], r["target"]) for r in got] == [
+        (bob, ws, "git-host.set", "github"), (bob, ws, "git-host.delete", "github")]
+    assert all(GOOD not in str(dict(r)) for r in got)
