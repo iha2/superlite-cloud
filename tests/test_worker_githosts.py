@@ -1,7 +1,10 @@
 """Worker wiring for per-user git host credentials: identity, token file, PR hand-off."""
+import fcntl
 import os
+import re
 import stat
 import subprocess
+import time
 
 import pytest
 
@@ -63,7 +66,15 @@ def connect(env, email=None):
 
 
 def tokdir(env, t):
+    """The task's token dir: every attempt gets its own <task dir>/<attempt-id> inside it."""
     return os.path.join(env.deps.settings.data_dir, "gitcreds", t.id)
+
+
+def attempt_token(env, t, text):
+    """The attempt's token file named in `text`: <data_dir>/gitcreds/<task>/<32 hex>/git-token."""
+    m = re.search(re.escape(tokdir(env, t)) + r"/([0-9a-f]{32})/git-token", text)
+    assert m, text
+    return m.group(0)
 
 
 def cfg(job):
@@ -88,7 +99,7 @@ def test_sandbox_env_helper_with_cred(gh):
     c = cfg(job)
     assert c["user.name"] == "Octo Cat" and c["user.email"] == "chris@example.com"
     helper = c["credential.https://github.com.helper"]
-    assert os.path.join(tokdir(gh, t), "git-token") in helper and "x-access-token" in helper and TOKEN not in helper
+    assert attempt_token(gh, t, helper) and "x-access-token" in helper and TOKEN not in helper
     assert job.env["GH_TOKEN"] == TOKEN
 
 
@@ -98,7 +109,8 @@ def test_token_file_mount_ro(gh):
     worker.run_task(t, gh.deps)
     job = [j for j in gh.spy.jobs if j.command[0] == "claude"][0]
     m = [m for m in job.mounts if m.path == "/run/slcloud-git"]
-    assert len(m) == 1 and m[0].read_only is True and m[0].host == tokdir(gh, t)
+    assert len(m) == 1 and m[0].read_only is True
+    assert os.path.dirname(m[0].host) == tokdir(gh, t) and re.fullmatch(r"[0-9a-f]{32}", os.path.basename(m[0].host))
     assert worker.GIT_TOKEN_PATH == "/run/slcloud-git/git-token"
     assert gh.spy.seen == {"dir_mode": 0o700, "file_mode": 0o400, "content": TOKEN}
 
@@ -189,7 +201,7 @@ def test_agent_already_pushed_branch(gh, monkeypatch):
     assert not [e for e in gh.eng.events(t.id) if e["kind"] == "rename"]
     gi = seen["git_env"]
     assert gi["GH_TOKEN"] == TOKEN
-    assert os.path.join(tokdir(gh, t), "git-token") in gi["GIT_CONFIG_VALUE_2"]
+    assert attempt_token(gh, t, gi["GIT_CONFIG_VALUE_2"])
 
 
 def test_git_identity_unsupported_host(gh):
@@ -208,8 +220,8 @@ def test_process_runner_helper_uses_host_token_path(gh):
     connect(gh)
     t = submit(gh, "Fix the login redirect")
     _, e, _ = worker.git_identity(gh.deps, t)  # ProcessRunner: no container, no /run mount
-    host_file = os.path.join(tokdir(gh, t), "git-token")
-    assert host_file in e["GIT_CONFIG_VALUE_2"] and worker.GIT_TOKEN_PATH not in e["GIT_CONFIG_VALUE_2"]
+    host_file = attempt_token(gh, t, e["GIT_CONFIG_VALUE_2"])
+    assert open(host_file).read() == TOKEN and worker.GIT_TOKEN_PATH not in e["GIT_CONFIG_VALUE_2"]
     gh.deps.runner = _DockerLike()
     _, e, _ = worker.git_identity(gh.deps, t)
     assert "/run/slcloud-git/git-token" in e["GIT_CONFIG_VALUE_2"] and host_file not in e["GIT_CONFIG_VALUE_2"]
@@ -335,28 +347,89 @@ def test_commit_email_falls_back_to_credential_email():
     assert worker._commit_email(None, "m@example.com") == "m@example.com"
 
 
-def _stale(env, task_id):
-    d = os.path.join(env.deps.settings.data_dir, "gitcreds", task_id)
+def _stale(env, task_id, attempt="a" * 32, age=0, lock=True):
+    d = os.path.join(env.deps.settings.data_dir, "gitcreds", task_id, attempt)
     os.makedirs(d, mode=0o700)
+    if lock:
+        open(os.path.join(d, "lock"), "w").close()
     with open(os.path.join(d, "git-token"), "w") as f:
         f.write(TOKEN)
     os.chmod(os.path.join(d, "git-token"), 0o400)
+    if age:
+        old = time.time() - age
+        for p in os.listdir(d):
+            os.utime(os.path.join(d, p), (old, old))
+        os.utime(d, (old, old))
     return d
 
 
 def test_worker_start_reaps_abandoned_token_dirs(gh):
-    """A worker killed mid-run (OOM, SIGKILL) never reaches _run_task's finally: the next start
-    removes every token dir whose task is not running, and keeps a running task's dir."""
-    running = submit(gh, "Still going")  # claimed: status running (another worker's run)
-    assert running.status == "running"
+    """A worker killed mid-run (OOM, SIGKILL) never reaches _run_task's finally, and its flock died
+    with it: the sweep deletes every attempt dir whose lock it can take, and keeps one whose lock is
+    held (a live attempt, here held by the test), whatever the task's DB status."""
     finished = submit(gh, "Done earlier")
     gh.eng.transition(finished.id, "cancelled")
-    keep, gone, orphan = _stale(gh, running.id), _stale(gh, finished.id), _stale(gh, "no-such-task")
-    assert worker.loop_once(gh.deps) is False  # first loop: housekeeping, nothing queued
-    assert not os.path.exists(gone) and not os.path.exists(orphan)
-    assert os.path.exists(os.path.join(keep, "git-token"))
-    assert stat.S_IMODE(os.stat(keep).st_mode) == 0o700
-    assert stat.S_IMODE(os.stat(os.path.join(keep, "git-token")).st_mode) == 0o400
+    keep, gone, orphan = _stale(gh, finished.id, "b" * 32), _stale(gh, finished.id), _stale(gh, "no-such-task")
+    fd = os.open(os.path.join(keep, "lock"), os.O_RDWR)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        assert worker.loop_once(gh.deps) is False  # first loop: housekeeping, nothing queued
+        assert not os.path.exists(gone) and not os.path.exists(os.path.dirname(orphan))
+        assert os.path.exists(os.path.join(keep, "git-token"))
+        assert stat.S_IMODE(os.stat(keep).st_mode) == 0o700
+        assert stat.S_IMODE(os.stat(os.path.join(keep, "git-token")).st_mode) == 0o400
+    finally:
+        os.close(fd)
+    worker._reap_token_dirs(gh.deps)  # lock released: abandoned now
+    assert not os.path.exists(os.path.dirname(keep))
+
+
+def test_reaper_lockless_dir_kept_until_old(gh):
+    """A dir with no lock file (an attempt between mkdir and taking its lock) is kept while young,
+    and deleted once older than 10 minutes."""
+    young = _stale(gh, "t-young", lock=False)
+    old = _stale(gh, "t-old", lock=False, age=11 * 60)
+    worker._reap_token_dirs(gh.deps)
+    assert os.path.exists(os.path.join(young, "git-token")) and not os.path.exists(old)
+
+
+def test_attempts_of_one_task_get_own_dirs(gh, monkeypatch):
+    """Two attempts of one task (the first paused, the next claimed by another worker) each get a
+    dir of their own: the first attempt's cleanup leaves the second's token in place."""
+    connect(gh)
+    t = submit(gh, "Fix the login redirect")
+    seen, other = [], {}
+
+    def hb(*a, git_env=None, **k):
+        seen.append(attempt_token(gh, t, git_env["GIT_CONFIG_VALUE_2"]))
+        if len(seen) == 1:  # while attempt 1 is still running, attempt 2 starts and writes its token
+            cred, e, _ = worker.git_identity(gh.deps, t, token_dir=worker._attempt_dir(gh.deps, t.id))
+            other["file"] = attempt_token(gh, t, e["GIT_CONFIG_VALUE_2"])
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(gitops, "safe_hand_back", hb)
+    worker.run_task(t, gh.deps)
+    assert seen and other["file"] != seen[0]
+    assert not os.path.exists(os.path.dirname(seen[0]))
+    assert open(other["file"]).read() == TOKEN
+
+
+def test_attempt_holds_lock_during_run(gh, monkeypatch):
+    """The attempt dir's lock is held for the whole run: the sweep running mid-run skips it."""
+    connect(gh)
+    t = submit(gh, "Fix the login redirect")
+    seen = {}
+
+    def hb(*a, git_env=None, **k):
+        f = attempt_token(gh, t, git_env["GIT_CONFIG_VALUE_2"])
+        worker._reap_token_dirs(gh.deps)
+        seen["alive"] = os.path.exists(f)
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(gitops, "safe_hand_back", hb)
+    worker.run_task(t, gh.deps)
+    assert seen["alive"] is True
+    assert not os.path.exists(tokdir(gh, t))
 
 
 def test_bitbucket_token_in_secrets(gh, monkeypatch):

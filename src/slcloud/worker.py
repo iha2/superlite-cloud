@@ -4,12 +4,15 @@ and hands the branch back through the shared repo cache."""
 from __future__ import annotations
 
 import dataclasses
+import errno
+import fcntl
 import logging
 import os
 import shutil
 import subprocess
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable
@@ -314,7 +317,50 @@ GIT_TOKEN_PATH = GIT_TOKEN_DIR + "/git-token"
 
 
 def _token_dir(deps: Deps, task_id: str) -> str:
+    """The task's dir; every attempt of the task writes its token in its own subdir (_attempt_dir)."""
     return os.path.join(deps.settings.data_dir, "gitcreds", task_id)
+
+
+def _attempt_dir(deps: Deps, task_id: str) -> str:
+    """A fresh <data_dir>/gitcreds/<task_id>/<attempt-id> (0700): attempts of one task never share
+    a dir, so one attempt's cleanup cannot delete the token of the next (claimed after a pause)."""
+    d = os.path.join(_token_dir(deps, task_id), uuid.uuid4().hex)
+    for _ in range(5):  # a sweep or another attempt may rmdir the empty task dir in between
+        try:
+            os.makedirs(d, mode=0o700)
+            break
+        except FileNotFoundError:
+            continue
+    else:
+        os.makedirs(d, mode=0o700)
+    os.chmod(d, 0o700)
+    return d
+
+
+# Each attempt holds an exclusive flock on <attempt dir>/lock while the dir is in use; the sweep
+# deletes only dirs whose lock it can take. flock assumes every worker sharing data_dir runs on one
+# host kernel (true for compose: one bind mount); it does not work across hosts on a network share.
+_TOKEN_LOCK = "lock"
+_LOCKLESS_AGE = 600  # a dir with no lock file yet (mkdir done, lock not taken) is kept this long
+
+
+def _lock_attempt(d: str) -> int:
+    fd = os.open(os.path.join(d, _TOKEN_LOCK), os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+
+def _remove_attempt(d: str, fd: int | None) -> None:
+    """Delete the attempt dir (while still holding its lock), then the task dir if now empty."""
+    try:
+        shutil.rmtree(d, ignore_errors=True)
+    finally:
+        if fd is not None:
+            os.close(fd)
+    try:
+        os.rmdir(os.path.dirname(d))
+    except OSError:  # another attempt's dir is there, or it is gone already
+        pass
 
 
 def _commit_email(cred, member_email: str) -> str:
@@ -324,27 +370,58 @@ def _commit_email(cred, member_email: str) -> str:
 
 
 def _reap_token_dirs(deps: Deps) -> None:
-    """Remove <data_dir>/gitcreds/<task_id> dirs left by a worker killed mid-run (OOM, SIGKILL never
-    reaches _run_task's finally). Called between tasks, so none is this worker's; a dir is kept only
-    while its task is running in the DB (another worker sharing data_dir may own it)."""
+    """Remove attempt dirs left by a worker killed mid-run (OOM, SIGKILL never reaches _run_task's
+    finally). A live attempt holds its dir's flock, so a dir whose lock this sweep can take is
+    abandoned and deleted under the lock; a held lock means live (any worker): skip. No DB snapshot,
+    so a task claimed between listing and deleting cannot lose its token."""
     root = os.path.join(deps.settings.data_dir, "gitcreds")
     try:
-        names = os.listdir(root)
+        tasks = os.listdir(root)
     except OSError:
         return
-    try:
-        running = {r["id"] for r in deps.engine.store.query("SELECT id FROM tasks WHERE status='running'")}
-    except Exception:  # noqa: BLE001 - without the DB, keep everything until the next sweep
-        return
-    for name in names:
-        if name not in running:
-            shutil.rmtree(os.path.join(root, name), ignore_errors=True)
+    now = time.time()
+    for name in tasks:
+        tdir = os.path.join(root, name)
+        try:
+            entries = os.listdir(tdir)
+        except OSError:
+            continue
+        for e in entries:
+            d = os.path.join(tdir, e)
+            try:
+                if not os.path.isdir(d) or os.path.islink(d):  # a token file of the old layout
+                    if now - os.lstat(d).st_mtime > _LOCKLESS_AGE:
+                        os.remove(d)
+                    continue
+                try:
+                    fd = os.open(os.path.join(d, _TOKEN_LOCK), os.O_RDWR)
+                except FileNotFoundError:
+                    if now - os.stat(d).st_mtime > _LOCKLESS_AGE:
+                        shutil.rmtree(d, ignore_errors=True)
+                    continue
+                try:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except OSError as exc:
+                        if exc.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
+                            continue  # live attempt
+                        raise
+                    shutil.rmtree(d, ignore_errors=True)
+                finally:
+                    os.close(fd)
+            except OSError:  # gone meanwhile, or unreadable: retry on the next sweep
+                continue
+        try:
+            os.rmdir(tdir)
+        except OSError:
+            pass
 
 
-def git_identity(deps: Deps, task):
+def git_identity(deps: Deps, task, token_dir: str | None = None):
     """(cred, sandbox git env, host) for one run: the starter's git identity, and their sealed
     credential for the repo's host when they have one. A credential's token is written to
-    <data_dir>/gitcreds/<task_id>/git-token (dir 0700, file 0400); the caller removes the dir."""
+    <token_dir>/git-token (file 0400), token_dir being the attempt's dir (a fresh one when not
+    given); the caller removes it."""
     from slcloud import hostapi, sandboxgit
     from slcloud.githosts import GitCreds
     rows = deps.engine.store.query(
@@ -358,9 +435,7 @@ def git_identity(deps: Deps, task):
         cred = creds.for_run(member, host)
     token_path = None
     if cred is not None:
-        d = _token_dir(deps, task.id)
-        os.makedirs(d, mode=0o700, exist_ok=True)
-        os.chmod(d, 0o700)
+        d = token_dir or _attempt_dir(deps, task.id)
         sandboxgit.write_token_file(d, cred.token)
         token_path = GIT_TOKEN_PATH
         for_ = getattr(deps.runner, "workdir_for", None)
@@ -454,10 +529,17 @@ def _pump_nudges(task, deps: Deps, driver, stop: threading.Event, secrets: list[
 
 def _run_task(task, deps: Deps, run_dir: str, box: dict | None = None):
     secrets: list[str] = []
+    tokdir, fd = None, None
     try:
-        return _run_task_inner(task, deps, run_dir, box, secrets)
+        try:
+            tokdir = _attempt_dir(deps, task.id)  # this attempt's own dir, locked before any token
+            fd = _lock_attempt(tokdir)
+        except OSError as exc:
+            return _fail(task, deps, f"could not prepare the git credential dir: {type(exc).__name__}")
+        return _run_task_inner(task, deps, run_dir, box, secrets, tokdir)
     finally:
-        shutil.rmtree(_token_dir(deps, task.id), ignore_errors=True)
+        if tokdir is not None:
+            _remove_attempt(tokdir, fd)
 
 
 def _is_ancestor(repo: str, a: str, b: str) -> bool:
@@ -478,7 +560,7 @@ def _owns_pushed_branch(cache, run_dir: str, branch: str, before: str | None, ba
     return bool(base) and tip != base and _is_ancestor(cache.path, base, tip)
 
 
-def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: list[str]):
+def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: list[str], tokdir: str):
     eng, st = deps.engine, deps.settings
     box = box if box is not None else {}
     try:
@@ -500,7 +582,7 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
         except Rejected as e:
             return _fail(task, deps, str(e))
         cache = repocache.cache_for(st.data_dir, task.ws, task.repo)
-        cred, gitenv, host = git_identity(deps, task)
+        cred, gitenv, host = git_identity(deps, task, tokdir)
         if cred is not None:  # the hand-back commit is authored by the host profile name
             secrets.append(cred.token)
             nm, em = cred.name or cred.login or who["GIT_AUTHOR_NAME"], _commit_email(cred, who["GIT_AUTHOR_EMAIL"])
@@ -511,7 +593,7 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
         sb = _Sandbox(task, deps, run_dir, cache,
                       {**adapter.env, **gitenv, adapter.key_env_for(key): key})
         if cred is not None:
-            sb.mounts.append(Mount(_token_dir(deps, task.id), GIT_TOKEN_DIR, True))
+            sb.mounts.append(Mount(tokdir, GIT_TOKEN_DIR, True))
         if not task.base or task.base.startswith("-") or any(c.isspace() or ord(c) < 32 for c in task.base):
             return _fail(task, deps, "invalid base")  # never let a base act as a git option
         state = {"name": task.name}
@@ -657,7 +739,7 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
             # the HTTPS push URL: an SSH repo's cache origin would push with the worker's SSH key
             push_env = sandboxgit.git_env(
                 cred, cred.name or cred.login, cred.email or "",
-                os.path.join(_token_dir(deps, task.id), "git-token"), hostapi.push_url(task.repo))
+                os.path.join(tokdir, "git-token"), hostapi.push_url(task.repo))
             try:  # best effort: an unreachable origin falls through to the bundle hand back
                 with cache.lock():
                     cache.fetch()  # the agent may have pushed the branch itself
