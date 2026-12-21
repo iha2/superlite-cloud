@@ -263,14 +263,14 @@ _PREVIEW_HINT = ("\n\nTo share a running server for testing, run `superlite-cli 
 
 
 def _announce(task, deps: Deps, ev: dict) -> None:
-    found = previews.detect_preview(ev)
-    if found is None:
+    found = previews.detect_previews(ev)
+    if not found:
         return
-    port, label = found
     u = urlsplit(getattr(deps.settings, "public_url", "") or "http://localhost")
-    url = previews.preview_url(task.id, port, previews.preview_domain(deps.settings),
-                               u.scheme or "http", u.port)
-    deps.engine.add_live_event(task.id, "preview", {"port": port, "label": label, "url": url})
+    for port, label in found:
+        url = previews.preview_url(task.id, port, previews.preview_domain(deps.settings),
+                                   u.scheme or "http", u.port)
+        deps.engine.add_live_event(task.id, "preview", {"port": port, "label": label, "url": url})
 
 
 def _turn_end(ev: dict) -> str | None:

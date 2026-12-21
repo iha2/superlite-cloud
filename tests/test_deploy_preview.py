@@ -49,12 +49,7 @@ def test_worker_image_puts_superlite_cli_on_path():
     assert "chmod +x /usr/local/bin/superlite-cli" in text or "install -m 0755" in text
 
 
-def test_caddy_refuses_sandbox_subnet_on_both_sites():
-    text = (ROOT / "Caddyfile").read_text()
-    subnet = _load("compose.yaml")["networks"]["slcloud-sandbox"]["ipam"]["config"][0]["subnet"]
-    main = text.split("{$SLCLOUD_DOMAIN} {")[1].split("*.{$SLCLOUD_PREVIEW_DOMAIN}")[0]
-    preview = text.split("*.{$SLCLOUD_PREVIEW_DOMAIN} {")[1]
-    for site in (main, preview):
-        assert f"@sandbox remote_ip {subnet}" in site
-        assert "respond @sandbox 403" in site
-        assert site.index("respond @sandbox 403") < site.index("reverse_proxy")
+def test_caddy_has_no_dead_sandbox_matcher():
+    """Caddy is not on the sandbox network: a sandbox reaches it NATed through the host, so a remote_ip
+    matcher on the sandbox subnet never matches. The server refuses that subnet itself (app._Front)."""
+    assert "@sandbox" not in (ROOT / "Caddyfile").read_text()

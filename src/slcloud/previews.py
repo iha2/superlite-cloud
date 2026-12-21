@@ -85,9 +85,10 @@ def url_template(settings) -> str:
 
 # Matches `superlite-cli preview <port> [label]` and the plugin's quoted-path form
 # `bash "$SUPERLITE/.../superlite-cli" preview <port> [label]`, on any line. A CLI path held
-# in a variable (`bash "$CLI" preview 3000`) is not recognised.
+# in a variable (`bash "$CLI" preview 3000`) is not recognised. The label ends at a shell separator
+# or a redirect, including its file-descriptor digit (`dashboard 2>&1` -> "dashboard").
 _PATTERN = re.compile(
-    r"(?:^|[\s;&|/])superlite-cli[\"']?\s+preview\s+([1-9]\d{0,4})(?:\s+(.*?))?\s*(?:$|[;&|<>])",
+    r"(?:^|[\s;&|/])superlite-cli[\"']?\s+preview\s+([1-9]\d{0,4})(?:\s+(.*?))??\s*(?:$|[;&|]|\d*[<>])",
     re.M,
 )
 _BASH_TOOLS = {"bash", "shell", "run_shell_command", "command_execution"}
@@ -103,22 +104,28 @@ def _clean_label(raw):
     return text[:_LABEL_MAX].strip()
 
 
-def detect_preview(event: dict) -> tuple[int, str] | None:
+def detect_previews(event: dict) -> list[tuple[int, str]]:
+    """Every (port, label) announced by one Bash tool call, in order (`a; b` announces both)."""
     if not isinstance(event, dict) or event.get("kind") != "tool":
-        return None
+        return []
     tool = event.get("tool")
     if not isinstance(tool, str) or tool.lower() not in _BASH_TOOLS:
-        return None
+        return []
     target = event.get("target")
     if not isinstance(target, str):
-        return None
-    match = _PATTERN.search(target)
-    if match is None:
-        return None
-    port = int(match.group(1))
-    if not 1 <= port <= 65535:
-        return None
-    return port, _clean_label(match.group(2))
+        return []
+    found = []
+    for match in _PATTERN.finditer(target):
+        port = int(match.group(1))
+        if 1 <= port <= 65535:
+            found.append((port, _clean_label(match.group(2))))
+    return found
+
+
+def detect_preview(event: dict) -> tuple[int, str] | None:
+    """The first preview announced by one Bash tool call, or None."""
+    found = detect_previews(event)
+    return found[0] if found else None
 
 
 # --- tokens --------------------------------------------------------------

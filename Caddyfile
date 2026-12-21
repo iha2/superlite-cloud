@@ -5,9 +5,6 @@
 }
 
 {$SLCLOUD_DOMAIN} {
-	# Sandbox subnet; keep in sync with compose.yaml's slcloud-sandbox network.
-	@sandbox remote_ip 10.89.42.0/24
-	respond @sandbox 403
 	reverse_proxy server:8787
 }
 
@@ -15,8 +12,5 @@
 	tls {
 		on_demand
 	}
-	# Sandbox subnet; keep in sync with compose.yaml's slcloud-sandbox network.
-	@sandbox remote_ip 10.89.42.0/24
-	respond @sandbox 403
 	reverse_proxy server:8787
 }

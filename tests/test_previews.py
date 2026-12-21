@@ -221,3 +221,20 @@ def test_preview_domain_fallback():
                  public_url="https://Cloud.Example.com:9000")
     assert previews.preview_domain(s) == "preview.cloud.example.com"
     assert url_template(s) == "https://{id}-{port}.preview.cloud.example.com:9000/"
+
+
+def _bash(cmd):
+    return {"kind": "tool", "tool": "Bash", "target": cmd}
+
+
+def test_label_stops_before_fd_redirect():
+    assert previews.detect_preview(_bash("superlite-cli preview 3000 dashboard 2>&1")) == (3000, "dashboard")
+    assert previews.detect_preview(_bash("superlite-cli preview 3000 dashboard >/tmp/o")) == (3000, "dashboard")
+    assert previews.detect_preview(_bash("superlite-cli preview 3000 2>&1")) == (3000, "")
+
+
+def test_chained_command_announces_every_port():
+    cmd = "superlite-cli preview 3000; superlite-cli preview 4000 api && echo ok"
+    assert previews.detect_previews(_bash(cmd)) == [(3000, ""), (4000, "api")]
+    assert previews.detect_preview(_bash(cmd)) == (3000, "")
+    assert previews.detect_previews(_bash("echo hi")) == []
