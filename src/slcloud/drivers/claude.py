@@ -115,7 +115,10 @@ class ClaudeDriver(Driver):
                 if entry in self._sent:
                     self._sent.remove(entry)
             raise
-        self.tick()
+        try:
+            self.tick()
+        except Exception:  # noqa: BLE001 - the nudge is sent; the pump's next tick tries the move again
+            pass
         return "queued"
 
     def tick(self) -> None:
@@ -136,11 +139,18 @@ class ClaudeDriver(Driver):
                 rid = f"slcloud_bg_{self._req}"
                 self._asked[rid] = tool_id
                 self._moved[rid] = tool
-                lines.append(json.dumps({"type": "control_request", "request_id": rid, "request": {
-                    "subtype": "background_tasks", "tool_use_id": tool_id}}, separators=(",", ":")) + "\n")
+                lines.append((rid, json.dumps({"type": "control_request", "request_id": rid, "request": {
+                    "subtype": "background_tasks", "tool_use_id": tool_id}}, separators=(",", ":")) + "\n"))
         with self._wlock:  # outside the tracking lock: the output reader must keep draining stdout
-            for line in lines:
-                self.proc.write(line)
+            for i, (rid, line) in enumerate(lines):
+                try:
+                    self.proc.write(line)
+                except BaseException:
+                    with self._lock:  # not sent: a later tick asks again
+                        for r, _ in lines[i:]:
+                            self._asked.pop(r, None)
+                            self._moved.pop(r, None)
+                    raise
 
     def _track(self, e: dict) -> None:
         kind, sub = e.get("type"), e.get("subtype")

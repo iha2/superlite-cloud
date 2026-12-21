@@ -465,3 +465,47 @@ def test_backgrounded_update_after_a_refusal_does_not_hold():
     feed(d, backgrounded(req["request_id"], ok=False))
     feed(d, {"type": "system", "subtype": "task_updated", "task_id": "b1", "patch": {"is_backgrounded": True}})
     assert feed(d, result()) == DONE
+
+
+def test_failed_background_request_does_not_fail_the_sent_nudge():
+    """review: Copilot - the nudge was written; a failing background request must not turn it into
+    'unsupported' (which switches nudges off for the run)."""
+    class Flaky(FakeProc):
+        def write(self, text):
+            if "control_request" in text:
+                raise BrokenPipeError
+            super().write(text)
+
+    proc, clock = Flaky(), Clock()
+    d = get_driver("claude", lambda argv: proc)
+    d._clock = clock
+    d.background_after = 30
+    d.start("go")
+    feed(d, tool_use())
+    feed(d, task_started())
+    clock.t += 60
+    assert d.nudge("hi") == "queued"
+    assert json.loads(proc.written[-1])["message"]["content"] == "hi"
+
+
+def test_background_request_is_retried_after_a_failed_write():
+    class FlakyOnce(FakeProc):
+        failed = False
+
+        def write(self, text):
+            if "control_request" in text and not self.failed:
+                self.failed = True
+                raise BrokenPipeError
+            super().write(text)
+
+    proc, clock = FlakyOnce(), Clock()
+    d = get_driver("claude", lambda argv: proc)
+    d._clock = clock
+    d.start("go")
+    feed(d, tool_use())
+    feed(d, task_started())
+    clock.t += 60
+    d.nudge("hi")
+    assert controls(proc) == []
+    d.tick()
+    assert len(controls(proc)) == 1
