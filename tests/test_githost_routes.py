@@ -1,3 +1,4 @@
+import json
 import os
 
 import pytest
@@ -214,3 +215,16 @@ def test_real_app_bearer_audits(tmp_path, monkeypatch):
     assert [(r["actor"], r["workspace"], r["action"], r["target"]) for r in got] == [
         (bob, ws, "git-host.set", "github"), (bob, ws, "git-host.delete", "github")]
     assert all(GOOD not in str(dict(r)) for r in got)
+
+
+SECRET = "ghp_" + "S3cretTok3n9999"
+
+
+@pytest.mark.parametrize("raw", [json.dumps(SECRET), json.dumps([SECRET]), json.dumps([{"token": SECRET}]),
+                                 '{"token": "' + SECRET + '"', SECRET, json.dumps(5), "null"])
+def test_put_non_object_body_never_echoes_token(raw):
+    c, creds = client()
+    r = c.put("/api/git-hosts/github", content=raw, headers={"content-type": "application/json"})
+    assert r.status_code == 422
+    assert SECRET not in r.text and "S3cret" not in r.text
+    assert not creds.rows

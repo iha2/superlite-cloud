@@ -1,4 +1,5 @@
 """The cookie git-host routes and the GitHub OAuth connect/callback."""
+import json
 import sys
 import types
 
@@ -323,3 +324,22 @@ def test_connect_bitbucket_404(env):
 def test_callback_bitbucket_404(env):
     login(env.c)
     assert env.c.get(BASE + "/bitbucket/callback?code=x&state=y").status_code == 404
+
+
+SECRET = "ghp_" + "S3cretTok3n9999"
+
+
+@pytest.mark.parametrize("raw", [json.dumps(SECRET), json.dumps([SECRET]), json.dumps([{"token": SECRET}]),
+                                 '{"token": "' + SECRET + '"', SECRET, json.dumps(5), "null"])
+def test_put_non_object_body_never_echoes_token(env, raw):
+    login(env.c)
+    r = env.c.put(BASE + "/github", content=raw, headers={**ORIGIN, "content-type": "application/json"})
+    assert r.status_code == 422
+    assert SECRET not in r.text and "S3cret" not in r.text
+    assert env.creds.saved == []
+
+
+def test_put_non_object_body_still_origin_checked(env):
+    login(env.c)
+    r = env.c.put(BASE + "/github", content=json.dumps(SECRET), headers={"content-type": "application/json"})
+    assert r.status_code == 403 and SECRET not in r.text

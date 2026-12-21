@@ -4,11 +4,12 @@ from __future__ import annotations
 import base64
 import hashlib
 import importlib
+import json
 import secrets
 import time
 from urllib.parse import urlencode
 
-from fastapi import APIRouter, Body, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 
 from slcloud.errors import Rejected
@@ -23,6 +24,17 @@ COOKIE_PATH = "/web/api/git-hosts"
 COOKIE_AGE = 600
 DONE = "/settings?tab=git-hosts&connected=github"
 BACK = "/settings?tab=git-hosts"
+
+
+async def _json_object(request: Request) -> dict:
+    """The body as a JSON object; anything else is a fixed 422 that never echoes the submitted value."""
+    try:
+        body = json.loads(await request.body())
+    except (ValueError, UnicodeDecodeError):
+        body = None
+    if not isinstance(body, dict):
+        raise ApiError(422, "body must be a JSON object")
+    return body
 
 
 def _oauth():
@@ -81,7 +93,7 @@ def list_hosts(request: Request):
 
 
 @router.put("/git-hosts/{host}")
-def put_host(request: Request, host: str, body: dict = Body(...)):
+def put_host(request: Request, host: str, body: dict = Depends(_json_object)):
     who = need_session(request)
     _check(host)
     token = body.get("token")

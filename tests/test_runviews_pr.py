@@ -27,3 +27,32 @@ def test_summary_exposes_bitbucket_pr_url():
 ])
 def test_summary_drops_other_hosts(bad):
     assert runviews._pr_result(json.dumps({"pr_url": bad})) is None
+
+
+def _row(owner):
+    return {"id": "t1", "name": "fix", "owner": owner, "started_by": owner, "workspace": "w1", "repo": "",
+            "agent": "claude", "status": "done", "created": "", "updated": "",
+            "result": json.dumps({"pr_url": GOOD["github"]})}
+
+
+def test_summary_hides_pr_without_view_access():
+    from slcloud.auth import Principal
+    who = Principal("w1", "member", "m2", "bob")
+    d = runviews._summary(None, who, _row("m1"), {"m1": "ada", "m2": "bob"}, {})
+    assert d["access"] == "none" and "result" not in d
+    assert GOOD["github"] not in json.dumps(d)
+
+
+@pytest.mark.parametrize("level", ["view", "edit"])
+def test_summary_shows_pr_with_view_access(level):
+    from slcloud.auth import Principal
+    who = Principal("w1", "member", "m2", "bob")
+    d = runviews._summary(None, who, _row("m1"), {"m1": "ada", "m2": "bob"}, {"t1": level})
+    assert d["access"] == level and d["result"] == {"pr_url": GOOD["github"]}
+
+
+def test_summary_owner_sees_pr():
+    from slcloud.auth import Principal
+    who = Principal("w1", "member", "m1", "ada")
+    d = runviews._summary(None, who, _row("m1"), {"m1": "ada"}, {})
+    assert d["result"] == {"pr_url": GOOD["github"]}

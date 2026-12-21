@@ -1,7 +1,9 @@
 """Bearer REST routes for per-member git host credentials. Any role may manage its own."""
 from __future__ import annotations
 
-from fastapi import APIRouter, Body, Depends, HTTPException
+import json
+
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from .errors import Rejected
 from .vault import mask
@@ -10,6 +12,18 @@ HOSTS = ("github", "bitbucket")
 
 
 NO_EMAIL = "Bitbucket needs your Atlassian account email"
+NOT_OBJECT = "body must be a JSON object"
+
+
+async def json_object(request: Request) -> dict:
+    """The body as a JSON object; anything else is a fixed 422 that never echoes the submitted value."""
+    try:
+        body = json.loads(await request.body())
+    except (ValueError, UnicodeDecodeError):
+        body = None
+    if not isinstance(body, dict):
+        raise HTTPException(422, NOT_OBJECT)
+    return body
 
 
 def make_router(creds, whoami, audit=None) -> APIRouter:
@@ -28,7 +42,7 @@ def make_router(creds, whoami, audit=None) -> APIRouter:
         return creds.list(who["member"])
 
     @router.put("/{host}")
-    def put_host(host: str, body: dict = Body(...), who: dict = Depends(whoami)):
+    def put_host(host: str, body: dict = Depends(json_object), who: dict = Depends(whoami)):
         check(host)
         token = body.get("token")
         if not isinstance(token, str) or not token:

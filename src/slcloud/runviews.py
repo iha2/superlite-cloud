@@ -84,12 +84,14 @@ def _summary(store: Store, who: Principal, row: dict, handles: dict[str, str], s
     owner = handles.get(row["owner"], "")
     live = row["status"] not in DEAD
     step, doing = _progress(store, row["id"]) if live else ("", "")
+    access = runs._level(store, who, row) if shares is None else runs._level_of(who, row, shares)
+    # the PR link is detail: like view_run, it needs view or more
+    pr = _pr_result(row.get("result")) if access != "none" else None
     return {"id": row["id"], "name": row["name"], "ref": f"{owner}/{row['name']}", "owner_handle": owner,
             "started_by": handles.get(row.get("started_by") or row["owner"], ""),
             "repo": repos.display_url(row["repo"] or ""), "agent": row["agent"] or "", "status": row["status"],
             "step": step, "doing": doing, "created": row["created"] or "", "updated": row["updated"] or "",
-            "access": runs._level(store, who, row) if shares is None else runs._level_of(who, row, shares),
-            **({"result": pr} if (pr := _pr_result(row.get("result"))) else {})}
+            "access": access, **({"result": pr} if pr else {})}
 
 
 def team_runs(store: Store, who: Principal, scope: str) -> list[dict]:
