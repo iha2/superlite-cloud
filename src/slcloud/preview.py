@@ -362,7 +362,9 @@ def make_preview_app(domain: str, key: bytes, public_url: str,
         if not claims:
             if scope["type"] == "websocket":
                 return await deny(scope, send, 404, 4401)
-            to = "/" + path.lstrip("/")
+            # The raw path, as the proxy forwards it: the decoded one would turn %2F, %3F or %23 into
+            # structure and land the viewer on another URL after sign-in. safe_to still guards it.
+            to = "/" + (scope.get("raw_path") or path.encode()).decode("latin-1").lstrip("/")
             if scope.get("query_string"):
                 to += "?" + scope["query_string"].decode("latin-1")
             loc = f"{public}/web/api/preview-auth?host={quote(raw_host, safe='')}&to={quote(to, safe='')}"

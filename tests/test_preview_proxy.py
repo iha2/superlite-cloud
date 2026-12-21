@@ -109,6 +109,26 @@ def test_no_cookie_redirects():
     assert r.headers["location"] == f"{PUBLIC}/web/api/preview-auth?host={HOST}&to=%2F"
 
 
+@pytest.mark.parametrize("raw,want", [(b"/a%2Fb", "/a%2Fb?x=1"), (b"/search/a%3Fb", "/search/a%3Fb?x=1"),
+                                      (b"/x%23y", "/x%23y?x=1"), (b"/100%25", "/100%25?x=1")])
+def test_redirect_to_keeps_the_raw_path(raw, want):
+    from urllib.parse import unquote
+    sent = []
+
+    async def go():
+        async def send(m):
+            sent.append(m)
+
+        async def receive():
+            return {"type": "http.disconnect"}
+        scope = {"type": "http", "method": "GET", "path": unquote(raw.decode()), "raw_path": raw,
+                 "query_string": b"x=1", "headers": [(b"host", HOST.encode())], "scheme": "http"}
+        await build()(scope, receive, send)
+    asyncio.run(go())
+    loc = dict(sent[0]["headers"])[b"location"].decode()
+    assert parse_qs(urlsplit(loc).query)["to"] == [want]
+
+
 def test_redirect_to_is_local_path():
     sent = []
 
