@@ -60,6 +60,7 @@ flowchart LR
   T9 --> T14
   T7 --> T15
   T15 --> T10
+  T5 --> T16
 ```
 
 ## Section: foundation
@@ -226,6 +227,16 @@ e.g. one `preview` event (3000, "web") plus a `sandboxes` row -> [{"port":3000,"
 **Consumes:** view_run (T7)
 **Produces:** the web run JSON (`run_get`, operator run view) includes `previews` by passing `settings` to `view_run`.
 **Review Focus:** regression test; tests/test_webapi_runs.py stays green.
+
+### T16 sign-in returns to server routes with a full navigation · Complexity 1 · Est. context 15k
+**Owns:** web/app/signin/page.tsx, web/tests/signin-next-server-route.test.tsx
+**Components:** 1
+**LOC owned:** 20
+**Tests:** fast
+**Model:** sonnet
+**Consumes:** preview_auth.routes (T5)
+**Produces:** after sign-in, a `safeNext(next)` target under `/web/api/` uses `window.location.assign` (full page load, so the Python 302 chain to the preview host runs); other targets keep `router.push`.
+**Review Focus:** both branches tested; signin-page.test.tsx and login-seam.test.tsx stay green.
 
 ## Section: seam
 
