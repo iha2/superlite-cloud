@@ -347,22 +347,55 @@ def test_quoted_heredoc_operator_is_text():
     assert previews.detect_previews(_bash(cmd)) == [(3000, "web")]
 
 
-def test_clear_dead_sandboxes_keeps_running(store):
+def _age(store, task, seconds):
+    from datetime import datetime, timedelta, timezone
+    t = (datetime.now(timezone.utc) - timedelta(seconds=seconds)).isoformat(timespec="seconds")
+    store.exec("UPDATE sandboxes SET started=? WHERE task=?", (t, task))
+
+
+def test_clear_dead_sandboxes_keeps_live(store):
     record_sandbox(store, "t_a", "alive")
     record_sandbox(store, "t_b", "dead")
-    previews.clear_dead_sandboxes(store, lambda c: c == "alive")
+    _age(store, "t_a", 3600)
+    _age(store, "t_b", 3600)
+    previews.clear_dead_sandboxes(store, lambda: {"alive"})
     assert live_container(store, "t_a") == "alive"
     assert live_container(store, "t_b") is None
+
+
+def test_clear_dead_sandboxes_keeps_rows_inside_grace_window(store):
+    # recorded via on_name before `docker run` creates the container: absent from the runtime yet
+    record_sandbox(store, "t_new", "not-yet-created")
+    record_sandbox(store, "t_old", "gone")
+    _age(store, "t_old", previews.SANDBOX_GRACE_S + 60)
+    previews.clear_dead_sandboxes(store, lambda: set())
+    assert live_container(store, "t_new") == "not-yet-created"
+    assert live_container(store, "t_old") is None
+
+
+def test_clear_dead_sandboxes_reads_rows_before_probing(store):
+    record_sandbox(store, "t_old", "gone")
+    _age(store, "t_old", 3600)
+
+    def probe():
+        # a row recorded while the probe runs is not judged by this (older) probe
+        record_sandbox(store, "t_late", "late")
+        _age(store, "t_late", 3600)
+        return set()
+
+    previews.clear_dead_sandboxes(store, probe)
+    assert live_container(store, "t_old") is None
+    assert live_container(store, "t_late") == "late"
 
 
 def test_clear_dead_sandboxes_runtime_error_clears_nothing(store):
     record_sandbox(store, "t_a", "c1")
     record_sandbox(store, "t_b", "c2")
+    _age(store, "t_a", 3600)
+    _age(store, "t_b", 3600)
 
-    def boom(c):
-        if c == "c2":
-            raise RuntimeError("daemon down")
-        return False
+    def boom():
+        raise RuntimeError("daemon down")
 
     with pytest.raises(RuntimeError):
         previews.clear_dead_sandboxes(store, boom)

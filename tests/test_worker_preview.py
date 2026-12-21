@@ -115,7 +115,7 @@ def test_accepts_on_name_tracks_current_start_not_type():
 
 
 class Probe:
-    """A runner that reports which containers are running, as DockerRunner.running_names does."""
+    """A runner that reports which containers are live, as DockerRunner.live_names does."""
     def __init__(self, inner, names=(), error=None):
         self.inner, self.names, self.error = inner, set(names), error
 
@@ -125,14 +125,21 @@ class Probe:
     def start(self, job, on_name=None):
         return self.inner.start(job)
 
-    def running_names(self):
+    def live_names(self):
         if self.error:
             raise self.error
         return set(self.names)
 
 
+def _age(store, task, seconds=3600):
+    from datetime import datetime, timedelta, timezone
+    t = (datetime.now(timezone.utc) - timedelta(seconds=seconds)).isoformat(timespec="seconds")
+    store.exec("UPDATE sandboxes SET started=? WHERE task=?", (t, task))
+
+
 def test_worker_start_clears_dead_sandbox_rows(env):
     previews.record_sandbox(env.store, "t_stale", "slcloud-dead")
+    _age(env.store, "t_stale")
     env.deps.runner = Probe(env.deps.runner)
     worker.loop_once(env.deps)
     assert previews.live_container(env.store, "t_stale") is None
@@ -141,9 +148,22 @@ def test_worker_start_clears_dead_sandbox_rows(env):
 def test_second_worker_start_keeps_running_sandbox_rows(env):
     previews.record_sandbox(env.store, "t_other", "slcloud-live")
     previews.record_sandbox(env.store, "t_stale", "slcloud-dead")
+    _age(env.store, "t_other")
+    _age(env.store, "t_stale")
     env.deps.runner = Probe(env.deps.runner, names={"slcloud-live"})
     worker.loop_once(env.deps)
     assert previews.live_container(env.store, "t_other") == "slcloud-live"
+    assert previews.live_container(env.store, "t_stale") is None
+
+
+def test_worker_start_keeps_row_of_sandbox_still_being_launched(env):
+    # another worker recorded the row via on_name; `docker run` has not created the container yet
+    previews.record_sandbox(env.store, "t_launching", "slcloud-launching")
+    previews.record_sandbox(env.store, "t_stale", "slcloud-dead")
+    _age(env.store, "t_stale")
+    env.deps.runner = Probe(env.deps.runner)
+    worker.loop_once(env.deps)
+    assert previews.live_container(env.store, "t_launching") == "slcloud-launching"
     assert previews.live_container(env.store, "t_stale") is None
 
 

@@ -331,13 +331,31 @@ def record_sandbox(store, task_id: str, container: str) -> None:
                (task_id, container, started))
 
 
-def clear_dead_sandboxes(store, is_running) -> None:
-    """Drop rows whose container is no longer running; called at worker start. Other workers' running
-    containers keep their rows. If `is_running` raises (runtime unreachable), nothing is cleared."""
-    rows = store.query("SELECT task, container FROM sandboxes")
-    dead = [(r["task"], r["container"]) for r in rows if not is_running(r["container"])]
-    for task, container in dead:
-        clear_sandbox(store, task, container)
+# A row is recorded (on_name) before `docker run` creates its container, so a fresh row may name a
+# container the runtime does not know yet; rows younger than this are never cleared.
+SANDBOX_GRACE_S = 120
+
+
+def clear_dead_sandboxes(store, live_names, now: datetime | None = None) -> None:
+    """Drop rows whose container is dead: absent from the runtime or exited, and recorded more than
+    SANDBOX_GRACE_S ago. Called at worker start. Rows are read before `live_names()` is called, so a
+    row recorded during the probe is never judged by it. If `live_names` raises (runtime unreachable),
+    nothing is cleared."""
+    rows = store.query("SELECT task, container, started FROM sandboxes")
+    live = live_names()
+    now = now or datetime.now(timezone.utc)
+    for r in rows:
+        if r["container"] in live:
+            continue
+        try:
+            started = datetime.fromisoformat(r["started"])
+            if started.tzinfo is None:
+                started = started.replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            started = None
+        if started is not None and (now - started).total_seconds() < SANDBOX_GRACE_S:
+            continue
+        clear_sandbox(store, r["task"], r["container"])
 
 
 def clear_sandbox(store, task_id: str, container: str) -> None:

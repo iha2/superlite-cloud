@@ -640,16 +640,17 @@ def _purge(deps: Deps) -> None:
 
 
 def _start(deps: Deps) -> None:
-    """Worker startup: rows left by a crashed or killed worker would report runs as live. Only rows whose
-    container is not running are cleared, so another worker's live sandboxes keep theirs; a runner that
-    cannot list containers, or a runtime that cannot be queried, clears nothing."""
+    """Worker startup: rows left by a crashed or killed worker would report runs as live. Only dead rows
+    are cleared: the container is absent from the runtime or exited (`DockerRunner.live_names`) and the
+    row is older than `previews.SANDBOX_GRACE_S`, so another worker's live or still-launching sandboxes
+    keep theirs. A runner that cannot list containers, or a runtime that cannot be queried, clears
+    nothing."""
     deps.started = True
-    probe = getattr(deps.runner, "running_names", None)
+    probe = getattr(deps.runner, "live_names", None)
     if probe is None:
         return
     try:
-        running = probe()
-        previews.clear_dead_sandboxes(deps.engine.store, running.__contains__)
+        previews.clear_dead_sandboxes(deps.engine.store, probe)
     except Exception:  # noqa: BLE001 - housekeeping must never stop the worker
         _log.warning("Unable to clear stale sandbox rows", exc_info=True)
 
