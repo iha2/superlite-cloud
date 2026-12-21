@@ -11,7 +11,7 @@ import html
 import http.cookiejar
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from urllib.parse import quote, urlsplit
 
 import anyio
@@ -26,6 +26,8 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from .previews import (announced_ports, bare_host, live_container, parse_preview_host, sign, verify)
 
 COOKIE_TTL = 43200
+WS_MAX_SIZE = 16 * 1024 * 1024  # largest upstream websocket message buffered for a viewer
+WS_RECHECK = 5.0  # seconds between access rechecks on an open preview websocket
 _now = time.time
 
 
@@ -103,7 +105,11 @@ def _ws_upstream_headers(scope: Scope, host_port: int, proto: str | None = None)
 
 
 async def relay_ws(scope: Scope, receive: Receive, send: Send, upstream: str,
-                   path_qs: str, host_port: int, proto: str | None = None) -> None:
+                   path_qs: str, host_port: int, proto: str | None = None,
+                   still_ok: Callable[[], Awaitable[bool]] | None = None,
+                   recheck: float | None = None) -> None:
+    """Relay one websocket to the upstream. When `still_ok` is given it is awaited every `recheck`
+    seconds (default WS_RECHECK); a False or an error closes the relay with 4403."""
     msg = await receive()
     if msg["type"] != "websocket.connect":
         return
@@ -116,7 +122,7 @@ async def relay_ws(scope: Scope, receive: Receive, send: Send, upstream: str,
             host=host, port=int(port),
             subprotocols=[websockets.Subprotocol(p) for p in scope.get("subprotocols", [])] or None,
             additional_headers=_ws_upstream_headers(scope, host_port, proto),
-            origin=None, compression=None, max_size=None, open_timeout=10,
+            origin=None, compression=None, max_size=WS_MAX_SIZE, open_timeout=10,
         )
     except Exception:
         await send({"type": "websocket.accept"})
@@ -150,7 +156,21 @@ async def relay_ws(scope: Scope, receive: Receive, send: Send, upstream: str,
             code = 1011
         await send({"type": "websocket.close", "code": code})
 
+    async def watch() -> None:
+        interval = WS_RECHECK if recheck is None else recheck
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                ok = await still_ok()
+            except Exception:
+                ok = False
+            if not ok:
+                await send({"type": "websocket.close", "code": 4403})
+                return
+
     tasks = [asyncio.create_task(client_to_up()), asyncio.create_task(up_to_client())]
+    if still_ok is not None:
+        tasks.append(asyncio.create_task(watch()))
     try:
         await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
     finally:
@@ -303,8 +323,21 @@ def make_preview_app(domain: str, key: bytes, public_url: str,
             return await callback(scope, receive, send)
 
         tok = _cookie_value(scope)
-        claims = verify(key, tok, _now()) if tok else None
-        if not claims or claims.get("p") != "cookie" or claims.get("h") != host or claims.get("t") != tid or not isinstance(claims.get("m"), str):
+
+        def cookie_claims() -> dict | None:
+            c = verify(key, tok, _now()) if tok else None
+            if (not c or c.get("p") != "cookie" or c.get("h") != host or c.get("t") != tid
+                    or not isinstance(c.get("m"), str)):
+                return None
+            return c
+
+        async def allowed(member: str) -> bool:
+            # The resolvers hit SQLite synchronously; keep them off the event loop.
+            return (await run_in_threadpool(can_view, member, tid)
+                    and port in await run_in_threadpool(announced, tid))
+
+        claims = cookie_claims()
+        if not claims:
             if scope["type"] == "websocket":
                 return await deny(scope, send, 404, 4401)
             to = "/" + path.lstrip("/")
@@ -314,9 +347,7 @@ def make_preview_app(domain: str, key: bytes, public_url: str,
             await send({"type": "http.response.start", "status": 302, "headers": [
                 (b"location", loc.encode("latin-1")), (b"cache-control", b"no-store"), (b"content-length", b"0")]})
             return await send({"type": "http.response.body", "body": b""})
-        # The resolvers hit SQLite synchronously; keep them off the event loop.
-        if (not await run_in_threadpool(can_view, claims["m"], tid)
-                or port not in await run_in_threadpool(announced, tid)):
+        if not await allowed(claims["m"]):
             return await deny(scope, send, 404, 4404)
         upstream = await run_in_threadpool(resolve, tid, port)
         if upstream is None:
@@ -328,7 +359,14 @@ def make_preview_app(domain: str, key: bytes, public_url: str,
         qs = scope.get("query_string") or b""
         if scope["type"] == "websocket":
             pq = raw.decode("latin-1") + ("?" + qs.decode("latin-1") if qs else "")
-            return await relay_ws(scope, receive, send, upstream, pq, port, _proto(scope, public))
+
+            async def still_ok() -> bool:
+                # Same checks as the HTTP path, so a revoked share or expired cookie ends the socket.
+                c = cookie_claims()
+                return bool(c) and c["m"] == claims["m"] and await allowed(c["m"])
+
+            return await relay_ws(scope, receive, send, upstream, pq, port, _proto(scope, public),
+                                  still_ok=still_ok)
 
         drop = DROP_IN | _named_in_connection(scope["headers"])
         headers: list[tuple[bytes, bytes]] = []
@@ -362,8 +400,10 @@ def make_preview_app(domain: str, key: bytes, public_url: str,
         try:
             c = _client()
             # A bare Request, not c.build_request: the client's cookie jar must never be merged in.
-            req = httpx.Request(scope["method"], url, headers=headers,
-                                content=body() if scope["method"] not in ("GET", "HEAD") else None)
+            # GET/HEAD carry a body only when the client framed one; a bare GET stays bodiless.
+            has_body = (scope["method"] not in ("GET", "HEAD") or _hdr(scope, b"transfer-encoding")
+                        or _hdr(scope, b"content-length").strip() not in ("", "0"))
+            req = httpx.Request(scope["method"], url, headers=headers, content=body() if has_body else None)
             req.extensions["timeout"] = c.timeout.as_dict()
             resp = await c.send(req, stream=True)
             origin = f"{_proto(scope, public)}://{raw_host}"

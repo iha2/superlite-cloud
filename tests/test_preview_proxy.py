@@ -567,3 +567,101 @@ def test_local_redirect_uses_public_scheme():
 def test_other_redirects_untouched(loc):
     r = get(_loc_app(loc), "/r")
     assert r.headers["location"] == loc
+
+
+# --- GET/HEAD bodies, websocket size limit, websocket access recheck ---
+
+async def body_echo(request):
+    b = await request.body()
+    return PlainTextResponse(f"{request.method}|{request.headers.get('transfer-encoding', '')}|"
+                             f"{request.headers.get('content-length', '')}|{b.decode()}")
+
+
+BODY_UP = Starlette(routes=[Route("/b", body_echo, methods=["GET", "HEAD", "POST"])])
+
+
+def _req(app, method, content=None, headers=None):
+    h = {"host": HOST, "cookie": f"slc_preview={cookie()}", **(headers or {})}
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://x") as c:
+            return await c.request(method, "/b", content=content, headers=h)
+    return asyncio.run(go())
+
+
+def test_get_with_body_is_forwarded():
+    r = _req(build(upstream=BODY_UP), "GET", content=b"q=1")
+    assert r.text == "GET||3|q=1"
+
+
+def test_bodiless_get_sends_no_body_or_chunking():
+    r = _req(build(upstream=BODY_UP), "GET")
+    assert r.text == "GET|||"
+
+
+def test_oversized_upstream_ws_message_closes_relay(monkeypatch):
+    from slcloud import preview as pv
+    monkeypatch.setattr(pv, "WS_MAX_SIZE", 1024)
+
+    async def flood(ws):
+        async for m in ws:
+            await ws.send("x" * 4096 if m == "big" else m)
+
+    with Upstream(flood) as up:
+        app = build(resolve=lambda t, p: f"127.0.0.1:{up.port}")
+        with pytest.raises(WebSocketDisconnect):
+            with _ws(app) as s:
+                s.send_text("big")
+                s.receive_text()
+        with _ws(app) as s:  # the server keeps working
+            s.send_text("hi")
+            assert s.receive_text() == "hi"
+
+
+async def silent(ws):
+    async for _ in ws:
+        pass
+
+
+def _held_close(app, monkeypatch, flip):
+    from slcloud import preview as pv
+    monkeypatch.setattr(pv, "WS_RECHECK", 0.05)
+    with Upstream(silent) as up:
+        a = build(resolve=lambda t, p: f"127.0.0.1:{up.port}", **app)
+        t0 = time.time()
+        with pytest.raises(WebSocketDisconnect) as e:
+            with _ws(a) as s:
+                flip()
+                s.receive_text()
+        assert time.time() - t0 < 5
+        return e.value.code
+
+
+def test_ws_share_revoked_mid_connection_closes(monkeypatch):
+    ok = {"v": True}
+    code = _held_close({"can_view": lambda m, t: ok["v"]}, monkeypatch, lambda: ok.update(v=False))
+    assert code == 4403
+
+
+def test_ws_port_unannounced_mid_connection_closes(monkeypatch):
+    ports = {3000}
+    assert _held_close({"announced": lambda t: set(ports)}, monkeypatch, ports.clear) == 4403
+
+
+def test_ws_cookie_expiry_closes(monkeypatch):
+    from slcloud import preview as pv
+    real = time.time
+    shift = {"v": 0.0}
+    monkeypatch.setattr(pv, "_now", lambda: real() + shift["v"])
+    assert _held_close({}, monkeypatch, lambda: shift.update(v=7200)) == 4403
+
+
+def test_ws_stays_open_while_access_holds(monkeypatch):
+    from slcloud import preview as pv
+    monkeypatch.setattr(pv, "WS_RECHECK", 0.05)
+    with Upstream(echo) as up:
+        app = build(resolve=lambda t, p: f"127.0.0.1:{up.port}")
+        with _ws(app) as s:
+            time.sleep(0.4)
+            s.send_text("still")
+            assert s.receive_text() == "still"
