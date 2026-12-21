@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from .auth import Principal
-from urllib.parse import urlsplit
 
 from . import files, filestore, migrate, previews, repocache, repos, runs
 from .adapters import redact
@@ -153,7 +152,11 @@ def _question(store: Store, row: dict) -> str | None:
 def _clean_result(res: object) -> dict | None:
     if not isinstance(res, dict):
         return None
-    return {k: redact(str(res[k])) for k in ("fetch", "author", "committer", "pr_note", "pr_url") if res.get(k) is not None}
+    out = {k: redact(str(res[k])) for k in ("fetch", "author", "committer", "pr_note") if res.get(k) is not None}
+    url = res.get("pr_url")
+    if isinstance(url, str) and _pr_origin(url):  # same origin check as the list rows
+        out["pr_url"] = redact(url)
+    return out
 
 
 def run_previews(store: Store, settings, task_id: str) -> list[dict]:

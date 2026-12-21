@@ -47,3 +47,23 @@ def test_docs_no_bitbucket_oauth():
     connect = [line for line in rest.splitlines() if "git-hosts/bitbucket/connect" in line]
     assert connect and "404" in connect[0]
     assert "Bitbucket has no OAuth" in _read("server/configuration.mdx")
+
+
+def test_docs_list_fields():
+    line = next(l for l in _read("reference/rest.md").splitlines() if l.startswith("| `GET /api/git-hosts`"))
+    for field in ("host", "last4", "login", "source", "expires_at", "set_at"):
+        assert field in line
+
+
+def test_docs_redaction_prefixes():
+    line = next(l for l in _read("run/sandbox-and-keys.mdx").splitlines() if "Masked everywhere" in l)
+    for prefix in ("ATATT", "github_pat_", "gho_", "ghu_", "ghs_", "ghr_"):
+        assert f"`{prefix}" in line
+    assert "`ghp_` keys become `[redacted]`" in line
+
+
+def test_docs_repo_env_and_push():
+    sandbox = _read("run/sandbox-and-keys.mdx")
+    for var in ("GH_REPO", "BKT_WORKSPACE", "BKT_REPO"):
+        assert var in sandbox
+    assert "push` from the sandbox goes to the hosted repo" in sandbox

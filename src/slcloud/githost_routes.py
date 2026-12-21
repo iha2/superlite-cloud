@@ -45,7 +45,8 @@ def make_router(creds, whoami, audit=None) -> APIRouter:
     def put_host(host: str, body: dict = Depends(json_object), who: dict = Depends(whoami)):
         check(host)
         token = body.get("token")
-        if not isinstance(token, str) or not token:
+        token = token.strip() if isinstance(token, str) else None
+        if not token:
             raise HTTPException(422, "token is required")
         email = body.get("email")
         if email is not None and not isinstance(email, str):

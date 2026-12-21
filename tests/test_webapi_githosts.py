@@ -84,7 +84,7 @@ def env(tmp_path, monkeypatch):
     for m in (ada, bob):
         store.exec("UPDATE members SET password=? WHERE id=?", (accounts.hash_password(PW), m))
     with TestClient(app, base_url="http://testserver", follow_redirects=False) as c:
-        yield types.SimpleNamespace(c=c, store=store, creds=creds, oauth=fake, ada=ada, bob=bob, app=app)
+        yield types.SimpleNamespace(c=c, store=store, creds=creds, oauth=fake, ada=ada, bob=bob, app=app, settings=s)
 
 
 def login(c, handle="ada"):
@@ -177,6 +177,18 @@ def test_connect_sets_verifier_cookie(env):
     assert "max-age=600" in low and "path=/web/api/git-hosts" in low
     verifier = ck.split(";")[0].split("=", 1)[1]
     assert len(verifier) >= 43 and verifier not in loc  # the challenge, not the verifier, is sent
+
+
+@pytest.mark.parametrize("public_url,secure", [("https://cloud.example.com", True), ("http://localhost", False)])
+def test_connect_cookie_secure_follows_public_url(env, public_url, secure):
+    login(env.c)  # signed in over http first; only the connect cookie is under test
+    object.__setattr__(env.settings, "public_url", public_url)
+    r = env.c.get(BASE + "/github/connect")
+    assert r.status_code == 302
+    ck = next(h for h in r.headers.get_list("set-cookie") if h.startswith("slc_oauth="))
+    attrs = [a.strip().lower() for a in ck.split(";")]
+    assert "httponly" in attrs and "samesite=lax" in attrs
+    assert ("secure" in attrs) is secure
 
 
 def test_connect_needs_session(env):

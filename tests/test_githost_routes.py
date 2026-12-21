@@ -69,6 +69,14 @@ def test_missing_token_422():
     assert c.put("/api/git-hosts/github", json={"token": 5}).status_code == 422
 
 
+def test_put_strips_token():
+    c, creds = client()
+    r = c.put("/api/git-hosts/github", json={"token": GOOD + "\n"})
+    assert r.status_code == 200 and r.json()["works"] is True  # FakeCreds.save only accepts GOOD exactly
+    assert creds.rows[("m1", "github")]["last4"] == GOOD[-4:]
+    assert c.put("/api/git-hosts/github", json={"token": " \n\t"}).status_code == 422
+
+
 def test_delete_absent_404():
     c, _ = client()
     assert c.delete("/api/git-hosts/github").status_code == 404
