@@ -57,6 +57,16 @@ def _progress(store: Store, task_id: str) -> tuple[str, str]:
     return "", ""
 
 
+def _pr_result(raw: object) -> dict | None:
+    """Only the PR link of a run's result, for the list rows."""
+    try:
+        res = json.loads(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        return None
+    url = res.get("pr_url") if isinstance(res, dict) else None
+    return {"pr_url": url} if isinstance(url, str) and url.startswith("https://github.com/") else None
+
+
 def _summary(store: Store, who: Principal, row: dict, handles: dict[str, str], shares: dict[str, str] | None = None) -> dict:
     """`shares` maps task id to the caller's explicit share level; given, access needs no extra query."""
     owner = handles.get(row["owner"], "")
@@ -66,7 +76,8 @@ def _summary(store: Store, who: Principal, row: dict, handles: dict[str, str], s
             "started_by": handles.get(row.get("started_by") or row["owner"], ""),
             "repo": repos.display_url(row["repo"] or ""), "agent": row["agent"] or "", "status": row["status"],
             "step": step, "doing": doing, "created": row["created"] or "", "updated": row["updated"] or "",
-            "access": runs._level(store, who, row) if shares is None else runs._level_of(who, row, shares)}
+            "access": runs._level(store, who, row) if shares is None else runs._level_of(who, row, shares),
+            **({"result": pr} if (pr := _pr_result(row.get("result"))) else {})}
 
 
 def team_runs(store: Store, who: Principal, scope: str) -> list[dict]:
@@ -126,7 +137,7 @@ def _question(store: Store, row: dict) -> str | None:
 def _clean_result(res: object) -> dict | None:
     if not isinstance(res, dict):
         return None
-    return {k: redact(str(res[k])) for k in ("fetch", "author", "committer", "pr_note") if res.get(k) is not None}
+    return {k: redact(str(res[k])) for k in ("fetch", "author", "committer", "pr_note", "pr_url") if res.get(k) is not None}
 
 
 def view_run(store: Store, who: Principal, ref: str) -> dict:
