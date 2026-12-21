@@ -207,8 +207,9 @@ export function RunView({ ws }: { ws?: string }) {
   const canSee = !!run && run.access !== "none";
   const { events, open } = useRunFeed(ref, canSee, ws);
 
+  // A status change or a preview announce (new or relabelled) changes the header, so either refetches the run.
   const last = events[events.length - 1];
-  const lastId = last?.kind === "status" ? last.id : null;
+  const lastId = last?.kind === "status" || last?.kind === "preview" ? last.id : null;
   useEffect(() => {
     if (lastId !== null) void load();
   }, [lastId, load]);
@@ -276,6 +277,19 @@ export function RunView({ ws }: { ws?: string }) {
         <Text type="supporting">
           {`Started by ${run.started_by} · owned by ${run.owner_handle} · ${run.repo} · ${run.agent}`}
         </Text>
+        {(run.previews ?? []).length > 0 ? (
+          <Stack gap={1} data-testid="run-previews">
+            {(run.previews ?? []).map((pv) => (
+              <Stack key={`${pv.port}-${pv.url}`} direction="horizontal" gap={2} align="center">
+                <Text type="supporting">{`Preview: ${pv.label || pv.port}`}</Text>
+                {/^https?:\/\//i.test(pv.url) ? (
+                  <Link href={pv.url} target="_blank" rel="noopener">{pv.url}</Link>
+                ) : null}
+                <Badge label={pv.live ? "live" : "stopped"} className={styles.square} />
+              </Stack>
+            ))}
+          </Stack>
+        ) : null}
         <TabList value={cur} onChange={(v: string) => setTab(v as TabId)} hasDivider role="tablist">
           {tabs.map((t) => (
             <Tab key={t} value={t} label={TAB_LABEL[t]} panelId={`${tabsId}-${t}`} />

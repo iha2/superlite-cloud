@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import ipaddress
 import logging
 import os
 import re
@@ -17,7 +18,7 @@ from datetime import datetime, timezone
 from fastapi import FastAPI
 from starlette.concurrency import run_in_threadpool
 
-from . import accounts, auth, files, members, operator, setup, webapi, webproxy
+from . import accounts, auth, files, members, operator, preview, previews, setup, webapi, webproxy
 from .api import create_app
 from .config import Settings
 from .engine import Engine
@@ -26,6 +27,8 @@ from .mcp_server import build_mcp
 from .sandbox import get_runner
 from .store import Store
 from .vault import Vault
+from .webapi import preview_auth
+from .webauth import CUTOVER_KEY
 from .webhooks import Notifier
 from .worker import Deps, loop_once
 
@@ -36,7 +39,7 @@ def _parts(settings: Settings, runner=None):
     store = Store(settings.db_path)
     vault = Vault(store, settings.master_key)
     engine = Engine(store, notify=Notifier(store))
-    runner = runner or get_runner(settings.sandbox, settings.gvisor)
+    runner = runner or get_runner(settings.sandbox, settings.gvisor, network=settings.sandbox_network)
     deps = Deps(engine, vault, runner, settings)
     return store, vault, engine, deps
 
@@ -53,18 +56,52 @@ def _under(path: str, tree: str) -> bool:
 
 
 class _Front:
-    """Routes /web/api to the cookie JSON app, pages and /_next to the web proxy, the rest to the bearer app."""
+    """Routes /web/api to the cookie JSON app, pages and /_next to the web proxy, the rest to the bearer app.
 
-    def __init__(self, api: FastAPI, web: FastAPI, proxy=None):
+    Before any of that: a request from the sandbox subnet is refused (agent code must not reach the API
+    or a preview through the server), and a preview Host goes to the preview app, never to the web proxy.
+    """
+
+    def __init__(self, api: FastAPI, web: FastAPI, proxy=None, preview_app=None, preview_domain: str = "",
+                 sandbox_subnet: str = ""):
         self.api, self.web, self.proxy = api, web, proxy
+        self.preview_app, self.preview_domain = preview_app, preview_domain
+        self.subnet = ipaddress.ip_network(sandbox_subnet, strict=False) if sandbox_subnet else None
+
+    def _from_sandbox(self, scope) -> bool:
+        if self.subnet is None:
+            return False
+        try:
+            ip = ipaddress.ip_address((scope.get("client") or ("",))[0])
+            ip = getattr(ip, "ipv4_mapped", None) or ip  # ::ffff:10.x must not slip past an IPv4 subnet
+            return ip in self.subnet
+        except ValueError:
+            return False
+
+    def _is_preview_host(self, scope) -> bool:
+        if self.preview_app is None:
+            return False
+        for k, v in scope.get("headers", []):
+            if k == b"host":
+                return previews.parse_preview_host(v.decode("latin-1"), self.preview_domain) is not None
+        return False
 
     def __getattr__(self, name):
         return getattr(self.api, name)
 
     async def __call__(self, scope, receive, send):
+        if scope["type"] in ("http", "websocket") and self._from_sandbox(scope):
+            if scope["type"] == "websocket":
+                return await send({"type": "websocket.close", "code": 4403})
+            body = b"forbidden"
+            await send({"type": "http.response.start", "status": 403, "headers": [
+                (b"content-type", b"text/plain; charset=utf-8"), (b"content-length", str(len(body)).encode())]})
+            return await send({"type": "http.response.body", "body": body})
+        if scope["type"] in ("http", "websocket") and self._is_preview_host(scope):
+            return await self.preview_app(scope, receive, send)
         if scope["type"] == "http":
             path = scope["path"]
-            if _under(path, WEB_API):
+            if _under(path, WEB_API) or path == "/internal/preview-ask":
                 return await self.web(scope, receive, send)
             if self.proxy is not None and (path in PAGE_EXACT or any(_under(path, t) for t in PAGE_TREES)):
                 return await self.proxy(scope, receive, send)
@@ -106,6 +143,15 @@ def build(settings: Settings, runner=None) -> _Front:
     app.mount("/", mcp_app)
 
     proxy = webproxy.make_proxy(settings.web_url)
+    domain = previews.preview_domain(settings)
+    resolve, announced, can_view, run_ref = preview.store_resolvers(store, settings)
+    preview_app = preview.make_preview_app(domain, previews.preview_key(settings.master_key), settings.public_url,
+                                           resolve, announced, can_view, run_ref=run_ref,
+                                           session_ok=can_view.session_ok)  # type: ignore[attr-defined]
+    # Stamp the session-cookie cutover now, not on the first plain-`sid` read: a lazy stamp would let a `sid`
+    # planted by a preview page before that first read count as pre-cutover and be migrated to `__Host-sid`.
+    # Same key and value format as webauth.request_sid (epoch seconds); an existing stamp is kept.
+    store.exec("INSERT OR IGNORE INTO meta(k, v) VALUES(?, ?)", (CUTOVER_KEY, str(time.time())))
 
     @contextlib.asynccontextmanager
     async def lifespan(_app):
@@ -115,9 +161,10 @@ def build(settings: Settings, runner=None) -> _Front:
             async with mcp.session_manager.run():
                 yield
         finally:
-            close = getattr(proxy, "aclose", None)  # the proxy's pooled client
-            if close is not None:
-                await close()
+            for closable in (proxy, preview_app):
+                close = getattr(closable, "aclose", None)  # pooled clients
+                if close is not None:
+                    await close()
 
     app.router.lifespan_context = lifespan
     app.add_middleware(auth.BearerMiddleware, store=store)
@@ -126,7 +173,9 @@ def build(settings: Settings, runner=None) -> _Front:
     web = FastAPI(title="slcloud web")
     web.include_router(webapi.make_router(
         {"store": store, "settings": settings, "engine": engine, "vault": vault}))
-    return _Front(app, web, proxy)
+    # First in the list so /web/api/preview-auth is matched before anything broader under /web/api.
+    web.router.routes[:0] = preview_auth.routes(store, settings)
+    return _Front(app, web, proxy, preview_app, domain, settings.sandbox_subnet)
 
 
 class BadWorkspaceName(ValueError):

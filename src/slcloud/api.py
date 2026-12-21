@@ -236,4 +236,9 @@ def create_app(settings: Settings, store: Store, engine, whoami) -> FastAPI:
         )
         return {"id": hid, "url": url}
 
+    # last: the specific /api/runs/{ref}/... routes above and in the routers match first
+    @app.get("/api/runs/{ref:path}")
+    def run_get(ref: str):
+        return runviews.view_run(store, whoami(), ref, settings)
+
     return app

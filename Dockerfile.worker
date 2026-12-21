@@ -74,6 +74,10 @@ RUN ARCH="$(dpkg --print-architecture)" \
 
 # superlite plugin, from its git tag.
 RUN git clone --depth 1 --branch ${SUPERLITE_VERSION} ${SUPERLITE_REPO} /opt/superlite
+# Agents run bare `superlite-cli preview <port>`: put the plugin CLI on PATH.
+RUN printf '#!/usr/bin/env bash\nexec bash /opt/superlite/skills/swarm/scripts/superlite-cli "$@"\n' \
+      > /usr/local/bin/superlite-cli \
+ && chmod +x /usr/local/bin/superlite-cli
 
 WORKDIR /app
 COPY pyproject.toml ./

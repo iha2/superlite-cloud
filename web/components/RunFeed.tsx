@@ -2,7 +2,7 @@
 import { useEffect, useRef } from "react";
 import { Stack } from "@astryxdesign/core/Stack";
 import { Text } from "@astryxdesign/core/Text";
-import type { RunEvent } from "@/lib/types";
+import type { PreviewEvent, RunEvent } from "@/lib/types";
 
 const PR_ORIGINS = ["https://github.com", "https://bitbucket.org"];
 
@@ -43,6 +43,13 @@ function line(ev: RunEvent): string {
   }
 }
 
+function previewOf(ev: RunEvent): PreviewEvent | null {
+  const d = ev.data;
+  if (typeof d.url !== "string" || !/^https?:\/\//i.test(d.url)) return null;
+  const port = Number(d.port);
+  return { port, label: typeof d.label === "string" ? d.label : "", url: d.url };
+}
+
 export function RunFeed({ events, open }: { events: RunEvent[]; open: boolean }) {
   const box = useRef<HTMLElement | null>(null);
   const pinned = useRef(true);
@@ -77,6 +84,17 @@ export function RunFeed({ events, open }: { events: RunEvent[]; open: boolean })
                 </Text>
               );
             }
+          }
+          const pv = ev.kind === "preview" ? previewOf(ev) : null;
+          if (pv) {
+            return (
+              <Text key={ev.id} type="code">
+                {`Preview: ${pv.label || pv.port} \u2192 `}
+                <a href={pv.url} target="_blank" rel="noopener">
+                  {pv.url}
+                </a>
+              </Text>
+            );
           }
           return (
             <Text key={ev.id} type="code">

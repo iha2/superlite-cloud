@@ -8,7 +8,13 @@ services:
       SLCLOUD_URL: ${SLCLOUD_URL:-http://localhost:8787}
       SLCLOUD_DATA: ${SLCLOUD_DATA:-/srv/slcloud/data}
       SLCLOUD_WEB_URL: http://web:3000
+      SLCLOUD_SANDBOX_NETWORK: slcloud-sandbox
+      SLCLOUD_SANDBOX_SUBNET: 10.89.42.0/24
+      SLCLOUD_PREVIEW_DOMAIN: ${SLCLOUD_PREVIEW_DOMAIN:-}
     command: ["slcloud", "serve"]
+    # default keeps caddy and web reaching the server; slcloud-sandbox is where sandboxes run,
+    # so the server can proxy run previews to them.
+    networks: [default, slcloud-sandbox]
     ports:
       # Loopback only. Public traffic reaches the server through the caddy service.
       - "127.0.0.1:${SLCLOUD_PORT:-8787}:8787"
@@ -37,6 +43,8 @@ services:
     profiles: ["https"]
     environment:
       SLCLOUD_DOMAIN: ${SLCLOUD_DOMAIN:-}
+      # Same value the server uses; defaults to preview.<domain>.
+      SLCLOUD_PREVIEW_DOMAIN: ${SLCLOUD_PREVIEW_DOMAIN:-preview.${SLCLOUD_DOMAIN:-}}
     ports:
       - "80:80"
       - "443:443"
@@ -58,6 +66,9 @@ services:
       SLCLOUD_SANDBOX: docker
       SLCLOUD_DATA: ${SLCLOUD_DATA:-/srv/slcloud/data}
       SLCLOUD_WORK: ${SLCLOUD_WORK:-/srv/slcloud/work}
+      SLCLOUD_SANDBOX_NETWORK: slcloud-sandbox
+      SLCLOUD_SANDBOX_SUBNET: 10.89.42.0/24
+      SLCLOUD_PREVIEW_DOMAIN: ${SLCLOUD_PREVIEW_DOMAIN:-}
     command: ["slcloud", "worker"]
     volumes:
       # Same host path as the server (see above), so --shared clones resolve in sandboxes.
@@ -71,6 +82,14 @@ services:
     depends_on:
       - server
     restart: unless-stopped
+
+# Sandbox containers started by the worker join this fixed-name network (--network slcloud-sandbox).
+networks:
+  slcloud-sandbox:
+    name: slcloud-sandbox
+    ipam:
+      config:
+        - subnet: 10.89.42.0/24
 
 volumes:
   caddy-data:

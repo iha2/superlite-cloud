@@ -350,7 +350,8 @@ async def share_delete(request: Request, ref: str, handle: str):
 @router.get("/runs/{ref:path}")
 @mapped
 async def run_get(request: Request, ref: str):
-    return await run_in_threadpool(runviews.view_run, deps_of(request)["store"], need_session(request), ref)
+    return await run_in_threadpool(runviews.view_run, deps_of(request)["store"], need_session(request), ref,
+                                     deps_of(request)["settings"])
 
 
 @router.delete("/runs/{ref:path}")

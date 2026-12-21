@@ -6,6 +6,7 @@ from __future__ import annotations
 import dataclasses
 import errno
 import fcntl
+import inspect
 import logging
 import os
 import shutil
@@ -17,7 +18,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from slcloud import files, filestore, gitops, names, repocache, repos
+from urllib.parse import urlsplit
+
+from slcloud import files, filestore, gitops, names, previews, repocache, repos
 from slcloud.adapters import PLAN_MARKER, get_adapter, is_question, redact
 from slcloud.capture import Capture
 from slcloud.drivers import get_driver
@@ -51,6 +54,9 @@ class Deps:
     last_purge: float | None = None
     cleanup_every: float = 900.0
     last_cleanup: float | None = None
+    started: bool = False  # set once the worker's startup housekeeping has run
+    sandbox_sweep_every: float = 60.0  # seconds between sweeps of dead `sandboxes` rows
+    last_sandbox_sweep: float | None = None
     cli: list[str] = field(default_factory=lambda: [
         "bash", "/opt/superlite/skills/swarm/scripts/superlite-cli"])
 
@@ -249,10 +255,30 @@ def run_task(task, deps: Deps):
                 status = deps.engine._load(task.id).status
             except Exception:  # noqa: BLE001
                 status = None
+        if box.get("sandbox") is not None:
+            box["sandbox"].clear()
         _record_metrics(task, deps, status, box)
         if not keep:
             shutil.rmtree(run_dir, ignore_errors=True)
             remove_state(run_dir)
+
+
+_PREVIEW_HINT = ("\n\nTo share a running server for testing, run `superlite-cli preview <port> [label]` "
+                 "after it listens on 0.0.0.0.")
+
+
+def _announce(task, deps: Deps, ev: dict, secrets: list[str] = ()) -> None:
+    """Emit a preview event per announce; detection reads the command masked as Capture stores it."""
+    if isinstance(ev, dict) and isinstance(ev.get("target"), str):
+        ev = {**ev, "target": redact(mask(ev["target"], list(secrets)))}
+    found = previews.detect_previews(ev)
+    if not found:
+        return
+    u = urlsplit(getattr(deps.settings, "public_url", "") or "http://localhost")
+    for port, label in found:
+        url = previews.preview_url(task.id, port, previews.preview_domain(deps.settings),
+                                   u.scheme or "http", u.port)
+        deps.engine.add_live_event(task.id, "preview", {"port": port, "label": label, "url": url})
 
 
 def _turn_end(ev: dict) -> str | None:
@@ -263,9 +289,20 @@ def _turn_end(ev: dict) -> str | None:
     return kind if kind in ("done", "error") else None
 
 
+def _accepts_on_name(runner) -> bool:
+    """Whether runner.start takes `on_name` (injected or older runners may not); inspected per call."""
+    try:
+        params = inspect.signature(runner.start).parameters
+    except (TypeError, ValueError):
+        return False
+    return "on_name" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 class _Sandbox:
     def __init__(self, task, deps: Deps, run_dir: str, cache, env: dict[str, str]):
         self.deps, self.run_dir, self.env = deps, run_dir, env
+        self.task_id, self.containers = getattr(task, "id", None), []
         self.mounts = [Mount(cache.path, cache.path, True)]
 
     @property
@@ -279,7 +316,23 @@ class _Sandbox:
                    self.run_dir, mounts=list(self.mounts))
 
     def start(self, command: list[str]):
-        return self.deps.runner.start(self.job(command))
+        """The long-lived agent process: its container is registered so previews can reach it."""
+        job = self.job(command)
+        if _accepts_on_name(self.deps.runner):
+            return self.deps.runner.start(job, on_name=self._named)
+        return self.deps.runner.start(job)
+
+    def _named(self, name: str) -> None:
+        self.containers.append(name)
+        previews.record_sandbox(self.deps.engine.store, self.task_id, name)
+
+    def clear(self) -> None:
+        for name in self.containers:
+            try:
+                previews.clear_sandbox(self.deps.engine.store, self.task_id, name)
+            except Exception:  # noqa: BLE001 - cleanup must not mask the run's outcome
+                pass
+        self.containers.clear()
 
     def sh(self, command: list[str], env: dict[str, str] | None = None) -> None:
         p = self.deps.runner.start(self.job(command, env))
@@ -590,10 +643,13 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
                 who = {**who, **gitops.author_env(nm, em)}
             except Rejected:  # an odd profile name must not fail the run: keep the starter's identity
                 pass
-        sb = _Sandbox(task, deps, run_dir, cache,
-                      {**adapter.env, **gitenv, adapter.key_env_for(key): key})
+        penv = ({"SLCLOUD_PREVIEW_URL": previews.url_template(st).replace("{id}", task.id.removeprefix("t_"))}
+                if getattr(st, "public_url", None) else {})
+        sb = _Sandbox(task, deps, run_dir, cache, {
+            **adapter.env, **gitenv, adapter.key_env_for(key): key, **penv})
         if cred is not None:
             sb.mounts.append(Mount(tokdir, GIT_TOKEN_DIR, True))
+        box["sandbox"] = sb
         if not task.base or task.base.startswith("-") or any(c.isspace() or ord(c) < 32 for c in task.base):
             return _fail(task, deps, "invalid base")  # never let a base act as a git option
         state = {"name": task.name}
@@ -615,7 +671,7 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
                     files.drop_refs(cache, task.id)
                     filestore.clear(eng.store, task.id)
         else:
-            prompt, session = task.prompt, None
+            prompt, session = task.prompt + _PREVIEW_HINT, None
             shutil.rmtree(run_dir, ignore_errors=True)
             remove_state(run_dir)
             os.makedirs(os.path.dirname(run_dir), exist_ok=True)
@@ -680,6 +736,7 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
                     end = _turn_end(ev) or end
                     if _turn_end(ev) is None:
                         cap.feed(ev)
+                        _announce(task, deps, ev, secrets)
                 if end or cancel.is_set():
                     break
         finally:
@@ -693,6 +750,7 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
                 driver.stop()
         proc = getattr(driver, "proc", None)
         r = proc.wait() if proc is not None else None
+        sb.clear()  # the turn's container is gone; the preview is stopped
         if cancel.is_set() or _cancelled(task, deps):
             return _gone(task, deps)
         if r is not None and r.timed_out:
@@ -823,7 +881,35 @@ def _purge(deps: Deps) -> None:
         pass
 
 
+def _start(deps: Deps) -> None:
+    """Worker startup housekeeping; the first dead-sandbox sweep runs on this same loop."""
+    deps.started = True
+
+
+def _sweep_sandboxes(deps: Deps) -> None:
+    """Rows left by a crashed or killed worker would report runs as live. At start and then every
+    `sandbox_sweep_every` seconds, only dead rows are cleared: the container is absent from the runtime
+    or exited (`DockerRunner.live_names`) and the row is older than `previews.SANDBOX_GRACE_S`, so
+    another worker's live or still-launching sandboxes keep theirs. Repeating the sweep catches rows
+    that were inside the grace window, or a runtime that could not be queried, on an earlier pass. A
+    runner that cannot list containers clears nothing."""
+    now = deps.clock()
+    if deps.last_sandbox_sweep is not None and now - deps.last_sandbox_sweep < deps.sandbox_sweep_every:
+        return
+    deps.last_sandbox_sweep = now
+    probe = getattr(deps.runner, "live_names", None)
+    if probe is None:
+        return
+    try:
+        previews.clear_dead_sandboxes(deps.engine.store, probe)
+    except Exception:  # noqa: BLE001 - housekeeping must never stop the worker
+        _log.warning("Unable to clear stale sandbox rows", exc_info=True)
+
+
 def loop_once(deps: Deps) -> bool:
+    if not deps.started:
+        _start(deps)
+    _sweep_sandboxes(deps)
     _purge(deps)
     now = deps.clock()
     if deps.last_cleanup is None or now - deps.last_cleanup >= deps.cleanup_every:

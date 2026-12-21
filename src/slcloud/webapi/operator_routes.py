@@ -264,7 +264,7 @@ async def op_run_nudge(request: Request, wid: str, ref: str):
 @mapped
 async def op_run_get(request: Request, wid: str, ref: str):
     _, _, as_op = _op_run(request, wid)
-    return runviews.view_run(deps_of(request)["store"], as_op, ref)
+    return runviews.view_run(deps_of(request)["store"], as_op, ref, deps_of(request)["settings"])
 
 
 @router.delete("/operator/workspaces/{wid}/runs/{ref:path}")
