@@ -201,10 +201,14 @@ def _connect(env):
     return state, env.c.cookies.get("slc_oauth")
 
 
+def _finish(c, **params):
+    return c.get(BASE + "/github/callback", params={"finish": "1", **params})
+
+
 def test_callback_saves_oauth_redirects(env):
     login(env.c)
     state, verifier = _connect(env)
-    r = env.c.get(BASE + "/github/callback", params={"code": "abc", "state": state})
+    r = _finish(env.c, **{"code": "abc", "state": state})
     assert r.status_code == 302 and r.headers["location"] == DONE
     assert env.creds.saved == [(env.ada, "github", "gho_oauthtoken9999", "ada@example.com", "oauth")]
     assert env.oauth.exchanged == ("abc", verifier, "cid", "csec")
@@ -232,11 +236,11 @@ def test_callback_error_param_sanitised(env):
 def test_callback_bad_state_400(env):
     login(env.c)
     _connect(env)
-    r = env.c.get(BASE + "/github/callback", params={"code": "abc", "state": "forged"})
+    r = _finish(env.c, **{"code": "abc", "state": "forged"})
     assert r.status_code == 400 and env.creds.saved == []
     # state minted for another session is refused
     other = FakeOauth().sign_state("k", "someone-else", "github", 0)
-    assert env.c.get(BASE + "/github/callback", params={"code": "abc", "state": other}).status_code == 400
+    assert _finish(env.c, **{"code": "abc", "state": other}).status_code == 400
     assert env.creds.saved == []
 
 
@@ -244,28 +248,116 @@ def test_callback_missing_verifier_cookie_400(env):
     login(env.c)
     state, _ = _connect(env)
     env.c.cookies.delete("slc_oauth")
-    r = env.c.get(BASE + "/github/callback", params={"code": "abc", "state": state})
+    r = _finish(env.c, **{"code": "abc", "state": state})
     assert r.status_code == 400 and env.creds.saved == []
 
 
 def test_callback_missing_code_400(env):
     login(env.c)
     state, _ = _connect(env)
-    assert env.c.get(BASE + "/github/callback", params={"state": state}).status_code == 400
+    assert _finish(env.c, **{"state": state}).status_code == 400
 
 
 def test_callback_exchange_failure_redirects_without_saving(env):
     login(env.c)
     state, _ = _connect(env)
     env.oauth.fail_exchange = True
-    r = env.c.get(BASE + "/github/callback", params={"code": "abc", "state": state})
+    r = _finish(env.c, **{"code": "abc", "state": state})
     assert r.status_code == 302 and r.headers["location"] == "/settings?tab=git-hosts&error=exchange_failed"
     assert env.creds.saved == []
 
 
-def test_callback_needs_session(env):
-    r = env.c.get(BASE + "/github/callback", params={"code": "abc", "state": "S"})
+def test_callback_finish_needs_session(env):
+    r = _finish(env.c, code="abc", state="S")
     assert r.status_code == 401 and env.creds.saved == []
+    assert "slc_oauth=" in r.headers["set-cookie"] and "max-age=0" in r.headers["set-cookie"].lower()
+
+
+def test_callback_landing_needs_no_session(env):
+    """The cross-site return from github.com carries no Strict session cookie: leg one is a 200 landing."""
+    nasty = '"><script>alert(1)</script>'
+    r = env.c.get(BASE + "/github/callback", params={"code": "c&d" + nasty, "state": "s" + nasty})
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/html")
+    assert r.headers["cache-control"] == "no-store" and r.headers["referrer-policy"] == "no-referrer"
+    assert "default-src 'none'" in r.headers["content-security-policy"]
+    assert "<script>" not in r.text and nasty not in r.text
+    assert 'http-equiv="refresh"' in r.text
+    from html import unescape
+    from urllib.parse import parse_qs, urlparse
+    target = unescape(r.text.split('url=', 1)[1].split('"', 1)[0])
+    u = urlparse(target)
+    assert not u.scheme and not u.netloc and u.path == BASE + "/github/callback"
+    assert parse_qs(u.query) == {"finish": ["1"], "code": ["c&d" + nasty], "state": ["s" + nasty]}
+    assert env.creds.saved == [] and not env.oauth.checked
+
+
+def test_callback_landing_missing_params_400(env):
+    assert env.c.get(BASE + "/github/callback", params={"state": "s"}).status_code == 400
+    assert env.c.get(BASE + "/github/callback", params={"code": "c"}).status_code == 400
+
+
+def test_callback_finish_under_other_session_400(env):
+    """A flow started by ada and finished after switching to bob is refused; nothing is saved."""
+    login(env.c)
+    state, _ = _connect(env)
+    login(env.c, "bob")
+    r = _finish(env.c, code="abc", state=state)
+    assert r.status_code == 400 and env.creds.saved == []
+    assert "max-age=0" in r.headers["set-cookie"].lower()
+
+
+def test_empty_sid_rejected(env, monkeypatch):
+    from slcloud import webauth
+    login(env.c)
+    state, _ = _connect(env)
+    monkeypatch.setattr(webauth, "request_sid", lambda *a, **k: (None, False))
+    assert env.c.get(BASE + "/github/connect").status_code == 401
+    assert _finish(env.c, code="abc", state=state).status_code == 400
+    assert env.creds.saved == []
+
+
+@pytest.fixture
+def https_env(tmp_path, monkeypatch):
+    fake = FakeOauth()
+    monkeypatch.setitem(sys.modules, "slcloud.oauth", fake)
+    store, s = build(tmp_path)
+    object.__setattr__(s, "public_url", "https://testserver")
+    creds = FakeCreds()
+    app = FastAPI()
+    app.include_router(webapi.make_router({"store": store, "settings": s, "gitcreds": creds, "http": object()}))
+    ws = auth.create_workspace(store, "acme")
+    ada = members.create_member(store, ws, "ada", "ada@example.com", "admin")
+    bob = members.create_member(store, ws, "bob", "bob@example.com", "member")
+    for m in (ada, bob):
+        store.exec("UPDATE members SET password=? WHERE id=?", (accounts.hash_password(PW), m))
+    with TestClient(app, base_url="https://testserver", follow_redirects=False) as c:
+        yield types.SimpleNamespace(c=c, creds=creds, oauth=fake, ada=ada, bob=bob)
+
+
+def _login_https(c, handle="ada"):
+    r = c.post("/web/api/signin", json={"handle": handle, "password": PW}, headers={"Origin": "https://testserver"})
+    assert r.status_code == 200
+
+
+def test_https_state_binds_host_sid(https_env):
+    e = https_env
+    _login_https(e.c)
+    sid = e.c.cookies.get("__Host-sid")
+    assert sid and e.c.cookies.get("sid") is None
+    state, verifier = _connect(e)
+    assert state == f"S.{sid}.github"  # bound to the real session, not ""
+    r = _finish(e.c, code="abc", state=state)
+    assert r.status_code == 302 and r.headers["location"] == DONE
+    assert e.creds.saved == [(e.ada, "github", "gho_oauthtoken9999", "ada@example.com", "oauth")]
+
+
+def test_https_finish_under_other_session_400(https_env):
+    e = https_env
+    _login_https(e.c)
+    state, _ = _connect(e)
+    _login_https(e.c, "bob")
+    assert _finish(e.c, code="abc", state=state).status_code == 400
+    assert e.creds.saved == []
 
 
 def test_real_oauth_seam(tmp_path, monkeypatch):
@@ -291,9 +383,17 @@ def test_real_oauth_seam(tmp_path, monkeypatch):
         q = parse_qs(urlparse(r.headers["location"]).query)
         assert q["code_challenge_method"] == ["S256"]
         state = q["state"][0]
-        bad = c.get(BASE + "/github/callback", params={"state": state + "x", "code": "c"})
+        verifier = c.cookies.get("slc_oauth")
+        sid = c.cookies.get("sid")
+        c.cookies.delete("sid")
+        land = c.get(BASE + "/github/callback", params={"state": state, "code": "c"})
+        assert land.status_code == 200 and not calls and not creds.saved
+        c.cookies.set("sid", sid)
+        bad = _finish(c, **{"state": state + "x", "code": "c"})
         assert bad.status_code == 400 and not calls
-        ok = c.get(BASE + "/github/callback", params={"state": state, "code": "c"})
+        assert c.cookies.get("slc_oauth") is None  # a refused finish drops the one-shot verifier
+        c.cookies.set("slc_oauth", verifier, path="/web/api/git-hosts")
+        ok = _finish(c, **{"state": state, "code": "c"})
         assert ok.headers["location"] == DONE
         assert creds.saved[0][2] == "gho_realseam9999" and creds.saved[0][4] == "oauth"
         assert oauth.check_state  # real module in use

@@ -74,7 +74,7 @@ These use a cookie session, not a Bearer token. A POST is refused unless its `Or
 | `POST /members/{member_id}/lock` | Admin | Same workspace only; runs stay. |
 | `GET /web/api/git-hosts`, `PUT` and `DELETE /web/api/git-hosts/{host}` | Signed-in member | The same calls for the Git hosts tab in settings. `PUT` takes `token` and, for `bitbucket`, `email`. `GET` lists every supported host as `{host, connected, oauth}` plus `login`, `last4` and `source` when connected, and `oauth` is true only for GitHub when the OAuth App is configured, so Bitbucket always shows `oauth: false`. |
 | `GET /web/api/git-hosts/github/connect` | Signed-in member | Starts the GitHub OAuth sign-in. |
-| `GET /web/api/git-hosts/github/callback` | Signed-in member | GitHub returns here with `code` and `state`; the token is stored and you go back to settings. |
+| `GET /web/api/git-hosts/github/callback` | None, then signed-in member | GitHub returns here with `code` and `state`. The session cookie is `SameSite=Strict`, so this first visit needs no session: it returns a small no-store page that reloads the same path with `finish=1` from this origin. That second visit needs the session, checks that `state` belongs to it, stores the token and sends you back to settings. |
 | `GET /web/api/git-hosts/bitbucket/connect` and `.../bitbucket/callback` | Signed-in member | 404. Bitbucket has no OAuth; paste an API token and your Atlassian email instead. |
 | `POST /invites` | Admin | Form field `member`; same workspace only. |
 
