@@ -509,3 +509,27 @@ def test_background_request_is_retried_after_a_failed_write():
     assert controls(proc) == []
     d.tick()
     assert len(controls(proc)) == 1
+
+
+def test_rolled_back_request_drops_a_hold_added_during_the_write():
+    """review: Copilot - claude reported the call backgrounded while our write was in flight, then
+    the write failed: the nudge never moved it, so no hold."""
+    class Racy(FakeProc):
+        driver = None
+
+        def write(self, text):
+            if "control_request" in text:
+                feed(self.driver, {"type": "system", "subtype": "task_updated", "task_id": "b1",
+                                   "patch": {"is_backgrounded": True}})
+                raise BrokenPipeError
+            super().write(text)
+
+    proc, clock = Racy(), Clock()
+    d = get_driver("claude", lambda argv: proc)
+    proc.driver, d._clock = d, clock
+    d.start("go")
+    feed(d, tool_use())
+    feed(d, task_started())
+    clock.t += 60
+    assert d.nudge("hi") == "queued"
+    assert feed(d, result()) == DONE

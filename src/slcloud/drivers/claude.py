@@ -148,8 +148,11 @@ class ClaudeDriver(Driver):
                 except BaseException:
                     with self._lock:  # not sent: a later tick asks again
                         for r, _ in lines[i:]:
-                            self._asked.pop(r, None)
+                            tool_id = self._asked.pop(r, None)
                             self._moved.pop(r, None)
+                            task = self._task_of.get(tool_id)
+                            self._held.discard(task)  # a hold claude's update added meanwhile
+                            self._owed.discard(task)
                     raise
 
     def _track(self, e: dict) -> None:
