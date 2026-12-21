@@ -4,6 +4,8 @@
 
 Today a cloud run can only use the worker's single, host-wide git login. The agent in the sandbox has no git identity (its commit failed), no host login and no `gh`. Runs hand back by pushing `superlite/sessions/<slug>` and never open a PR. Each run should act as the member who started it: commits, pushes and the PR show that member's name, using the member's own host credential, stored encrypted.
 
+**Scope (2026-12-21, after the prototype try-out):** this change ships **GitHub (github.com) only**. Bitbucket and GitLab follow in a later change through the same host registry. The prototype already proved their API shapes, including Basic `email:token` auth for Bitbucket API tokens. Until then, repos on those hosts get the fallback (Done 5). Items below that name Bitbucket or GitLab apply to that later change.
+
 ## Goals
 
 - Store one git host credential per member per host (github.com, bitbucket.org, gitlab.com), sealed with the existing vault.
@@ -36,7 +38,7 @@ Today a cloud run can only use the worker's single, host-wide git login. The age
 3. In a run started by a connected member, `git commit` in the sandbox succeeds with author `<host name or handle> <member email>`. `git push` to the real host and `gh pr list` / `glab mr list` work.
 4. A run that ends done on a connected host pushes `superlite/sessions/<slug>` as the member and opens a PR/MR to the base branch. If one already exists for the branch, it is reused. A `pr` event with the URL appears on the feed, and the task row shows the PR link.
 5. A run on a host the member has not connected, or on an unsupported host, behaves as today, plus a notice: `No <Host> credential for <handle>: pushed with worker credentials, no PR opened. Connect it in Settings → Git hosts.`
-6. Expiring OAuth tokens (GitLab, Bitbucket) are refreshed before a run starts and before the PR is opened. A refresh failure triggers the fallback (5) with the reason.
+6. Expiring OAuth tokens (GitLab, Bitbucket) are refreshed before a run starts and before the PR is opened. A refresh failure triggers the fallback (5) with the reason. *(Later change: GitHub OAuth App tokens do not expire. In this change, a revoked or rejected GitHub token triggers the fallback (5) with the reason.)*
 7. A token printed by the agent, or present in a git error, shows as `***last4` in events and logs. Tests assert the raw value never appears in events, `result`, logs or API output.
 
 ## Decided

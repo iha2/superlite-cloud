@@ -103,6 +103,8 @@ Cloud members (and admins) run agents against GitHub, Bitbucket and GitLab repos
 - Ruling: OAuth `state` is HMAC'd with the vault key and bound to the session id, expires after 10 min, and uses PKCE (S256) where the host supports it. The callback lives under `/web/api` (no middleware change). Each deployment registers its own OAuth apps with callback `${SLCLOUD_URL}/web/api/git-hosts/<host>/callback`. Localhost http is accepted by all three hosts.
 - Ruling: deleting a member deletes their git credentials. A locked member's runs don't start anyway.
 - Decided: run only the affected tests at finish (from project memory: avoid full suites for now).
+- Decided (2026-12-21, after the try-out): **integrate GitHub only.** The Settings tab lists GitHub. Bitbucket and GitLab follow later through the same host registry. This drops `glab`, GitLab/Bitbucket OAuth and token refresh from this build: GitHub OAuth App tokens don't expire, and a revoked token gets the fallback. Proven in the try-out: a real `gh auth token` validated as `iha2` with no token leak. The real Bitbucket rejection path also worked.
+- Prototype learned: Bitbucket REST needs Basic `email:token`, so `RunCred` carries an `email` (kept for later). The list endpoints return a bare list, like `/api/keys`. The commit name is the host profile name (e.g. "Iheatu Wogu").
 
 ## Prototype scope (L1)
 
@@ -113,6 +115,8 @@ Cloud members (and admins) run agents against GitHub, Bitbucket and GitLab repos
 **Stub:** real hosts, Docker, the worker loop, the Next proxy. A small FastAPI app serves the endpoints and a static page, so the screen can be tried at `localhost:8799`.
 
 ## Integration outline
+
+GitHub only. The machine plan is `docs/plans/2026-12-21-git-host-credentials.md`.
 
 1. `git_credentials` migration + `githosts.py` store/validate/refresh. Tests: `test_githosts.py`, `test_migrate.py`.
 2. Bearer routes in `setup.py` + `slcloud git-token`. Tests: `test_setup.py`, `test_cli.py`, `test_cli_security.py`.
