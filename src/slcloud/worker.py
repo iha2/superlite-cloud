@@ -548,8 +548,16 @@ def _pump_nudges(task, deps: Deps, driver, stop: threading.Event, secrets: list[
             except Exception:  # noqa: BLE001 - bookkeeping must not break the turn
                 pass
 
+    def notice(text: str) -> None:
+        try:
+            eng.add_live_event(task.id, "notice", {"text": text})
+        except Exception:  # noqa: BLE001 - bookkeeping must not break the turn
+            pass
+
     if hasattr(driver, "on_resume"):
         driver.on_resume = resumed
+    if hasattr(driver, "on_notice"):
+        driver.on_notice = notice
     while not stop.is_set():
         try:
             if _cancelled(task, deps):
@@ -563,15 +571,22 @@ def _pump_nudges(task, deps: Deps, driver, stop: threading.Event, secrets: list[
                 with lock:
                     if n["id"] in handed:
                         continue  # queued in the driver or already delivered: stale snapshot
-                    try:
-                        res = driver.nudge(n["text"])
-                    except Exception:  # noqa: BLE001 - a broken driver means watch-only
-                        res = "unsupported"
-                    if res in ("queued", "delivered"):
-                        handed.add(n["id"])
-                    if res == "queued":
-                        accepted.append(n)
-                        continue
+                    # Registered before the hand-over, so resumed() finds it however soon the agent
+                    # reads it; the lock is not held during driver.nudge(), which may block on a full
+                    # stdin pipe while the output reader (which calls resumed()) must keep draining.
+                    handed.add(n["id"])
+                    accepted.append(n)
+                try:
+                    res = driver.nudge(n["text"])
+                except Exception:  # noqa: BLE001 - a broken driver means watch-only
+                    res = "unsupported"
+                if res == "queued":
+                    continue
+                with lock:
+                    if n in accepted:
+                        accepted.remove(n)
+                    if res != "delivered":
+                        handed.discard(n["id"])
                 if res == "delivered":
                     eng.mark_nudge(n["id"], "delivered")
                     eng.add_live_event(task.id, "nudge",
@@ -581,6 +596,8 @@ def _pump_nudges(task, deps: Deps, driver, stop: threading.Event, secrets: list[
                     off = True
                     eng.mark_nudge(n["id"], "unsupported")
                     eng.add_live_event(task.id, "notice", {"text": "nudges are off"})
+            if hasattr(driver, "tick"):
+                driver.tick()  # a nudge still unread may now move a long tool call to the background
         except Exception:  # noqa: BLE001 - polling must never kill the run
             pass
         stop.wait(deps.poll)
@@ -699,6 +716,8 @@ def _run_task(task, deps: Deps, run_dir: str, box: dict | None = None):
         if session:
             driver.resume_cost = _resume_cost(deps, task)
         driver.orchestrator = getattr(task, "orchestrator", None) or "ai"
+        if hasattr(driver, "background_after"):
+            driver.background_after = _num(getattr(st, "nudge_background_seconds", 30))
         try:
             driver.start(prompt)
         except BaseException:

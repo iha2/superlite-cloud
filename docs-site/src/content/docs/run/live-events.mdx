@@ -76,7 +76,7 @@ Behind the pane the full order is: `status queued`, `status running`, steps, `re
 
 ## Good to know
 
-- **Nudges.** A nudge is `queued`, then `delivered` (a `nudge` event appears) or `unsupported`. If the agent cannot take nudges, a `notice` says `nudges are off`.
+- **Nudges.** A nudge is `queued`, then `delivered` (a `nudge` event appears) or `unsupported`. For Claude runs, `delivered` means the agent has read it, not just that it was sent; a nudge the agent never read stays `queued`. If a long Bash call or subagent is running, the worker moves it to the background so the agent reads the nudge at once (see `SLCLOUD_NUDGE_BACKGROUND_SECONDS`); a `notice` says so, for example `a nudge moved a 4 min Bash call to the background`. The call keeps running, and the run does not end until it finishes. If the agent cannot take nudges, a `notice` says `nudges are off`.
 - **Ended runs.** Nudging a `done` or `failed` run reopens it (status `queued`, then a `reopened` event). A `cancelled` run refuses: `<name> was cancelled; cancelled runs are final`. Empty text is `text required`.
 - **After a reopen.** The stream closed at the earlier terminal status, so reconnect with `Last-Event-ID` (or `after`) to get the reopened events.
 - **Nothing after cancel.** Once a run is `cancelled`, no event is added.

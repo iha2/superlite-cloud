@@ -105,10 +105,11 @@ def test_unknown_agent():
         get_driver("x", lambda a: FakeProc())
 
 
-def test_nudge_delivered_and_after_stop():
+def test_nudge_queued_and_after_stop():
+    """Queued until claude echoes it back (see test_drivers_nudge_background.py), then delivered."""
     d, proc, _ = make()
     d.start("go")
-    assert d.nudge("use v2") == "delivered"
+    assert d.nudge("use v2") == "queued"
     assert proc.written[-1] == '{"type":"user","message":{"role":"user","content":"use v2"}}\n'
     n = len(proc.written)
     d.stop()
