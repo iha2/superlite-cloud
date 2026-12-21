@@ -197,7 +197,12 @@ HOP = frozenset({"connection", "keep-alive", "proxy-authenticate", "proxy-author
 DROP_IN = HOP | {"host", "forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip"}
 # Clear-Site-Data "cookies" clears cookies for the whole registrable domain, the app's __Host-sid
 # included, so an untrusted dev server must never send it through the preview.
-OUT_DROP = frozenset({"clear-site-data"})
+# Upstream caching headers are replaced: a reused response skips the session/ACL gate, so it must never sit in
+# a shared cache (another viewer) nor be reused by the browser without revalidating (after sign-out).
+CACHE_DROP = frozenset({"cache-control", "expires", "pragma"})
+OUT_DROP = frozenset({"clear-site-data"}) | CACHE_DROP
+# private: no shared cache keeps it; no-cache: every reuse revalidates through the gate (ETag/304 still work).
+PROXY_CACHE = (b"cache-control", b"private, no-cache")
 
 
 def _named_in_connection(headers) -> set[str]:
@@ -444,6 +449,7 @@ def make_preview_app(domain: str, key: bytes, public_url: str,
                         if n in ("location", "content-location"):
                             v = _rewrite_location(v, upstream, port, origin)
                         out.append((k, v))
+                    out.append(PROXY_CACHE)
                     await send({"type": "http.response.start", "status": resp.status_code, "headers": out})
                     started = True
                     async for chunk in resp.aiter_raw():

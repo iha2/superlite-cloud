@@ -41,6 +41,13 @@ def _s(b: dict, key: str) -> str:
 
 
 def _with_cookie(request: Request, sid: str) -> JSONResponse:
+    # A successful sign-in replaces the browser's session: the one it carried is revoked, so a preview opened
+    # under that account (bound to it, previews.session_ref) does not stay authorized after an account switch.
+    store = deps_of(request)["store"]
+    for name in {cookie_name(deps_of(request)["settings"].public_url), COOKIE}:
+        old = request.cookies.get(name)
+        if old and old != sid:
+            accounts.sign_out(store, old)
     resp = JSONResponse({}, headers={"Cache-Control": "no-store"})
     url = deps_of(request)["settings"].public_url
     secure = url.lower().startswith("https://")

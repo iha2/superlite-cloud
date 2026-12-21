@@ -70,8 +70,13 @@ async def clear(request):
     return r
 
 
+async def cached(request):
+    return Response("x", headers={"Cache-Control": "public, max-age=3600", "Expires": "Thu, 01 Jan 2099 00:00:00 GMT",
+                                  "Pragma": "public", "ETag": '"v1"', "Last-Modified": "Mon, 01 Jan 2024 00:00:00 GMT"})
+
+
 UPSTREAM = Starlette(routes=[Route("/", echo), Route("/p", echo), Route("/setc", setc), Route("/big", big),
-                             Route("/clear", clear)])
+                             Route("/clear", clear), Route("/cached", cached)])
 
 
 def build(*, resolve=None, announced=None, can_view=None, upstream=UPSTREAM, run_ref=None, public=PUBLIC,
@@ -197,6 +202,16 @@ def test_set_cookie_domain_dropped():
 def test_clear_site_data_dropped():
     r = get(build(), "/clear")
     assert r.status_code == 200 and "clear-site-data" not in r.headers
+
+
+def test_upstream_caching_replaced_by_private_no_cache():
+    # A reused response skips the session/ACL gate: a shared cache must never keep it, the browser must revalidate.
+    r = get(build(), "/cached")
+    assert r.status_code == 200
+    assert r.headers.get_list("cache-control") == ["private, no-cache"]
+    assert "expires" not in r.headers and "pragma" not in r.headers
+    assert r.headers["etag"] == '"v1"' and r.headers["last-modified"] == "Mon, 01 Jan 2024 00:00:00 GMT"
+    assert get(build(), "/").headers.get_list("cache-control") == ["private, no-cache"]
 
 
 def test_streams_body():

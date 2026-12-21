@@ -249,6 +249,20 @@ def test_signout_ends_preview_access_and_open_websockets(env, monkeypatch):
     assert r.status_code == 302 and "/web/api/preview-auth" in r.headers["location"]
 
 
+def test_signing_in_as_another_account_ends_the_old_preview_access(env):
+    previews.record_sandbox(env.store, env.task.id, "slcloud-up")
+    b = signed_in(env)
+    assert b.get(f"{env.prev}/").status_code == 200
+    pat = env.store.query("SELECT id FROM members WHERE handle='pat'")[0]["id"]
+    env.store.exec("UPDATE members SET password=? WHERE id=?", (accounts.hash_password("pat password 123"), pat))
+    r = b.c.post(f"http://127.0.0.1:{env.port}/web/api/signin", json={"handle": "pat", "password": "pat password 123"},
+                 headers={"host": f"localhost:{env.port}", "origin": env.main, "cookie": "sid=sid-chris"})
+    assert r.status_code == 200
+    assert not env.store.query("SELECT 1 FROM web_sessions WHERE sid_hash=?", (accounts._sha("sid-chris"),))
+    r = b.get(f"{env.prev}/", follow=False)  # chris's slc_preview cookie, now without its session
+    assert r.status_code == 302 and "/web/api/preview-auth" in r.headers["location"]
+
+
 def test_stopped_after_row_cleared(env):
     previews.record_sandbox(env.store, env.task.id, "slcloud-up")
     b = signed_in(env)

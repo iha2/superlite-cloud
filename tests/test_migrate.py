@@ -101,3 +101,21 @@ def test_events_preview_index_on_upgrade(tmp_path):
     st._db.execute("DROP INDEX events_preview")
     assert migrate.apply(st, str(tmp_path), "0.2.0") == ["tables"]
     assert "events_preview" in _plan(st)
+
+
+def _session_plan(st):
+    # the exact query text of previews.session_live
+    return " ".join(r["detail"] for r in st.query(
+        "EXPLAIN QUERY PLAN SELECT sid_hash FROM web_sessions WHERE member=? AND expires>=?", ("m_1", 0.0)))
+
+
+def test_web_sessions_member_index_fresh(tmp_path):
+    st = Store(str(tmp_path / "s.db"))
+    assert "USING INDEX web_sessions_member" in _session_plan(st) and "SCAN" not in _session_plan(st)
+
+
+def test_web_sessions_member_index_on_upgrade(tmp_path):
+    st = bare(tmp_path)  # an older DB: web_sessions, no index
+    assert "SCAN web_sessions" in _session_plan(st)
+    migrate.apply(st, str(tmp_path), "0.2.0")
+    assert "USING INDEX web_sessions_member" in _session_plan(st)
