@@ -90,12 +90,12 @@ def build(*, resolve=None, announced=None, can_view=None, upstream=UPSTREAM, run
         client=client, run_ref=run_ref, session_ok=session_ok)
 
 
-def get(app, path="/", host=HOST, cookies="auto", headers=None):
+def get(app, path="/", host=HOST, cookies="auto", headers=None, name="slc_preview"):
     h = {"host": host, **(headers or {})}
     if cookies == "auto":
         cookies = cookie()
     if cookies:
-        h["cookie"] = h.get("cookie", "") + f"slc_preview={cookies}"
+        h["cookie"] = h.get("cookie", "") + f"{name}={cookies}"
 
     async def go():
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://x") as c:
@@ -246,12 +246,12 @@ def test_streams_body():
     assert r.status_code == 200 and len(r.content) == 32 * 65536
 
 
-def _ws(app, host=HOST, ck="auto"):
+def _ws(app, host=HOST, ck="auto", name="slc_preview"):
     h = {"host": host}
     if ck == "auto":
         ck = cookie()
     if ck:
-        h["cookie"] = f"slc_preview={ck}"
+        h["cookie"] = f"{name}={ck}"
     return TestClient(app, base_url="http://x").websocket_connect("/ws?x=1", headers=h)
 
 
@@ -290,11 +290,11 @@ def test_ws_relays_to_real_upstream():
 
 def test_forwarded_proto_from_https_public_url():
     SEEN.clear()
-    assert get(build(public="https://app.example.com")).status_code == 200
+    assert get(build(public="https://app.example.com"), name="__Host-slc_preview").status_code == 200
     assert SEEN["headers"]["x-forwarded-proto"] == "https"
     with Upstream(echo) as up:
         app = build(resolve=lambda t, p: f"127.0.0.1:{up.port}", public="https://app.example.com")
-        with _ws(app) as s:
+        with _ws(app, name="__Host-slc_preview") as s:
             s.send_text("hi")
             assert s.receive_text() == "hi"
         assert up.seen["headers"]["x-forwarded-proto"] == "https"
@@ -688,7 +688,7 @@ def test_local_redirect_rewritten(loc):
 
 
 def test_local_redirect_uses_public_scheme():
-    r = get(_loc_app("http://localhost:3000/x", public="https://app.example.com"), "/r")
+    r = get(_loc_app("http://localhost:3000/x", public="https://app.example.com"), "/r", name="__Host-slc_preview")
     assert r.headers["location"] == f"https://{HOST}/x"
 
 
@@ -1031,3 +1031,62 @@ def test_ws_signout_mid_connection_closes(monkeypatch):
 
 def test_ws_handshake_after_signout_refused():
     assert _close_code(build(session_ok=lambda m, s: False)) == 4401
+
+
+# --- __Host- prefix on https -------------------------------------------------
+
+HTTPS_PUBLIC = "https://app.example.com"
+
+
+def test_callback_sets_host_prefixed_cookie_on_https():
+    for cb in (_cb(public=HTTPS_PUBLIC), _cb(scheme="https")):
+        sc = cb.get("/__slcloud/auth", params={"t": _handoff()}).headers["set-cookie"]
+        assert sc.startswith("__Host-slc_preview=")
+        assert "Secure" in sc and "Path=/" in sc and "Domain" not in sc
+
+
+def test_unprefixed_cookie_ignored_on_https():
+    # Preview JS can plant a parent-domain `slc_preview`; on https only `__Host-slc_preview` is read.
+    r = get(build(public=HTTPS_PUBLIC), cookies=None, headers={"cookie": f"slc_preview={cookie()}"})
+    assert r.status_code == 302 and "/web/api/preview-auth?" in r.headers["location"]
+    h = {"host": HOST, "cookie": f"slc_preview={cookie()}"}
+    with pytest.raises(WebSocketDisconnect) as e:
+        with TestClient(build(public=HTTPS_PUBLIC), base_url="http://x").websocket_connect("/ws", headers=h) as s:
+            s.receive_text()
+    assert e.value.code == 4401
+
+
+def test_host_prefixed_cookie_works_on_https_and_both_names_stripped():
+    SEEN.clear()
+    ck = f"__Host-slc_preview={cookie()}; slc_preview=planted; __HOST-slc_preview=x; a=1"
+    r = get(build(public=HTTPS_PUBLIC), "/p", cookies=None, headers={"cookie": ck})
+    assert r.status_code == 200
+    assert SEEN["headers"]["cookie"] == "a=1"
+    with Upstream(echo) as up:
+        app = build(resolve=lambda t, p: f"127.0.0.1:{up.port}", public=HTTPS_PUBLIC)
+        with TestClient(app, base_url="http://x").websocket_connect("/ws", headers={"host": HOST, "cookie": ck}) as s:
+            s.send_text("hi")
+            assert s.receive_text() == "hi"
+        assert "slc_preview" not in str(up.seen["headers"]) and "a=1" in up.seen["headers"]["cookie"]
+
+
+def test_host_prefixed_cookie_not_read_on_http():
+    r = get(build(), cookies=None, headers={"cookie": f"__Host-slc_preview={cookie()}"})
+    assert r.status_code == 302
+    SEEN.clear()
+    assert get(build(), "/p", headers={"cookie": "__Host-slc_preview=x; a=1; "}).status_code == 200
+    assert SEEN["headers"]["cookie"] == "a=1"
+
+
+async def setc_host(request):
+    r = Response("x")
+    r.raw_headers.append((b"set-cookie", b"__Host-slc_preview=evil; Path=/; Secure"))
+    r.raw_headers.append((b"set-cookie", b"__HOST-SLC_PREVIEW=evil; Path=/; Secure"))
+    r.raw_headers.append((b"set-cookie", b"b=2; Path=/"))
+    return r
+
+
+def test_upstream_set_cookie_of_either_name_dropped():
+    up = Starlette(routes=[Route("/", setc_host)])
+    assert get(build(upstream=up, public=HTTPS_PUBLIC), cookies=None,
+               headers={"cookie": f"__Host-slc_preview={cookie()}"}).headers.get_list("set-cookie") == ["b=2; Path=/"]

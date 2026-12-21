@@ -1,7 +1,7 @@
 """Run previews: the Host-routed HTTP and websocket proxy, the preview-host auth callback and the
 store-backed resolvers.
 
-Every request is gated: a valid `slc_preview` cookie for this host and run, the web session it was
+Every request is gated: a valid preview cookie (`__Host-slc_preview` on https) for this host and run, the web session it was
 minted from still live, current view access on the run, an announced port and a live sandbox. The cookie
 never reaches the upstream.
 """
@@ -58,8 +58,10 @@ def callback_app(domain: str, key: bytes, public_url: str = "") -> ASGIApp:
         value = sign(key, {"p": "cookie", "h": host, "m": data["m"], "t": data["t"], "s": data["s"]},
                      COOKIE_TTL, _now())
         resp = RedirectResponse(safe_to(request.query_params.get("to")), 302)
-        secure = https or request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
-        resp.set_cookie("slc_preview", value, max_age=COOKIE_TTL, path="/", httponly=True,
+        # The name follows the same test as _proto, which the proxy uses to pick the name it reads.
+        on_https = https or request.url.scheme == "https"
+        secure = on_https or request.headers.get("x-forwarded-proto") == "https"
+        resp.set_cookie(preview_cookie_name(on_https), value, max_age=COOKIE_TTL, path="/", httponly=True,
                         samesite="lax", secure=secure)
         return resp
 
@@ -76,7 +78,7 @@ def callback_app(domain: str, key: bytes, public_url: str = "") -> ASGIApp:
 
 # --- websocket relay -----------------------------------------------------
 
-_WS_COOKIE = re.compile(r"^\s*slc_preview=")
+_WS_COOKIE = re.compile(r"^\s*(__host-)?slc_preview\s*=", re.I)
 _WS_SKIP = {
     "host", "cookie", "connection", "upgrade", "origin", "sec-websocket-key",
     "sec-websocket-version", "sec-websocket-protocol", "sec-websocket-extensions",
@@ -191,6 +193,18 @@ async def relay_ws(scope: Scope, receive: Receive, send: Send, upstream: str,
 # --- http proxy ----------------------------------------------------------
 
 COOKIE = "slc_preview"
+HOST_COOKIE = "__Host-" + COOKIE
+COOKIES = frozenset({COOKIE, HOST_COOKIE.lower()})  # compared lowercased: never forward or let upstream set either
+
+
+def preview_cookie_name(https: bool) -> str:
+    """`__Host-slc_preview` on https, plain `slc_preview` on http.
+
+    Why: a sibling preview's JS can set a parent-domain `slc_preview` holding the attacker's own valid
+    token for a shared preview host, which would authorize the victim as the attacker. A browser only
+    accepts a `__Host-` cookie from a Secure response with Path=/ and no Domain, so nothing else can plant
+    it. The prefix needs Secure, so plain http keeps the unprefixed name (local only)."""
+    return HOST_COOKIE if https else COOKIE
 AUTH_PATH = "/__slcloud/auth"
 HOP = frozenset({"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te",
                  "trailer", "trailers", "transfer-encoding", "upgrade", "proxy-connection"})
@@ -220,21 +234,21 @@ def _hdr(scope: Scope, name: bytes) -> str:
     return ""
 
 
-def _cookie_values(scope: Scope) -> list[str]:
-    """Every `slc_preview` value, in order. Preview JS can set one for the parent domain, which the
-    browser sends alongside (often before) the host-only one, so the caller tries each."""
+def _cookie_values(scope: Scope, name_: str = COOKIE) -> list[str]:
+    """Every value of the cookie `name_`, in order. On http, preview JS can set one for the parent
+    domain, which the browser sends alongside (often before) the host-only one, so the caller tries each."""
     out = []
     for k, v in scope["headers"]:
         if k.lower() == b"cookie":
             for part in v.decode("latin-1").split(";"):
                 name, _, val = part.strip().partition("=")
-                if name == COOKIE and val:
+                if name == name_ and val:
                     out.append(val)
     return out
 
 
 def _strip_cookie(value: bytes) -> bytes:
-    parts = [p for p in value.decode("latin-1").split(";") if p.strip().partition("=")[0].strip() != COOKIE]
+    parts = [p for p in value.decode("latin-1").split(";") if p.strip().partition("=")[0].strip().lower() not in COOKIES]
     return ";".join(parts).strip().encode("latin-1")
 
 
@@ -242,7 +256,7 @@ def _set_cookie_ok(value: bytes) -> bool:
     attrs = [a.strip().lower() for a in value.decode("latin-1").split(";")]
     if any(a.partition("=")[0].strip() == "domain" for a in attrs[1:]):
         return False  # cookie tossing onto the parent domain
-    return attrs[0].partition("=")[0].strip() != COOKIE
+    return attrs[0].partition("=")[0].strip() not in COOKIES
 
 
 class _NoCookies(http.cookiejar.CookieJar):
@@ -341,7 +355,8 @@ def make_preview_app(domain: str, key: bytes, public_url: str,
                 return await deny(scope, send, 404, 4404)
             return await callback(scope, receive, send)
 
-        toks = _cookie_values(scope)[:8]
+        # On https only the __Host- name is read: an unprefixed one may be planted by a sibling preview.
+        toks = _cookie_values(scope, preview_cookie_name(_proto(scope, public) == "https"))[:8]
 
         def cookie_claims() -> dict | None:
             # The first value that verifies for this host wins; a shadowing parent-domain cookie is skipped.

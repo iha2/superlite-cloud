@@ -11,7 +11,7 @@ Some agents start something viewable in their sandbox, such as a dev server or t
 - **Agent command:** `superlite-cli preview <port> [label]` prints the preview URL. The worker sees the command in the agent's tool stream and adds a `preview` event `{port, label, url}`.
 - **URL:** `https://<id>-<port>.preview.<SLCLOUD_DOMAIN>` (locally `http://<id>-<port>.preview.localhost:8787`), where `<id>` is the task id's 12 hex characters.
 - **Server:** Host-based routing in `_Front`. Preview hosts go to a new HTTP and websocket reverse proxy that dials `<run container>:<port>` on the `slcloud-sandbox` network.
-  - Auth is a handoff through the main host that sets a host-only `slc_preview` cookie.
+  - Auth is a handoff through the main host that sets a host-only preview cookie (`__Host-slc_preview` on https, `slc_preview` on http).
   - With no live sandbox, the proxy serves a "Preview stopped" page (503). An unannounced port or a run the user cannot see gets 404.
 - **Bearer and web APIs:** run JSON gains `previews: [{port, label, url, live}]`.
 - **Web run page:** a preview list in the run header and a feed line for `preview` events, built from Astryx components.
@@ -47,7 +47,7 @@ Some agents start something viewable in their sandbox, such as a dev server or t
 | Settings | src/slcloud/config.py | `preview_domain`, `sandbox_network`, `sandbox_subnet` |
 | Front router | src/slcloud/app.py `_Front` (:58-74), `build()` | Host check first: preview host → preview app; client IP in the sandbox subnet → 403 for every scope |
 | Proxy | new src/slcloud/preview.py (template: webproxy.py `make_proxy`) | HTTP streaming plus websocket relay; upstream Host `localhost:<port>`; set-cookie passes through minus `Domain=`; no DENY header |
-| Auth handoff | new route on the main host (webapi), src/slcloud/webauth.py `session_principal`, runs.py `get_run(need="view")` | signed token from `master_key`, TTL 60 s, bound to host and member; cookie `slc_preview`, host-only, HttpOnly, Secure on https, SameSite=Lax |
+| Auth handoff | new route on the main host (webapi), src/slcloud/webauth.py `session_principal`, runs.py `get_run(need="view")` | signed token from `master_key`, TTL 60 s, bound to host and member; cookie `__Host-slc_preview` on https (only that name read there) or `slc_preview` on http, host-only, HttpOnly, Secure on https, SameSite=Lax |
 | Run JSON | api.py:130 (run url), runviews.py, webapi/runs.py | add `previews` |
 | Web | web/lib/sse.ts `KINDS` (:10-14), web/lib/types.ts `RunEvent`/`RunSummary`, web/components/RunFeed.tsx switch (:10), RunView.tsx (:166, :349) | `preview` kind, feed line, header list |
 | Deploy | compose.yaml, compose.podman.yaml, Caddyfile, README.md:208, Dockerfile.worker | network, Caddy site plus `ask`, env, `superlite-cli` PATH shim, `SUPERLITE_VERSION` bump after the plugin ships |
