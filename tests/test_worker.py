@@ -359,6 +359,28 @@ def test_nudge_moves_long_tool_call_to_background(env):
     assert ("result", "tests passed") in texts(env, t.id)
 
 
+def test_pump_does_not_hold_its_lock_while_handing_over(env):
+    """review: Copilot - driver.nudge() can block on a full stdin pipe; the output reader calls
+    on_resume() meanwhile, so the pump must not hold the lock on_resume needs."""
+    t = submit(env, "x", name="pump_lock")
+    nid = env.eng.add_nudge(t.id, env.chris, "big")
+    stop, seen = threading.Event(), []
+
+    class Driver:
+        on_resume = None
+
+        def nudge(self, text):
+            done = threading.Event()
+            threading.Thread(target=lambda: (self.on_resume(1), done.set()), daemon=True).start()
+            seen.append(done.wait(2))  # the agent read it while nudge() was still "writing"
+            stop.set()
+            return "queued"
+
+    worker._pump_nudges(t, env.deps, Driver(), stop, [])
+    assert seen == [True]
+    assert env.store.query("SELECT status FROM nudges WHERE id=?", (nid,))[0]["status"] == "delivered"
+
+
 def test_unread_nudge_stays_queued(env):
     """`delivered` means the agent read it: a nudge claude never echoed back stays queued."""
     t = submit(env, "slow one", name="slow_unread")

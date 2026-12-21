@@ -413,3 +413,41 @@ def test_subagent_messages_between_turns_do_not_start_a_turn():
     feed(d, {"type": "system", "subtype": "task_notification", "task_id": "a1", "status": "completed"})
     feed(d, {"type": "assistant", "message": {"content": [{"type": "text", "text": "it reported slept"}]}})
     assert feed(d, result("it reported slept", origin="task-notification")) == DONE
+
+
+class LockCheckingProc(FakeProc):
+    """review: Copilot - a blocking stdin write must not hold the lock the output reader needs."""
+    driver = None
+
+    def write(self, text):
+        assert not self.driver._lock.locked(), "stdin written while holding the tracking lock"
+        super().write(text)
+
+
+def test_stdin_writes_do_not_hold_the_tracking_lock():
+    proc, clock = LockCheckingProc(), Clock()
+    d = get_driver("claude", lambda argv: proc)
+    proc.driver, d._clock = d, clock
+    d.start("go")
+    feed(d, tool_use())
+    feed(d, task_started())
+    clock.t += 60
+    d.nudge("x" * 100_000)
+    assert len(controls(proc)) == 1
+
+
+def test_failed_nudge_write_is_not_left_pending():
+    class Broken(FakeProc):
+        def write(self, text):
+            if '"user"' in text and "late" in text:
+                raise BrokenPipeError
+            super().write(text)
+
+    proc = Broken()
+    d = get_driver("claude", lambda argv: proc)
+    d.start("go")
+    try:
+        d.nudge("late")
+    except BrokenPipeError:
+        pass
+    assert all(t != "late" for t, _ in d._sent)

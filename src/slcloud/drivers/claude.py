@@ -78,7 +78,8 @@ class ClaudeDriver(Driver):
     def __init__(self, *a, **kw) -> None:
         super().__init__(*a, **kw)
         self._clock: Callable[[], float] = time.monotonic
-        self._lock = threading.Lock()
+        self._lock = threading.Lock()  # tracking state; never held while writing to claude's stdin
+        self._wlock = threading.Lock()  # one stdin write at a time
         self._sent: list[tuple[str, bool]] = []  # user messages not yet echoed back: (text, is a nudge)
         self._task_of: dict[str, str] = {}  # tool_use id -> its task id
         self._tools: dict[str, tuple[str, float]] = {}  # running top-level tool_use id -> (name, started)
@@ -102,9 +103,17 @@ class ClaudeDriver(Driver):
     def nudge(self, text: str) -> str:
         if self.proc is None or self.stopped:
             return "unsupported"
+        entry = (text, True)
         with self._lock:
-            self.proc.write(self.user_line(text))
-            self._sent.append((text, True))
+            self._sent.append(entry)  # before the write, so its echo always finds it
+        try:
+            with self._wlock:
+                self.proc.write(self.user_line(text))
+        except BaseException:
+            with self._lock:
+                if entry in self._sent:
+                    self._sent.remove(entry)
+            raise
         self.tick()
         return "queued"
 
@@ -113,6 +122,7 @@ class ClaudeDriver(Driver):
         after = self.background_after
         if not after or after <= 0:
             return
+        lines = []
         with self._lock:
             if not any(n for _, n in self._sent) or self.proc is None or self.stopped:
                 return
@@ -125,8 +135,11 @@ class ClaudeDriver(Driver):
                 rid = f"slcloud_bg_{self._req}"
                 self._asked[rid] = tool_id
                 self._moved[rid] = tool
-                self.proc.write(json.dumps({"type": "control_request", "request_id": rid, "request": {
+                lines.append(json.dumps({"type": "control_request", "request_id": rid, "request": {
                     "subtype": "background_tasks", "tool_use_id": tool_id}}, separators=(",", ":")) + "\n")
+        with self._wlock:  # outside the tracking lock: the output reader must keep draining stdout
+            for line in lines:
+                self.proc.write(line)
 
     def _track(self, e: dict) -> None:
         kind, sub = e.get("type"), e.get("subtype")

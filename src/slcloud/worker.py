@@ -571,15 +571,22 @@ def _pump_nudges(task, deps: Deps, driver, stop: threading.Event, secrets: list[
                 with lock:
                     if n["id"] in handed:
                         continue  # queued in the driver or already delivered: stale snapshot
-                    try:
-                        res = driver.nudge(n["text"])
-                    except Exception:  # noqa: BLE001 - a broken driver means watch-only
-                        res = "unsupported"
-                    if res in ("queued", "delivered"):
-                        handed.add(n["id"])
-                    if res == "queued":
-                        accepted.append(n)
-                        continue
+                    # Registered before the hand-over, so resumed() finds it however soon the agent
+                    # reads it; the lock is not held during driver.nudge(), which may block on a full
+                    # stdin pipe while the output reader (which calls resumed()) must keep draining.
+                    handed.add(n["id"])
+                    accepted.append(n)
+                try:
+                    res = driver.nudge(n["text"])
+                except Exception:  # noqa: BLE001 - a broken driver means watch-only
+                    res = "unsupported"
+                if res == "queued":
+                    continue
+                with lock:
+                    if n in accepted:
+                        accepted.remove(n)
+                    if res != "delivered":
+                        handed.discard(n["id"])
                 if res == "delivered":
                     eng.mark_nudge(n["id"], "delivered")
                     eng.add_live_event(task.id, "nudge",
