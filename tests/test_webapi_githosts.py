@@ -1,0 +1,286 @@
+"""The cookie git-host routes and the GitHub OAuth connect/callback."""
+import sys
+import types
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from slcloud import accounts, auth, members, webapi
+from slcloud.config import Settings
+from slcloud.errors import Rejected
+from slcloud.store import Store
+
+ORIGIN = {"Origin": "http://testserver"}
+PW = "correct horse battery"
+BASE = "/web/api/git-hosts"
+DONE = "/settings?tab=git-hosts&connected=github"
+
+
+class FakeCreds:
+    def __init__(self):
+        self.rows, self.saved = {}, []
+
+    def save(self, member, host, token, email=None, source="pat"):
+        if token.startswith("bad"):
+            raise Rejected(f"github rejected the token {token} (HTTP 401)")
+        self.saved.append((member, host, token, email, source))
+        r = {"host": host, "login": "octo", "last4": token[-4:], "source": source, "expires_at": None}
+        self.rows[(member, host)] = r
+        return r
+
+    def list(self, member):
+        return [r for (m, _), r in self.rows.items() if m == member]
+
+    def delete(self, member, host):
+        return self.rows.pop((member, host), None) is not None
+
+
+class FakeOauth(types.ModuleType):
+    def __init__(self):
+        super().__init__("slcloud.oauth")
+        self.checked, self.fail_state, self.fail_exchange = [], False, False
+
+    def sign_state(self, secret, sid, host, now):
+        return f"S.{sid}.{host}"
+
+    def check_state(self, secret, state, sid, host, now):
+        self.checked.append((secret, state, sid, host))
+        if self.fail_state or state != f"S.{sid}.{host}":
+            raise Rejected("bad state")
+
+    def authorize_url(self, client_id, public_url, state, challenge):
+        return f"https://github.com/login/oauth/authorize?client_id={client_id}&state={state}&c={challenge}"
+
+    def exchange(self, code, verifier, client_id, client_secret, public_url, http):
+        self.exchanged = (code, verifier, client_id, client_secret)
+        if self.fail_exchange:
+            raise Rejected("exchange failed")
+        return "gho_oauthtoken9999"
+
+
+def build(tmp_path, configured=True):
+    store = Store(str(tmp_path / "s.db"))
+    s = Settings(data_dir=str(tmp_path), db_path=str(tmp_path / "s.db"), work_dir=str(tmp_path / "w"),
+                 master_key="k", sandbox="process", public_url="http://testserver")
+    if configured:
+        object.__setattr__(s, "github_client_id", "cid")
+        object.__setattr__(s, "github_client_secret", "csec")
+    return store, s
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    fake = FakeOauth()
+    monkeypatch.setitem(sys.modules, "slcloud.oauth", fake)
+    store, s = build(tmp_path)
+    creds = FakeCreds()
+    app = FastAPI()
+    app.include_router(webapi.make_router({"store": store, "settings": s, "gitcreds": creds, "http": object()}))
+    ws = auth.create_workspace(store, "acme")
+    ada = members.create_member(store, ws, "ada", "ada@example.com", "admin")
+    bob = members.create_member(store, ws, "bob", "bob@example.com", "member")
+    for m in (ada, bob):
+        store.exec("UPDATE members SET password=? WHERE id=?", (accounts.hash_password(PW), m))
+    with TestClient(app, base_url="http://testserver", follow_redirects=False) as c:
+        yield types.SimpleNamespace(c=c, store=store, creds=creds, oauth=fake, ada=ada, bob=bob, app=app)
+
+
+def login(c, handle="ada"):
+    assert c.post("/web/api/signin", json={"handle": handle, "password": PW}, headers=ORIGIN).status_code == 200
+
+
+def test_list_has_oauth_flag(env):
+    login(env.c)
+    assert env.c.get(BASE).json() == [{"host": "github", "connected": False, "oauth": True}]
+
+
+def test_list_without_oauth_config(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "slcloud.oauth", FakeOauth())
+    store, s = build(tmp_path, configured=False)
+    app = FastAPI()
+    app.include_router(webapi.make_router({"store": store, "settings": s, "gitcreds": FakeCreds()}))
+    ws = auth.create_workspace(store, "acme")
+    m = members.create_member(store, ws, "ada", "a@example.com", "admin")
+    store.exec("UPDATE members SET password=? WHERE id=?", (accounts.hash_password(PW), m))
+    with TestClient(app, base_url="http://testserver", follow_redirects=False) as c:
+        login(c)
+        assert c.get(BASE).json() == [{"host": "github", "connected": False, "oauth": False}]
+        assert c.get(BASE + "/github/connect").status_code == 404
+
+
+def test_put_delete_own_only(env):
+    login(env.c, "ada")
+    r = env.c.put(BASE + "/github", json={"token": "ghp_good1234"}, headers=ORIGIN)
+    assert r.status_code == 200
+    assert r.json() == {"host": "github", "login": "octo", "last4": "1234", "works": True,
+                        "message": "connected as octo"}
+    assert "ghp_good1234" not in r.text
+    assert env.creds.saved == [(env.ada, "github", "ghp_good1234", "ada@example.com", "pat")]
+    assert env.c.get(BASE).json() == [{"host": "github", "connected": True, "login": "octo",
+                                       "last4": "1234", "source": "pat", "oauth": True}]
+    login(env.c, "bob")
+    assert env.c.get(BASE).json()[0]["connected"] is False
+    assert env.c.delete(BASE + "/github", headers=ORIGIN).status_code == 404
+    assert (env.ada, "github") in env.creds.rows
+    login(env.c, "ada")
+    assert env.c.delete(BASE + "/github", headers=ORIGIN).status_code == 200
+    assert env.c.delete(BASE + "/github", headers=ORIGIN).status_code == 404
+
+
+def test_put_rejected_masks_token(env):
+    login(env.c)
+    r = env.c.put(BASE + "/github", json={"token": "bad_secret_tok"}, headers=ORIGIN)
+    assert r.status_code == 200 and r.json()["works"] is False
+    assert "bad_secret_tok" not in r.text and r.json()["last4"] is None
+
+
+def test_put_unknown_host_and_missing_token(env):
+    login(env.c)
+    assert env.c.put(BASE + "/gitlab", json={"token": "x"}, headers=ORIGIN).status_code == 404
+    assert env.c.put(BASE + "/github", json={}, headers=ORIGIN).status_code == 422
+    assert env.c.put(BASE + "/github", json={"token": "x"}).status_code == 403  # origin check
+
+
+def test_session_required(env):
+    assert env.c.get(BASE).status_code == 401
+    assert env.c.put(BASE + "/github", json={"token": "x"}, headers=ORIGIN).status_code == 401
+
+
+def test_connect_404_unconfigured(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "slcloud.oauth", FakeOauth())
+    store, s = build(tmp_path, configured=False)
+    app = FastAPI()
+    app.include_router(webapi.make_router({"store": store, "settings": s, "gitcreds": FakeCreds()}))
+    ws = auth.create_workspace(store, "acme")
+    m = members.create_member(store, ws, "ada", "a@example.com", "admin")
+    store.exec("UPDATE members SET password=? WHERE id=?", (accounts.hash_password(PW), m))
+    with TestClient(app, base_url="http://testserver", follow_redirects=False) as c:
+        login(c)
+        assert c.get(BASE + "/github/connect").status_code == 404
+
+
+def test_connect_sets_verifier_cookie(env):
+    login(env.c)
+    sid = env.c.cookies.get("sid")
+    r = env.c.get(BASE + "/github/connect")
+    assert r.status_code == 302
+    loc = r.headers["location"]
+    assert loc.startswith("https://github.com/login/oauth/authorize?client_id=cid&state=S." + sid)
+    ck = r.headers["set-cookie"]
+    low = ck.lower()
+    assert ck.startswith("slc_oauth=") and "httponly" in low and "samesite=lax" in low
+    assert "max-age=600" in low and "path=/web/api/git-hosts" in low
+    verifier = ck.split(";")[0].split("=", 1)[1]
+    assert len(verifier) >= 43 and verifier not in loc  # the challenge, not the verifier, is sent
+
+
+def test_connect_needs_session(env):
+    assert env.c.get(BASE + "/github/connect").status_code == 401
+
+
+def _connect(env):
+    r = env.c.get(BASE + "/github/connect")
+    state = r.headers["location"].split("state=")[1].split("&")[0]
+    return state, env.c.cookies.get("slc_oauth")
+
+
+def test_callback_saves_oauth_redirects(env):
+    login(env.c)
+    state, verifier = _connect(env)
+    r = env.c.get(BASE + "/github/callback", params={"code": "abc", "state": state})
+    assert r.status_code == 302 and r.headers["location"] == DONE
+    assert env.creds.saved == [(env.ada, "github", "gho_oauthtoken9999", "ada@example.com", "oauth")]
+    assert env.oauth.exchanged == ("abc", verifier, "cid", "csec")
+    assert env.oauth.checked[0][0] == "k"
+    assert "slc_oauth=" in r.headers["set-cookie"] and "max-age=0" in r.headers["set-cookie"].lower()
+    assert "gho_oauthtoken9999" not in r.text + r.headers["location"]
+
+
+def test_callback_error_param(env):
+    login(env.c)
+    state, _ = _connect(env)
+    r = env.c.get(BASE + "/github/callback", params={"error": "access_denied", "state": state})
+    assert r.status_code == 302
+    assert r.headers["location"] == "/settings?tab=git-hosts&error=access_denied"
+    assert env.creds.saved == []
+
+
+def test_callback_error_param_sanitised(env):
+    login(env.c)
+    r = env.c.get(BASE + "/github/callback", params={"error": "//evil.test/<x>"})
+    assert r.status_code == 302 and r.headers["location"].startswith("/settings?tab=git-hosts&error=")
+    assert "evil.test" not in r.headers["location"] and "<" not in r.headers["location"]
+
+
+def test_callback_bad_state_400(env):
+    login(env.c)
+    _connect(env)
+    r = env.c.get(BASE + "/github/callback", params={"code": "abc", "state": "forged"})
+    assert r.status_code == 400 and env.creds.saved == []
+    # state minted for another session is refused
+    other = FakeOauth().sign_state("k", "someone-else", "github", 0)
+    assert env.c.get(BASE + "/github/callback", params={"code": "abc", "state": other}).status_code == 400
+    assert env.creds.saved == []
+
+
+def test_callback_missing_verifier_cookie_400(env):
+    login(env.c)
+    state, _ = _connect(env)
+    env.c.cookies.delete("slc_oauth")
+    r = env.c.get(BASE + "/github/callback", params={"code": "abc", "state": state})
+    assert r.status_code == 400 and env.creds.saved == []
+
+
+def test_callback_missing_code_400(env):
+    login(env.c)
+    state, _ = _connect(env)
+    assert env.c.get(BASE + "/github/callback", params={"state": state}).status_code == 400
+
+
+def test_callback_exchange_failure_redirects_without_saving(env):
+    login(env.c)
+    state, _ = _connect(env)
+    env.oauth.fail_exchange = True
+    r = env.c.get(BASE + "/github/callback", params={"code": "abc", "state": state})
+    assert r.status_code == 302 and r.headers["location"] == "/settings?tab=git-hosts&error=exchange_failed"
+    assert env.creds.saved == []
+
+
+def test_callback_needs_session(env):
+    r = env.c.get(BASE + "/github/callback", params={"code": "abc", "state": "S"})
+    assert r.status_code == 401 and env.creds.saved == []
+
+
+def test_real_oauth_seam(tmp_path, monkeypatch):
+    """The real slcloud.oauth, not the fake: connect signs, callback verifies and exchanges."""
+    from urllib.parse import parse_qs, urlparse
+    from slcloud import oauth
+
+    store, s = build(tmp_path)
+    creds, calls = FakeCreds(), []
+
+    def http(method, url, headers, body):
+        calls.append(body)
+        return 200, {"access_token": "gho_realseam9999"}
+
+    app = FastAPI()
+    app.include_router(webapi.make_router({"store": store, "settings": s, "gitcreds": creds, "http": http}))
+    ws = auth.create_workspace(store, "acme")
+    m = members.create_member(store, ws, "ada", "a@example.com", "admin")
+    store.exec("UPDATE members SET password=? WHERE id=?", (accounts.hash_password(PW), m))
+    with TestClient(app, base_url="http://testserver", follow_redirects=False) as c:
+        login(c)
+        r = c.get(BASE + "/github/connect")
+        q = parse_qs(urlparse(r.headers["location"]).query)
+        assert q["code_challenge_method"] == ["S256"]
+        state = q["state"][0]
+        bad = c.get(BASE + "/github/callback", params={"state": state + "x", "code": "c"})
+        assert bad.status_code == 400 and not calls
+        ok = c.get(BASE + "/github/callback", params={"state": state, "code": "c"})
+        assert ok.headers["location"] == DONE
+        assert creds.saved[0][2] == "gho_realseam9999" and creds.saved[0][4] == "oauth"
+        assert oauth.check_state  # real module in use
+        import hashlib, base64
+        ch = base64.urlsafe_b64encode(hashlib.sha256(calls[0]["code_verifier"].encode()).digest()).rstrip(b"=").decode()
+        assert ch == q["code_challenge"][0]

@@ -17,6 +17,8 @@ class Settings:
     gvisor: bool = False
     web_url: str = "http://web:3000"
     internal_url: str = "http://server:8787"
+    github_client_id: str | None = None
+    github_client_secret: str | None = None
 
 
 def load_settings(env: dict[str, str]) -> Settings:
@@ -38,4 +40,6 @@ def load_settings(env: dict[str, str]) -> Settings:
         gvisor=env.get("SLCLOUD_GVISOR", "") in ("1", "true", "yes"),
         web_url=env.get("SLCLOUD_WEB_URL") or "http://web:3000",
         internal_url=env.get("SLCLOUD_INTERNAL_URL") or "http://server:8787",
+        github_client_id=env.get("SLCLOUD_GITHUB_CLIENT_ID") or None,
+        github_client_secret=env.get("SLCLOUD_GITHUB_CLIENT_SECRET") or None,
     )

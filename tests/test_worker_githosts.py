@@ -1,0 +1,254 @@
+"""Worker wiring for per-user git host credentials: identity, token file, PR hand-off."""
+import os
+import stat
+import subprocess
+
+import pytest
+
+from slcloud import githosts, gitops, pullrequest, worker
+from slcloud.githost_types import Account
+from slcloud.sandbox import ProcessRunner
+from test_worker import env, submit  # noqa: F401 - fixtures and helpers shared with test_worker
+
+TOKEN = "ghp_secret1234abcd"
+
+
+class Spy(ProcessRunner):
+    """Records each job; `on_agent` runs when the agent (claude) job starts."""
+
+    def __init__(self):
+        self.jobs, self.on_agent, self.seen = [], None, {}
+
+    def start(self, job, **kw):
+        self.jobs.append(job)
+        for m in job.mounts:
+            if m.path == worker.GIT_TOKEN_DIR:
+                f = os.path.join(m.host, "git-token")
+                self.seen.setdefault("dir_mode", stat.S_IMODE(os.stat(m.host).st_mode))
+                self.seen.setdefault("file_mode", stat.S_IMODE(os.stat(f).st_mode))
+                self.seen.setdefault("content", open(f).read())
+        if job.command and job.command[0] == "claude" and self.on_agent:
+            self.on_agent(job)
+        return super().start(job, **kw)
+
+
+@pytest.fixture
+def gh(env, monkeypatch):  # noqa: F811
+    env.spy = env.deps.runner = Spy()
+    env.hand_offs = []
+
+    def fake_hand_off(cred, host, handle, repo_url, branch, base, pushed, push_msg, http):
+        env.hand_offs.append(dict(cred=cred, host=host, handle=handle, branch=branch, base=base,
+                                  pushed=pushed, http=http))
+        if cred is None:
+            return [("notice", {"text": f"No GitHub credential for {handle}"})]
+        return [("pr", {"host": "github", "url": "https://github.com/acme/web/pull/7", "number": 7})]
+
+    monkeypatch.setattr(pullrequest, "hand_off", fake_hand_off)
+    real_hb = gitops.safe_hand_back
+
+    def hb_local(*a, git_env=None, **k):
+        # the push env would replace the test's local-remote git config: record it, never use it
+        env.hb_env = git_env
+        return real_hb(*a, **k)
+
+    monkeypatch.setattr(gitops, "safe_hand_back", hb_local)
+    env.creds = githosts.GitCreds(env.store, env.deps.vault,
+                                  lambda h, t, e: Account("octo", "Octo Cat", [], None))
+    return env
+
+
+def connect(env, email=None):
+    env.creds.save(env.chris, "github", TOKEN, email)
+
+
+def tokdir(env, t):
+    return os.path.join(env.deps.settings.data_dir, "gitcreds", t.id)
+
+
+def cfg(job):
+    n = int(job.env["GIT_CONFIG_COUNT"])
+    return {job.env[f"GIT_CONFIG_KEY_{i}"]: job.env[f"GIT_CONFIG_VALUE_{i}"] for i in range(n)}
+
+
+def test_sandbox_env_has_identity_without_cred(gh):
+    t = submit(gh, "Fix the login redirect")
+    assert worker.run_task(t, gh.deps).status == "done"
+    c = cfg(gh.spy.jobs[-1])
+    assert c["user.name"] == "chris" and c["user.email"] == "chris@example.com"
+    assert not any(k.startswith("credential.") for k in c) and "GH_TOKEN" not in gh.spy.jobs[-1].env
+    assert not gh.spy.seen
+
+
+def test_sandbox_env_helper_with_cred(gh):
+    connect(gh)
+    t = submit(gh, "Fix the login redirect")
+    assert worker.run_task(t, gh.deps).status == "done"
+    job = [j for j in gh.spy.jobs if j.command[0] == "claude"][0]
+    c = cfg(job)
+    assert c["user.name"] == "Octo Cat" and c["user.email"] == "chris@example.com"
+    helper = c["credential.https://github.com.helper"]
+    assert os.path.join(tokdir(gh, t), "git-token") in helper and "x-access-token" in helper and TOKEN not in helper
+    assert job.env["GH_TOKEN"] == TOKEN
+
+
+def test_token_file_mount_ro(gh):
+    connect(gh)
+    t = submit(gh, "Fix the login redirect")
+    worker.run_task(t, gh.deps)
+    job = [j for j in gh.spy.jobs if j.command[0] == "claude"][0]
+    m = [m for m in job.mounts if m.path == "/run/slcloud-git"]
+    assert len(m) == 1 and m[0].read_only is True and m[0].host == tokdir(gh, t)
+    assert worker.GIT_TOKEN_PATH == "/run/slcloud-git/git-token"
+    assert gh.spy.seen == {"dir_mode": 0o700, "file_mode": 0o400, "content": TOKEN}
+
+
+def test_token_dir_removed_after_run(gh, monkeypatch):
+    connect(gh)
+    t = submit(gh, "Fix the login redirect")
+    assert worker.run_task(t, gh.deps).status == "done"
+    assert not os.path.exists(tokdir(gh, t))
+    # on error: the hand back blows up with the token in its message
+    t2 = submit(gh, "Fix the signup")
+
+    def boom(*a, **k):
+        assert os.path.exists(tokdir(gh, t2))
+        raise RuntimeError(f"push said {TOKEN}")
+
+    monkeypatch.setattr(gitops, "safe_hand_back", boom)
+    r = worker.run_task(t2, gh.deps)
+    assert r.status == "failed"
+    assert not os.path.exists(tokdir(gh, t2))
+    assert TOKEN not in r.error and "boom" not in r.error
+
+
+def test_secrets_include_git_token(gh, monkeypatch):
+    connect(gh)
+    t = submit(gh, "Fix the login redirect")
+    monkeypatch.setattr(gitops, "safe_hand_back",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError(f"denied {TOKEN}")))
+    r = worker.run_task(t, gh.deps)
+    assert r.status == "failed" and TOKEN not in r.error and "denied" in r.error
+
+
+def test_done_opens_pr_event_and_result_pr_url(gh):
+    connect(gh)
+    t = submit(gh, "Fix the login redirect")
+    r = worker.run_task(t, gh.deps)
+    assert r.status == "done", r.error
+    assert r.result["pr_url"] == "https://github.com/acme/web/pull/7"
+    prs = [e for e in gh.eng.events(t.id) if e["kind"] == "pr"]
+    assert prs and prs[0]["data"]["number"] == 7
+    h = gh.hand_offs[0]
+    assert h["host"] == "github" and h["handle"] == "chris" and h["cred"].token == TOKEN
+    assert h["base"] == "main" and h["pushed"] is True and callable(h["http"])
+    assert TOKEN not in str(r.result)
+
+
+def test_no_cred_notice(gh):
+    t = submit(gh, "Fix the login redirect")
+    r = worker.run_task(t, gh.deps)
+    assert r.status == "done" and "pr_url" not in r.result
+    notes = [e["data"]["text"] for e in gh.eng.events(t.id) if e["kind"] == "notice"]
+    assert any("No GitHub credential for chris" in n for n in notes)
+    assert gh.hand_offs[0]["cred"] is None and gh.hand_offs[0]["host"] == "github"
+
+
+def test_hand_off_failure_does_not_fail_run(gh, monkeypatch):
+    monkeypatch.setattr(pullrequest, "hand_off", lambda *a, **k: 1 / 0)
+    r = worker.run_task(submit(gh, "Fix the login redirect"), gh.deps)
+    assert r.status == "done" and "pr_url" not in r.result
+
+
+def test_agent_already_pushed_branch(gh, monkeypatch):
+    connect(gh)
+    seen = {}
+
+    def agent_pushes(job):
+        br = subprocess.run(["git", "-C", job.workdir, "rev-parse", "--abbrev-ref", "HEAD"],
+                            capture_output=True, text=True, check=True).stdout.strip()
+        subprocess.run(["git", "-C", job.workdir, "push", "-q", gh.origin, f"HEAD:refs/heads/{br}"],
+                       check=True, capture_output=True)
+        seen["branch"] = br
+
+    gh.spy.on_agent = agent_pushes
+    real = gitops.safe_hand_back
+
+    def spy_hb(cache, run_dir, name, task_id, own, rename, commit, log, bundle_dir, live=None,
+               git_env=None):
+        seen.update(own=own, name=name, tip=cache.tip(seen["branch"]), git_env=git_env)
+        return real(cache, run_dir, name, task_id, own, rename, commit, log, bundle_dir, live=live)
+
+    monkeypatch.setattr(gitops, "safe_hand_back", spy_hb)
+    t = submit(gh, "Fix the login redirect")
+    r = worker.run_task(t, gh.deps)
+    assert r.status == "done", r.error
+    assert seen["tip"], "cache was fetched before hand back"
+    assert seen["name"] in seen["own"]
+    assert r.result["branch"] == seen["branch"] and r.result["pushed"] is True
+    assert not [e for e in gh.eng.events(t.id) if e["kind"] == "rename"]
+    gi = seen["git_env"]
+    assert gi["GH_TOKEN"] == TOKEN
+    assert os.path.join(tokdir(gh, t), "git-token") in gi["GIT_CONFIG_VALUE_2"]
+
+
+def test_git_identity_unsupported_host(gh):
+    t = submit(gh, "Fix the login redirect")
+    t.repo = "https://gitlab.com/acme/web"
+    cred, e, host = worker.git_identity(gh.deps, t)
+    assert cred is None and host is None and e["GIT_CONFIG_VALUE_0"] == "chris"
+
+
+class _DockerLike:
+    def workdir_for(self, workdir):
+        return "/work"
+
+
+def test_process_runner_helper_uses_host_token_path(gh):
+    connect(gh)
+    t = submit(gh, "Fix the login redirect")
+    _, e, _ = worker.git_identity(gh.deps, t)  # ProcessRunner: no container, no /run mount
+    host_file = os.path.join(tokdir(gh, t), "git-token")
+    assert host_file in e["GIT_CONFIG_VALUE_2"] and worker.GIT_TOKEN_PATH not in e["GIT_CONFIG_VALUE_2"]
+    gh.deps.runner = _DockerLike()
+    _, e, _ = worker.git_identity(gh.deps, t)
+    assert "/run/slcloud-git/git-token" in e["GIT_CONFIG_VALUE_2"] and host_file not in e["GIT_CONFIG_VALUE_2"]
+
+
+def test_commit_author_uses_github_name(gh):
+    connect(gh)
+    t = submit(gh, "Fix the login redirect")
+    r = worker.run_task(t, gh.deps)
+    assert r.status == "done", r.error
+    out = subprocess.run(["git", "-C", gh.origin, "log", "-1", "--format=%an <%ae>|%cn <%ce>", r.result["branch"]],
+                         capture_output=True, text=True, check=True).stdout.strip()
+    assert out == "Octo Cat <chris@example.com>|superlite <superlite@localhost>"
+
+
+def test_unreachable_origin_check_does_not_fail_run(gh, monkeypatch):
+    connect(gh)
+    t = submit(gh, "Fix the login redirect")
+
+    real, calls = worker.repocache.RepoCache.fetch, []
+
+    def down(self):
+        calls.append(1)
+        if gitops_started(t):  # only the pre-hand-back check, after the run started
+            raise RuntimeError("origin unreachable")
+        return real(self)
+
+    gitops_started = lambda t: os.path.exists(tokdir(gh, t)) and gh.spy.jobs and any(  # noqa: E731
+        j.command and j.command[0] == "claude" for j in gh.spy.jobs)
+    monkeypatch.setattr(worker.repocache.RepoCache, "fetch", down)
+    r = worker.run_task(t, gh.deps)
+    assert r.status == "done", r.error
+    assert not os.path.exists(tokdir(gh, t))
+
+
+def test_odd_profile_name_does_not_fail_run(gh, monkeypatch):
+    connect(gh)
+    gh.creds = githosts.GitCreds(gh.store, gh.deps.vault, lambda h, t, e: Account("octo", "Bad\nName", [], None))
+    gh.deps.gitcreds = gh.creds
+    t = submit(gh, "Fix the login redirect")
+    r = worker.run_task(t, gh.deps)
+    assert r.status == "done", r.error

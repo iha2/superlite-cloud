@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import Callable
 
-from slcloud.adapters import _SECRET, redact
+from slcloud.adapters import _GITHUB_TOKEN, _SECRET, redact
 from slcloud.vault import mask
 
 MAX_TEXT = 4000
@@ -20,8 +20,13 @@ def rel(path):
 _KINDS = {"text", "thinking", "tool", "file", "status", "agent"}
 _TEXTY = ("text", "thinking")
 # A trailing key that may still grow, or a trailing start of a key marker.
-_OPEN_KEY = re.compile(r"\b(?:sk-|key-|AIza|ghp_)[A-Za-z0-9_\-]*\Z")
-_OPEN_MARK = re.compile(r"\b(?:s|sk|k|ke|key|A|AI|AIz|g|gh|ghp)\Z")
+_OPEN_KEY = re.compile(r"\b(?:sk-|key-|AIza|ghp_|github_pat_|gho_|ghu_|ghs_|ghr_)[A-Za-z0-9_\-]*\Z")
+# Proper prefixes of the GitHub markers, so a marker split across chunks is held back.
+_GITHUB_MARKS = ("github_pat_", "gho_", "ghu_", "ghs_", "ghr_")
+_GITHUB_PARTIALS = sorted({m[:k] for m in _GITHUB_MARKS for k in range(1, len(m))})
+_OPEN_MARK = re.compile(
+    r"\b(?:s|sk|k|ke|key|A|AI|AIz|g|gh|ghp|" + "|".join(_GITHUB_PARTIALS) + r")\Z"
+)
 
 
 class Capture:
@@ -105,6 +110,8 @@ class Capture:
             for start, stop in crossing:
                 if raw and start < end and stop > offset:
                     pieces.extend((joined[cursor:max(start, offset)], "***"))
+                    if stop <= end and _GITHUB_TOKEN.fullmatch(joined[start:stop]):
+                        pieces.append(joined[stop - 4:stop])  # token fully known: ***last4
                     cursor = min(stop, end)
             pieces.append(joined[cursor:end])
             self._emit_text(kind, self._clean("".join(pieces)))

@@ -28,6 +28,16 @@ RUN install -m 0755 -d /etc/apt/keyrings \
  && apt-get install -y --no-install-recommends docker-ce-cli \
  && rm -rf /var/lib/apt/lists/*
 
+# GitHub CLI (gh), from the official apt repo. Runs use it with GH_TOKEN.
+RUN install -m 0755 -d /etc/apt/keyrings \
+ && curl -fsSL --retry 3 --connect-timeout 20 https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /etc/apt/keyrings/githubcli-archive-keyring.gpg \
+ && chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg \
+ && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" > /etc/apt/sources.list.d/github-cli.list \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends gh \
+ && rm -rf /var/lib/apt/lists/*
+RUN gh --version
+
 # Agent CLIs, pinned by the ARGs above.
 RUN npm install -g \
       @anthropic-ai/claude-code@${CLAUDE_VERSION} \

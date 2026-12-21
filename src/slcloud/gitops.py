@@ -106,7 +106,8 @@ def _taken(cache) -> set[str]:
 def safe_hand_back(cache, run_dir: str, name: str, task_id: str, own: set[str],
                    rename: Callable[[str, str], str | None], commit: Callable[[], None],
                    log: Callable[[str], None], bundle_dir: str,
-                   live: Callable[[], set[str]] | None = None) -> HandBack:
+                   live: Callable[[], set[str]] | None = None,
+                   git_env: dict | None = None) -> HandBack:
     """Hand a run back through the shared repo cache without clobbering others.
 
     `live` returns the names of the other live runs: a replacement name avoids those as well as
@@ -133,20 +134,21 @@ def safe_hand_back(cache, run_dir: str, name: str, task_id: str, own: set[str],
             log(f"origin unreachable, keeping {cur} locally: {str(exc)[:200]}")
             return cur
 
+    pk = {"env": git_env} if git_env else {}  # push only; never fetched with, never logged
     try:
         with cache.lock():
             name = clash_or_keep(name)
             commit()
             branch = _PREFIX + slug(name)
             sha = cache.fetch_from(run_dir, branch, into=ref)
-            ok = cache.push(ref, branch, cache.tip(branch) if name in own else "")
+            ok = cache.push(ref, branch, cache.tip(branch) if name in own else "", **pk)
             if not ok:
                 new = clash_or_keep(name)
                 if new != name:
                     name = new
                     branch = _PREFIX + slug(name)
                     sha = cache.fetch_from(run_dir, branch, into=ref)
-                ok = cache.push(ref, branch, cache.tip(branch) if name in own else "")
+                ok = cache.push(ref, branch, cache.tip(branch) if name in own else "", **pk)
             if ok:
                 return HandBack(branch, sha, True, None, f"git fetch origin {branch}")
             os.makedirs(bundle_dir, exist_ok=True)

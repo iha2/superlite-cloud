@@ -127,6 +127,17 @@ export type ProviderKey = {
   tested_at: string | null;
 };
 
+export type GitHost = {
+  host: string;
+  connected: boolean;
+  login?: string;
+  last4?: string;
+  source?: string;
+  oauth: boolean;
+};
+
+export type GitHostSaved = { host: string; login: string | null; last4: string | null; works: boolean; message: string };
+
 export type WebhookEvent = "started" | "waiting" | "done" | "failed";
 
 export type Webhook = {

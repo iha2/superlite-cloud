@@ -309,6 +309,45 @@ def starter_env(deps: Deps, task) -> dict[str, str]:
             "SL_STARTER": f"{rows[0]['handle']} {rows[0]['email']}"}
 
 
+GIT_TOKEN_DIR = "/run/slcloud-git"
+GIT_TOKEN_PATH = GIT_TOKEN_DIR + "/git-token"
+
+
+def _token_dir(deps: Deps, task_id: str) -> str:
+    return os.path.join(deps.settings.data_dir, "gitcreds", task_id)
+
+
+def git_identity(deps: Deps, task):
+    """(cred, sandbox git env, host) for one run: the starter's git identity, and their sealed
+    credential for the repo's host when they have one. A credential's token is written to
+    <data_dir>/gitcreds/<task_id>/git-token (dir 0700, file 0400); the caller removes the dir."""
+    from slcloud import hostapi, sandboxgit
+    from slcloud.githosts import GitCreds
+    rows = deps.engine.store.query(
+        "SELECT m.id, m.handle, COALESCE(m.email, CASE WHEN m.removed=1 THEN m.removed_email END) AS email "
+        "FROM tasks t JOIN members m ON m.id=COALESCE(t.started_by, t.owner) WHERE t.id=?", (task.id,))
+    member, handle, email = (rows[0]["id"], rows[0]["handle"], rows[0]["email"]) if rows else ("", "", "")
+    host = hostapi.host_for_repo(task.repo)
+    cred = None
+    if host and member:
+        creds = getattr(deps, "gitcreds", None) or GitCreds(deps.engine.store, deps.vault, None)
+        cred = creds.for_run(member, host)
+    token_path = None
+    if cred is not None:
+        d = _token_dir(deps, task.id)
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        os.chmod(d, 0o700)
+        sandboxgit.write_token_file(d, cred.token)
+        token_path = GIT_TOKEN_PATH
+        for_ = getattr(deps.runner, "workdir_for", None)
+        if for_ is not None and for_("/x") == "/x":  # no container (ProcessRunner): read the host file
+            token_path = os.path.join(d, "git-token")
+    name = (cred.name or cred.login) if cred is not None else ""
+    env = sandboxgit.git_env(cred, name or handle, (cred.email if cred is not None else None) or email,
+                             token_path)
+    return cred, env, host
+
+
 def _resolve_key(deps: Deps, task, provider: str) -> str | None:
     try:
         from slcloud import keys
@@ -386,8 +425,26 @@ def _pump_nudges(task, deps: Deps, driver, stop: threading.Event, secrets: list[
 
 
 def _run_task(task, deps: Deps, run_dir: str, box: dict | None = None):
-    eng, st = deps.engine, deps.settings
     secrets: list[str] = []
+    try:
+        return _run_task_inner(task, deps, run_dir, box, secrets)
+    finally:
+        shutil.rmtree(_token_dir(deps, task.id), ignore_errors=True)
+
+
+def _owns_pushed_branch(cache, run_dir: str, branch: str) -> bool:
+    """True when origin already holds `branch` at a commit the run's checkout contains (the agent
+    pushed it itself): the hand back then keeps the name and fast-forwards instead of renaming."""
+    tip = cache.tip(branch)
+    if not tip:
+        return False
+    p = subprocess.run(["git", "-C", run_dir, "merge-base", "--is-ancestor", tip, "HEAD"],
+                       capture_output=True, timeout=60)
+    return p.returncode == 0
+
+
+def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: list[str]):
+    eng, st = deps.engine, deps.settings
     box = box if box is not None else {}
     try:
         try:
@@ -402,13 +459,24 @@ def _run_task(task, deps: Deps, run_dir: str, box: dict | None = None):
                 return _fail(task, deps, f"no key for {adapter.provider}")
             except ImportError:
                 return _fail(task, deps, f"no {adapter.provider} key")
-        secrets = [key]
+        secrets.append(key)
         try:
             _check_repo(deps, task)  # every attempt, resume included: before any fetch or push
         except Rejected as e:
             return _fail(task, deps, str(e))
         cache = repocache.cache_for(st.data_dir, task.ws, task.repo)
-        sb = _Sandbox(task, deps, run_dir, cache, {**adapter.env, adapter.key_env_for(key): key})
+        cred, gitenv, host = git_identity(deps, task)
+        if cred is not None:  # the hand-back commit is authored by the host profile name
+            secrets.append(cred.token)
+            nm, em = cred.name or cred.login or who["GIT_AUTHOR_NAME"], cred.email or who["GIT_AUTHOR_EMAIL"]
+            try:
+                who = {**who, **gitops.author_env(nm, em)}
+            except Rejected:  # an odd profile name must not fail the run: keep the starter's identity
+                pass
+        sb = _Sandbox(task, deps, run_dir, cache,
+                      {**adapter.env, **gitenv, adapter.key_env_for(key): key})
+        if cred is not None:
+            sb.mounts.append(Mount(_token_dir(deps, task.id), GIT_TOKEN_DIR, True))
         if not task.base or task.base.startswith("-") or any(c.isspace() or ord(c) < 32 for c in task.base):
             return _fail(task, deps, "invalid base")  # never let a base act as a git option
         state = {"name": task.name}
@@ -537,18 +605,53 @@ def _run_task(task, deps: Deps, run_dir: str, box: dict | None = None):
 
         if _cancelled(task, deps):
             return _gone(task, deps)
-        hb = gitops.safe_hand_back(cache, run_dir, task.name, task.id,
-                                   {task.name} if pushed_gate else set(), rename, commit, log,
+        own = {task.name} if pushed_gate else set()
+        push_env = None
+        if cred is not None:
+            from slcloud import sandboxgit
+            push_env = sandboxgit.git_env(
+                cred, cred.name or cred.login, cred.email or "",
+                os.path.join(_token_dir(deps, task.id), "git-token"))
+            try:  # best effort: an unreachable origin falls through to the bundle hand back
+                with cache.lock():
+                    cache.fetch()  # the agent may have pushed the branch itself
+                if _owns_pushed_branch(cache, run_dir, "superlite/sessions/" + names.slug(task.name)):
+                    own = own | {task.name}
+            except Exception as exc:  # noqa: BLE001
+                log(f"could not check for an agent-pushed branch: {type(exc).__name__}")
+        notes: list[str] = []
+        hb = gitops.safe_hand_back(cache, run_dir, task.name, task.id, own, rename, commit,
+                                   lambda m: (notes.append(m), log(m))[1],
                                    os.path.join(st.data_dir, "bundles"),
-                                   live=lambda: eng.live_names(task.id))
+                                   live=lambda: eng.live_names(task.id), git_env=push_env)
         eng.add_live_event(task.id, "handback", {"text": f"handed back on {hb.branch}"})
         eng.add_live_event(task.id, "result", {"text": final})
         result = {k: mask(v, secrets) if isinstance(v, str) else v
                   for k, v in dataclasses.asdict(hb).items()}
         _keep_final(task, deps, cache, hb, box)
+        for kind, data in _hand_off(task, deps, cred, host, hb, notes, secrets):
+            eng.add_live_event(task.id, kind, data)
+            if kind == "pr" and data.get("url"):
+                result["pr_url"] = data["url"]
         return eng.transition(task.id, "done", result=result)
     except Exception as exc:  # noqa: BLE001 - any failure fails the task, masked
         return _fail(task, deps, f"{type(exc).__name__}: {exc}", secrets)
+
+
+def _hand_off(task, deps: Deps, cred, host, hb, notes: list[str], secrets: list[str]):
+    """The PR (or the fallback notice) for a finished run; never fails the run."""
+    try:
+        from slcloud import hostapi, pullrequest
+        http = getattr(deps, "githost_http", hostapi.urllib_http)
+        starter = deps.engine.store.query(
+            "SELECT COALESCE(started_by, owner) AS m FROM tasks WHERE id=?", (task.id,))
+        handle = _handle(deps, starter[0]["m"]) if starter else ""
+        out = pullrequest.hand_off(cred, host, handle, task.repo, hb.branch, task.base, hb.pushed,
+                                   notes[-1] if notes and not hb.pushed else "", http)
+        return [(k, {key: mask(v, secrets) if isinstance(v, str) else v for key, v in d.items()})
+                for k, d in out]
+    except Exception as exc:  # noqa: BLE001 - a PR problem must not fail a handed-back run
+        return [("notice", {"text": mask(f"pull request skipped: {type(exc).__name__}", secrets)})]
 
 
 def _cleanup(deps: Deps) -> None:

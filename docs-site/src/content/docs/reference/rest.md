@@ -53,6 +53,9 @@ Authorization: Bearer slc_…
 | `POST /api/agents/{name}/check` | Bearer | 404 for an unknown agent. |
 | `GET /api/keys` | Bearer | Provider and last 4 characters for the workspace. |
 | `PUT /api/keys/{provider}` | Admin | Body `key`. Tests the key and stores it only if it works. |
+| `GET /api/git-hosts` | Bearer | Your connected git hosts as a bare list of `{host, last4, login, source}`; never the token. |
+| `PUT /api/git-hosts/{host}` | Bearer | Body `token`. Checks the token with the host and stores it only if it works. Answers 200 `{host, login, last4, works, message}`; when the host rejects it, `works` is false, `message` says why and nothing is stored. A missing `token` is 422. `host` is `github`; any other is 404. |
+| `DELETE /api/git-hosts/{host}` | Bearer | Removes your token. |
 | `GET /api/connect` | Bearer | `?agent=claude` returns `{command}`. |
 
 ## Web pages
@@ -69,6 +72,9 @@ These use a cookie session, not a Bearer token. A POST is refused unless its `Or
 | `POST /tokens/{token_id}/revoke` | Member, or admin in the workspace | Revokes a token. |
 | `GET /members` | Admin | Lists members. |
 | `POST /members/{member_id}/lock` | Admin | Same workspace only; runs stay. |
+| `GET /web/api/git-hosts`, `PUT` and `DELETE /web/api/git-hosts/{host}` | Signed-in member | The same calls for the Git hosts tab in settings. `GET` lists every supported host as `{host, connected, oauth}` plus `login`, `last4` and `source` when connected, and `oauth` is true when the OAuth App is configured. |
+| `GET /web/api/git-hosts/github/connect` | Signed-in member | Starts the GitHub OAuth sign-in. |
+| `GET /web/api/git-hosts/github/callback` | Signed-in member | GitHub returns here with `code` and `state`; the token is stored and you go back to settings. |
 | `POST /invites` | Admin | Form field `member`; same workspace only. |
 
 ## Good to know

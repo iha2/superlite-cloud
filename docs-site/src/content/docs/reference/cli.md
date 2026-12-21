@@ -17,6 +17,7 @@ slcloud member list | rename | email | role
 slcloud invite H [--email E]
 slcloud backup FILE | restore FILE
 slcloud key set <provider>
+slcloud git-token set|list|remove github
 slcloud connect <agent>
 slcloud sync
 slcloud serve | worker
@@ -35,6 +36,9 @@ slcloud serve | worker
 | `slcloud member role <handle> <role>` | Changes a member's role. |
 | `slcloud invite <handle> [--email E] [--workspace W]` | Prints `invite: <code>`, setting the email first if given. An invite lasts 7 days. |
 | `slcloud key set <provider>` | Reads the key from stdin and stores it on the server. Prints `<provider> key ending <last4> stored; works: True`. |
+| `slcloud git-token set github` | Reads your GitHub token from stdin and stores it on the server for your runs. Prints the last 4 characters only, or `rejected: <reason>` and stores nothing. |
+| `slcloud git-token list` | Prints each connected host with the last 4 characters of its token. |
+| `slcloud git-token remove github` | Removes your stored token. |
 | `slcloud connect <agent>` | Prints the MCP connect command for `claude`, `codex`, `gemini` or `cursor`. |
 | `slcloud sync` | Sends new learning rows to the server. Prints `synced N rows` or `nothing to sync`. |
 | `slcloud backup FILE` | Writes a copy of the database and prints `backup written`. |
@@ -46,6 +50,7 @@ slcloud serve | worker
 
 - `member` commands take `--workspace` when more than one workspace exists.
 - `key set` accepts the providers `anthropic`, `openai`, `gemini` and `cursor`. A key the provider rejects is not stored.
+- `git-token` is per member: a token acts as you on GitHub. Bitbucket and GitLab come later; their repos get the fallback today. See [the sandbox](/superlite-cloud/run/sandbox-and-keys/).
 - `sync` keeps a per-server offset in `~/.config/slcloud/sync.json`, so a row is sent once.
 - `key set`, `connect` and `sync` fail with `set SLCLOUD_URL and SLCLOUD_TOKEN` when either is empty.
 - Errors print the exception type only, never a secret.

@@ -1,0 +1,132 @@
+import os
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from slcloud import githost_routes
+from slcloud.errors import Rejected
+
+GOOD = "ghp_good1234"
+
+
+class FakeCreds:
+    def __init__(self):
+        self.rows = {}
+
+    def save(self, member, host, token, email=None, source="pat"):
+        if token != GOOD:
+            raise Rejected(f"github rejected the token (HTTP 401) for {token}")
+        self.rows[(member, host)] = {"host": host, "login": "octo", "last4": token[-4:],
+                                     "source": "pat", "expires_at": None, "email": email}
+        return {"host": host, "login": "octo", "last4": token[-4:], "source": "pat", "expires_at": None}
+
+    def list(self, member):
+        return [{"host": h, "login": "octo", "last4": "1234", "source": "pat", "expires_at": None,
+                 "set_at": "2026-12-21T02:40:00+00:00"} for (m, h) in self.rows if m == member]
+
+    def delete(self, member, host):
+        return self.rows.pop((member, host), None) is not None
+
+
+def client(role="member"):
+    creds = FakeCreds()
+    who = lambda: {"member": "m1", "role": role, "email": "ada@x.io"}
+    app = FastAPI()
+    app.include_router(githost_routes.make_router(creds, who))
+    return TestClient(app), creds
+
+
+def test_put_ok_shape():
+    c, creds = client()
+    r = c.put("/api/git-hosts/github", json={"token": GOOD})
+    assert r.status_code == 200
+    assert r.json() == {"host": "github", "login": "octo", "last4": "1234", "works": True,
+                        "message": "connected as octo"}
+    assert creds.rows[("m1", "github")]["email"] == "ada@x.io"
+
+
+def test_put_rejected_works_false():
+    c, _ = client()
+    r = c.put("/api/git-hosts/github", json={"token": "ghp_bad99999"})
+    assert r.status_code == 200
+    j = r.json()
+    assert j["works"] is False and j["login"] is None and j["last4"] is None
+    assert "ghp_bad99999" not in r.text and "401" in j["message"]
+
+
+def test_unknown_host_404():
+    c, _ = client()
+    assert c.put("/api/git-hosts/gitlab", json={"token": GOOD}).status_code == 404
+    assert c.delete("/api/git-hosts/bitbucket").status_code == 404
+
+
+def test_missing_token_422():
+    c, _ = client()
+    assert c.put("/api/git-hosts/github", json={}).status_code == 422
+    assert c.put("/api/git-hosts/github", json={"token": ""}).status_code == 422
+    assert c.put("/api/git-hosts/github", json={"token": 5}).status_code == 422
+
+
+def test_delete_absent_404():
+    c, _ = client()
+    assert c.delete("/api/git-hosts/github").status_code == 404
+
+
+def test_delete_present():
+    c, _ = client()
+    c.put("/api/git-hosts/github", json={"token": GOOD})
+    r = c.delete("/api/git-hosts/github")
+    assert r.status_code == 200 and r.json() == {"host": "github", "deleted": True}
+
+
+def test_response_never_contains_token():
+    c, _ = client()
+    r = c.put("/api/git-hosts/github", json={"token": GOOD})
+    assert GOOD not in r.text
+    assert GOOD not in c.get("/api/git-hosts").text
+
+
+@pytest.mark.parametrize("role", ["member", "admin"])
+def test_member_role_allowed(role):
+    c, _ = client(role)
+    assert c.put("/api/git-hosts/github", json={"token": GOOD}).status_code == 200
+
+
+def test_list_bare_list():
+    c, _ = client()
+    assert c.get("/api/git-hosts").json() == []
+    c.put("/api/git-hosts/github", json={"token": GOOD})
+    j = c.get("/api/git-hosts").json()
+    assert isinstance(j, list) and j[0]["host"] == "github" and j[0]["last4"] == "1234"
+
+
+def test_email_must_be_text():
+    c, creds = client()
+    assert c.put("/api/git-hosts/github", json={"token": GOOD, "email": 5}).status_code == 422
+    assert creds.rows == {}
+
+
+def test_real_app_wiring_isolates_members(tmp_path, monkeypatch):
+    from slcloud import app as slapp, auth, hostapi, members
+    from slcloud.config import Settings
+    from slcloud.githost_types import Account
+
+    s = Settings(data_dir=str(tmp_path), db_path=str(tmp_path / "s.db"), work_dir=str(tmp_path / "w"),
+                 master_key="k", sandbox="process")
+    seen = []
+    monkeypatch.setattr(hostapi, "validate", lambda h, t, e, http: seen.append(t) or Account("octo", "Octo", [], None))
+    a = slapp.build(s, runner=object())
+    ws = auth.create_workspace(a.state.store, "acme")
+    ada = members.create_member(a.state.store, ws, "ada", "ada@x.io", "admin")
+    bob = members.create_member(a.state.store, ws, "bob", "bob@x.io", "member")
+    h = {m: {"Authorization": "Bearer " + auth.create_token(a.state.store, ws, r, m, m)}
+         for m, r in ((ada, "admin"), (bob, "member"))}
+    with TestClient(a) as c:
+        r = c.put("/api/git-hosts/github", json={"token": GOOD}, headers=h[bob])
+        assert r.status_code == 200 and r.json()["works"] is True and GOOD not in r.text
+        assert c.get("/api/git-hosts", headers=h[ada]).json() == []
+        assert c.delete("/api/git-hosts/github", headers=h[ada]).status_code == 404
+        assert len(c.get("/api/git-hosts", headers=h[bob]).json()) == 1
+        raw = a.state.store.query("SELECT ciphertext FROM git_credentials")[0]["ciphertext"]
+        assert GOOD not in raw

@@ -1,0 +1,167 @@
+"""Git host credentials for the signed-in member: list, paste a token, disconnect, GitHub OAuth connect."""
+from __future__ import annotations
+
+import base64
+import hashlib
+import importlib
+import secrets
+import time
+from urllib.parse import urlencode
+
+from fastapi import APIRouter, Body, Request
+from fastapi.responses import JSONResponse, RedirectResponse
+
+from slcloud.errors import Rejected
+from slcloud.vault import mask
+
+from .common import COOKIE, ApiError, audit, deps_of, err, need_session
+
+router = APIRouter()
+HOSTS = ("github",)
+VERIFIER_COOKIE = "slc_oauth"
+COOKIE_PATH = "/web/api/git-hosts"
+COOKIE_AGE = 600
+DONE = "/settings?tab=git-hosts&connected=github"
+BACK = "/settings?tab=git-hosts"
+
+
+def _oauth():
+    return importlib.import_module("slcloud.oauth")  # late: the module may be swapped in tests
+
+
+def _creds(request: Request):
+    d = deps_of(request)
+    if d.get("gitcreds") is None:
+        from slcloud import githosts, hostapi
+        http = d.get("http") or hostapi.urllib_http
+        d["gitcreds"] = githosts.GitCreds(d["store"], d["vault"],
+                                          lambda host, token, email: hostapi.validate(host, token, email, http))
+    return d["gitcreds"]
+
+
+def _client(request: Request) -> tuple[str, str] | None:
+    s = deps_of(request)["settings"]
+    cid, sec = getattr(s, "github_client_id", None), getattr(s, "github_client_secret", None)
+    return (cid, sec) if cid and sec else None
+
+
+def _check(host: str) -> None:
+    if host not in HOSTS:
+        raise ApiError(404, f"unsupported host: {host}")
+
+
+def _email(request: Request, member: str) -> str | None:
+    rows = deps_of(request)["store"].query("SELECT email FROM members WHERE id=?", (member,))
+    return (rows[0]["email"] if rows else None) or None
+
+
+def _back(error: str | None = None) -> RedirectResponse:
+    url = DONE if error is None else f"{BACK}&{urlencode({'error': error})}"
+    resp = RedirectResponse(url, status_code=302)
+    resp.delete_cookie(VERIFIER_COOKIE, path=COOKIE_PATH, httponly=True, samesite="lax")
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@router.get("/git-hosts")
+def list_hosts(request: Request):
+    who = need_session(request)
+    have = {r["host"]: r for r in _creds(request).list(who.member)}
+    oauth = _client(request) is not None
+    out = []
+    for h in HOSTS:
+        r = have.get(h)
+        if r is None:
+            out.append({"host": h, "connected": False, "oauth": oauth})
+        else:
+            out.append({"host": h, "connected": True, "login": r["login"], "last4": r["last4"],
+                        "source": r["source"], "oauth": oauth})
+    return JSONResponse(out, headers={"Cache-Control": "no-store"})
+
+
+@router.put("/git-hosts/{host}")
+def put_host(request: Request, host: str, body: dict = Body(...)):
+    who = need_session(request)
+    _check(host)
+    token = body.get("token")
+    if not isinstance(token, str) or not token.strip():
+        raise ApiError(422, "token is required")
+    token = token.strip()
+    try:
+        r = _creds(request).save(who.member, host, token, _email(request, who.member), "pat")
+    except Rejected as e:
+        return JSONResponse({"host": host, "login": None, "last4": None, "works": False,
+                             "message": mask(str(e), [token])}, headers={"Cache-Control": "no-store"})
+    audit(deps_of(request)["store"], who.member, who.workspace, "git-host.set", host)
+    return JSONResponse({"host": host, "login": r["login"], "last4": r["last4"], "works": True,
+                         "message": f"connected as {r['login']}"}, headers={"Cache-Control": "no-store"})
+
+
+@router.delete("/git-hosts/{host}")
+def delete_host(request: Request, host: str):
+    who = need_session(request)
+    _check(host)
+    if not _creds(request).delete(who.member, host):
+        raise ApiError(404, f"no {host} credential")
+    audit(deps_of(request)["store"], who.member, who.workspace, "git-host.delete", host)
+    return JSONResponse({"host": host, "deleted": True}, headers={"Cache-Control": "no-store"})
+
+
+@router.get("/git-hosts/{host}/connect")
+def connect(request: Request, host: str):
+    need_session(request)
+    _check(host)
+    client = _client(request)
+    if client is None:
+        raise ApiError(404, "oauth is not configured")
+    sid = request.cookies.get(COOKIE, "")
+    verifier = secrets.token_urlsafe(48)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    o = _oauth()
+    state = o.sign_state(deps_of(request)["settings"].master_key, sid, host, time.time())
+    url = o.authorize_url(client[0], deps_of(request)["settings"].public_url, state, challenge)
+    resp = RedirectResponse(url, status_code=302)
+    secure = deps_of(request)["settings"].public_url.lower().startswith("https://")
+    resp.set_cookie(VERIFIER_COOKIE, verifier, max_age=COOKIE_AGE, httponly=True, samesite="lax",
+                    secure=secure, path=COOKIE_PATH)
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@router.get("/git-hosts/{host}/callback")
+def callback(request: Request, host: str):
+    who = need_session(request)
+    _check(host)
+    client = _client(request)
+    if client is None:
+        raise ApiError(404, "oauth is not configured")
+    q = request.query_params
+    if q.get("error"):  # fixed redirect target; the provider's text is reduced to a safe code
+        code = "".join(c for c in q["error"][:40] if c.isascii() and (c.isalnum() or c == "_"))
+        return _back(code or "oauth_error")
+    state, code = q.get("state", ""), q.get("code", "")
+    verifier = request.cookies.get(VERIFIER_COOKIE, "")
+    d = deps_of(request)
+    o = _oauth()
+    try:
+        o.check_state(d["settings"].master_key, state, request.cookies.get(COOKIE, ""), host, time.time())
+    except Rejected:
+        raise ApiError(400, "invalid or expired state") from None
+    if not verifier or not code:
+        raise ApiError(400, "invalid or expired state" if not verifier else "missing code")
+    try:
+        token = o.exchange(code, verifier, client[0], client[1], d["settings"].public_url,
+                           d.get("http") or _default_http())
+    except Rejected:
+        return _back("exchange_failed")
+    try:
+        _creds(request).save(who.member, host, token, _email(request, who.member), "oauth")
+    except Rejected:
+        return _back("rejected")
+    audit(d["store"], who.member, who.workspace, "git-host.oauth", host)
+    return _back(None)
+
+
+def _default_http():
+    from slcloud import hostapi
+    return hostapi.urllib_http
