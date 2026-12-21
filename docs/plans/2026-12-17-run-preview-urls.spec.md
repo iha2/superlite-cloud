@@ -72,15 +72,15 @@ sequenceDiagram
   W->>W: tool event matches -> add_live_event(preview)
   W->>S: (SQLite) sandbox container name for run
   B->>S: GET https://<id>-3000.preview.<domain>/
-  S-->>B: 302 main host /preview-auth (no slc_preview)
+  S-->>B: 302 main host /preview-auth (no preview cookie)
   alt signed out, Sec-Fetch-Site cross-site / same-site
     S-->>B: no-store bounce page, re-navigates once from the main host (Strict cookie now sent)
   else signed out otherwise
     S-->>B: 302 <public_url>/signin?next=<path?query>
   end
   B->>S: main host, session cookie -> view check -> token
-  S-->>B: 302 preview host /__slcloud/auth?t=… -> Set-Cookie slc_preview
-  B->>S: GET / (slc_preview)
+  S-->>B: 302 preview host /__slcloud/auth?t=… -> Set-Cookie __Host-slc_preview (https)
+  B->>S: GET / (__Host-slc_preview)
   S->>A: proxy http/ws to <container>:3000 on slcloud-sandbox
   S-->>B: response, or "Preview stopped" 503
 ```
