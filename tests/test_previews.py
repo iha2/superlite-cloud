@@ -400,3 +400,92 @@ def test_clear_dead_sandboxes_runtime_error_clears_nothing(store):
     with pytest.raises(RuntimeError):
         previews.clear_dead_sandboxes(store, boom)
     assert live_container(store, "t_a") == "c1" and live_container(store, "t_b") == "c2"
+
+
+# --- audit: continuation, arithmetic, "$(...)", linear time, strict hosts ------------------------
+
+@pytest.mark.parametrize("cmd, want", [
+    ("superlite-cli \\\n  preview 3000 web", [(3000, "web")]),
+    ("npm run dev & \\\nsuperlite-cli preview 3000 web", [(3000, "web")]),
+    ("superlite-cli preview 3065 web\\\n  && echo ok", [(3065, "web")]),
+    ('echo "a \\\nb"; superlite-cli preview 3001', [(3001, "")]),
+])
+def test_backslash_newline_is_a_line_continuation(cmd, want):
+    assert previews.detect_previews(_bash(cmd)) == want
+
+
+@pytest.mark.parametrize("cmd", [
+    "echo $((1<<4))\nsuperlite-cli preview 3040",
+    "x=$((1 << 2)); echo\nsuperlite-cli preview 3040",
+    "((x = 1 << 2))\nsuperlite-cli preview 3040",
+    'echo "$((1<<4))"\nsuperlite-cli preview 3040',
+])
+def test_shift_in_arithmetic_is_not_a_heredoc(cmd):
+    assert previews.detect_previews(_bash(cmd)) == [(3040, "")]
+
+
+@pytest.mark.parametrize("cmd, want", [
+    ('echo "$(cd x && superlite-cli preview 3042)"', [(3042, "")]),
+    ('echo "$(cd x; superlite-cli preview 3042)"', [(3042, "")]),
+    ('echo "$(date) superlite-cli preview 3048"', []),
+    ('echo "x $(echo ")") superlite-cli preview 3049"', []),
+    ('echo "`cd x && superlite-cli preview 3043`"', [(3043, "")]),
+    ('echo "$(echo "$(cd y && superlite-cli preview 3044 api)")"', [(3044, "api")]),
+])
+def test_command_substitution_in_double_quotes_is_parsed_as_commands(cmd, want):
+    assert previews.detect_previews(_bash(cmd)) == want
+
+
+def test_deeply_nested_substitution_does_not_crash():
+    assert previews.detect_previews(_bash('echo "$(' * 4000)) == []
+    assert previews.detect_previews(_bash("sh -c \"" * 4000)) == []
+
+
+def _fast(target, budget=0.5):
+    import time
+    t = time.perf_counter()
+    previews.detect_previews(_bash(target))
+    assert time.perf_counter() - t < budget
+
+
+def test_many_quotes_is_linear():
+    _fast("echo" + ' "a"' * 25000)
+
+
+@pytest.mark.parametrize("unit", ["$((", " ((", '"$(', "`", "'", '"', "<<E ", "\\\n"])
+def test_repeated_unclosed_openers_are_linear(unit):
+    _fast("echo " + unit * (100000 // len(unit)))
+
+
+def test_long_whitespace_label_is_linear():
+    import time
+    big = "superlite-cli preview 3000 a" + " " * 100000 + "b"
+    _fast(big)
+    t = time.perf_counter()
+    assert previews._PATTERN.match(big)
+    assert time.perf_counter() - t < 0.5
+
+
+def test_target_is_capped_but_head_still_detected():
+    big = "superlite-cli preview 3000 web; " + "echo x; " * 20000 + "superlite-cli preview 4000"
+    assert previews.detect_previews(_bash(big)) == [(3000, "web")]
+
+
+@pytest.mark.parametrize("cmd, want", [
+    ("superlite-cli preview 3000 app 2", (3000, "app 2")),
+    ("superlite-cli preview 3000 app 2 >log", (3000, "app 2")),
+    ("superlite-cli preview 3000 a  12<in", (3000, "a")),
+    ("superlite-cli preview 3000 'my app' 2>&1", (3000, "my app")),
+])
+def test_label_fd_rules(cmd, want):
+    assert previews.detect_preview(_bash(cmd)) == want
+
+
+@pytest.mark.parametrize("h", [
+    "0123456789ab-3000\n.preview.ex", "0123456789ab-3000.preview.ex:\u00b2",
+    "0123456789ab-3000\n", "0123456789ab-3000.preview.ex:3\u0663", "0123456789ab-3000 .preview.ex",
+    "0123456789ab-3000.prevıew.ex",
+])
+def test_parse_rejects_newline_unicode_digits_and_non_ascii(h):
+    assert parse_preview_host(h, "preview.ex") is None
+    assert parse_preview_host("0123456789ab-3000.preview.ex:8080", "preview.ex") == ("t_0123456789ab", 3000)

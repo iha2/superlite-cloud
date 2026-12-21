@@ -12,21 +12,25 @@ from urllib.parse import urlsplit
 
 # --- hosts ---------------------------------------------------------------
 
-_LABEL = re.compile(r"^([0-9a-f]{12})-([1-9][0-9]{0,4})$")
+_LABEL = re.compile(r"([0-9a-f]{12})-([1-9][0-9]{0,4})")
+
+
+def _ascii_digits(s: str) -> bool:
+    return s.isascii() and s.isdigit()
 
 
 def parse_preview_host(host: str, domain: str) -> tuple[str, int] | None:
     host = host.strip().lower()
-    if host.count(":") > 1:
+    if not host.isascii() or any(c.isspace() for c in host) or host.count(":") > 1:
         return None
     if ":" in host:
         host, _, hp = host.partition(":")
-        if not hp.isdigit():
+        if not _ascii_digits(hp):
             return None
     suffix = "." + domain.lower()
     if not host.endswith(suffix):
         return None
-    m = _LABEL.match(host[: -len(suffix)])
+    m = _LABEL.fullmatch(host[: -len(suffix)])
     if not m:
         return None
     port = int(m.group(2))
@@ -66,7 +70,7 @@ def bare_host(host: str) -> str:
     """Canonical host claim: lowercased, any :port removed."""
     host = host.strip().lower()
     head, sep, tail = host.rpartition(":")
-    return head if sep and tail.isdigit() else host
+    return head if sep and _ascii_digits(tail) else host
 
 
 def preview_domain(settings) -> str:
@@ -86,26 +90,99 @@ def url_template(settings) -> str:
 # An announce is `superlite-cli preview <port> [label]` (bare, any path ending in superlite-cli, or the
 # plugin's quoted-path form `bash "$SUPERLITE/.../superlite-cli" preview`) at a command position:
 # `_commands` splits the call into simple commands at unquoted `; & | && || ( ) $( ` { }` and newlines,
-# drops unquoted `#` comments, skips heredoc bodies (`<<`, `<<-`, quoted or not; not `<<<`) through their
-# delimiter line, and looks inside `bash|sh|zsh -c '...'` (Codex wraps commands so).
+# joins `\<newline>` continuations, drops unquoted `#` comments, skips heredoc bodies (`<<`, `<<-`, quoted
+# or not; not `<<<`, nor `<<` inside `$((...))`/`((...))` arithmetic) through their delimiter line, and
+# parses `"$(...)"`/`` "`...`" `` inside double quotes, and `bash|sh|zsh -c '...'` bodies (Codex wraps
+# commands so), as commands of their own (nesting beyond _NEST_MAX levels is not looked into).
 # `_PATTERN` then needs the CLI first in a command, after only `VAR=val` assignments, `env`/`exec`/
 # `command`/`nohup`, shell keywords (`then`, `do`...) or `bash`/`sh`. So `echo superlite-cli preview 3000`,
 # `grep ... superlite-cli preview` and comments never match. A CLI path held in a variable
-# (`bash "$CLI" preview 3000`) is not recognised. The label ends at a redirect, including a fd digit after
-# a space (`dashboard 2>&1` -> "dashboard", `v2>log` -> "v2"), or at the end of the command.
+# (`bash "$CLI" preview 3000`) is not recognised. The label (group 2) runs to a redirect `<`/`>` or the end
+# of the command; `_label_of` then drops a fd number glued to that redirect after a space
+# (`dashboard 2>&1` -> "dashboard", `v2>log` -> "v2"). Every part is linear: no lazy/nested quantifier
+# can backtrack over the label. Only the first _TARGET_MAX characters of a call are parsed
+# (announcements are short; this bounds the work on huge generated scripts).
 _PATTERN = re.compile(
     r"^\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S*|env|exec|command|nohup|then|do|else|elif|if|while|until|!)\s+)*"
     r"(?:(?:\S*/)?(?:bash|sh|zsh)\s+)?[\"']?(?:[^\s\"';&|]*/)?superlite-cli[\"']?"
-    r"\s+preview\s+([1-9][0-9]{0,4})(?![0-9])(?:\s+(.*?))??\s*(?=$|[<>]|\s[0-9]+[<>])",
+    r"\s+preview\s+([1-9][0-9]{0,4})(?![0-9])(?:\s+([^<>]*))?(?=$|[<>])",
     re.S,
 )
 _WRAP = re.compile(r"^\s*(?:\S*/)?(?:bash|sh|zsh|dash)\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*c[A-Za-z]*\s+$")
+_WRAP_MAX = 256  # chunks; a `bash -lc ` prefix is far shorter, so longer buffers skip the regex
+_NEST_MAX = 16
+_ARITH_MAX = 256  # an arithmetic body longer than this is not looked for (keeps unclosed `$((` runs linear)
+_TARGET_MAX = 16384
 
 
-def _commands(text: str) -> list[str]:
+def _label_of(match: re.Match) -> str:
+    raw = match.group(2) or ""
+    if match.end() < len(match.string) and raw[-1:].isdigit():  # ends at a redirect: `... 2>&1`
+        head = raw.rstrip("0123456789")
+        if not head or head[-1].isspace():
+            raw = head
+    return raw
+
+
+def _arith_end(text: str, j: int) -> int:
+    """Index after the `))` closing an arithmetic `((` whose body starts at j, or -1 if it is not one."""
+    depth = 0
+    stop = min(len(text), j + _ARITH_MAX)
+    while j < stop:
+        ch = text[j]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            if depth == 0:
+                return j + 2 if text.startswith("))", j) else -1
+            depth -= 1
+        j += 1
+    return -1
+
+
+def _subst_end(text: str, j: int) -> int:
+    """Index of the `)` closing a `$(` whose body starts at j (quote-aware), or len(text)."""
+    depth = 1
+    while j < len(text):
+        ch = text[j]
+        if ch == "\\":
+            j += 2
+            continue
+        if ch == "'":
+            k = text.find("'", j + 1)
+            j = len(text) if k < 0 else k + 1
+            continue
+        if ch == '"':
+            k = _dq_end(text, j + 1)
+            j = len(text) if k < 0 else k + 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return j
+        j += 1
+    return len(text)
+
+
+def _tick_end(text: str, j: int) -> int:
+    while j < len(text):
+        if text[j] == "\\":
+            j += 2
+            continue
+        if text[j] == "`":
+            return j
+        j += 1
+    return len(text)
+
+
+def _commands(text: str, nest: int = 0) -> list[str]:
     """The simple commands of a shell line, in order, with comments dropped and `sh -c` bodies opened."""
     out: list[str] = []
     buf: list[str] = []
+    if nest > _NEST_MAX:
+        return out
 
     def flush():
         seg = "".join(buf).strip()
@@ -113,7 +190,7 @@ def _commands(text: str) -> list[str]:
             out.append(seg)
         buf.clear()
 
-    i, n, dq, depth = 0, len(text), False, 0
+    i, n, dq = 0, len(text), False
     heredocs: list[tuple[str, bool]] = []  # (delimiter, strip tabs) whose bodies start at the next newline
     while i < n:
         ch = text[i]
@@ -122,40 +199,52 @@ def _commands(text: str) -> list[str]:
             i = _skip_heredocs(text, i + 1, heredocs)
             heredocs.clear()
             continue
+        if ch == "\\" and text.startswith("\n", i + 1):
+            i += 2  # line continuation: outside single quotes the pair is removed
+            continue
         if ch == "\\" and i + 1 < n:
             buf.append(text[i:i + 2])
             i += 2
             continue
+        if text.startswith("$((", i) or (text.startswith("((", i) and not dq and (not buf or buf[-1][-1:].isspace())):
+            start = i + (3 if ch == "$" else 2)
+            end = _arith_end(text, start)
+            if end > 0:
+                buf.append(text[i:end])  # arithmetic: `<<` is a shift, nothing inside runs
+                i = end
+                continue
         if dq:
             if ch == '"':
                 dq = False
                 buf.append(ch)
-            elif text.startswith("$(", i) or (ch == ")" and depth):
-                depth += 1 if ch == "$" else -1
-                flush()  # command substitution runs even inside double quotes
-                i += 2 if ch == "$" else 1
-                continue
-            elif ch == "`":
-                flush()
-                i += 1
+            elif text.startswith("$(", i) or ch == "`":
+                # command substitution runs even inside double quotes: its body is a fresh command line
+                start = i + (2 if ch == "$" else 1)
+                close = _subst_end(text, start) if ch == "$" else _tick_end(text, start)
+                out.extend(_commands(text[start:close], nest + 1))
+                buf.append(text[i:close + 1])
+                i = close + 1
                 continue
             else:
                 buf.append(ch)
             i += 1
             continue
         if ch in "'\"":
-            close = text.find("'", i + 1) if ch == "'" else _dq_end(text, i + 1)
-            if close < 0:
-                close = n
-            if _WRAP.match("".join(buf)):
+            if len(buf) <= _WRAP_MAX and _WRAP.match("".join(buf)):
+                close = text.find("'", i + 1) if ch == "'" else _dq_end(text, i + 1)
+                if close < 0:
+                    close = n
                 body = text[i + 1:close]
                 if ch == '"':
                     body = re.sub(r'\\(["\\$`])', r"\1", body)
                 buf.clear()
-                out.extend(_commands(body))
+                out.extend(_commands(body, nest + 1))
                 i = close + 1
                 continue
             if ch == "'":
+                close = text.find("'", i + 1)
+                if close < 0:
+                    close = n
                 buf.append(text[i:close + 1])
                 i = close + 1
                 continue
@@ -268,10 +357,10 @@ def detect_previews(event: dict) -> list[tuple[int, str]]:
     if not isinstance(target, str):
         return []
     found = []
-    for cmd in _commands(target):
+    for cmd in _commands(target[:_TARGET_MAX]):
         match = _PATTERN.match(cmd)
         if match and 1 <= int(match.group(1)) <= 65535:
-            found.append((int(match.group(1)), _clean_label(match.group(2))))
+            found.append((int(match.group(1)), _clean_label(_label_of(match))))
     return found
 
 
