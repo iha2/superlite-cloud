@@ -25,13 +25,19 @@ class GitCreds:
         except Rejected as e:
             raise Rejected(mask(str(e), [token])) from None
         last4 = _tail(token)
-        self._store.exec(
+        # One statement: the member check and the write are atomic, so a removal that lands while the host
+        # check is pending can't be undone by this upsert (removal deletes the rows; started_by keeps the id).
+        wrote = self._store.exec(
             "INSERT INTO git_credentials(member,host,ciphertext,last4,login,name,email,source,expires_at,set_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(member,host) DO UPDATE SET ciphertext=excluded.ciphertext, "
+            "SELECT ?,?,?,?,?,?,?,?,?,? WHERE EXISTS "
+            "(SELECT 1 FROM members WHERE id=? AND COALESCE(removed,0)=0) "
+            "ON CONFLICT(member,host) DO UPDATE SET ciphertext=excluded.ciphertext, "
             "last4=excluded.last4, login=excluded.login, name=excluded.name, email=excluded.email, "
             "source=excluded.source, expires_at=excluded.expires_at, set_at=excluded.set_at",
             (member, host, self._vault.seal(token), last4, acct.login, acct.name, email, source,
-             acct.expires_at, datetime.now(timezone.utc).isoformat()))
+             acct.expires_at, datetime.now(timezone.utc).isoformat(), member))
+        if not wrote:
+            raise Rejected("no such member")
         return {"host": host, "login": acct.login, "last4": last4, "source": source,
                 "expires_at": acct.expires_at}
 

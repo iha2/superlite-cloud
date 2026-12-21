@@ -20,6 +20,8 @@ def _validate(host, token, email):
 @pytest.fixture
 def env(tmp_path):
     st = Store(str(tmp_path / "s.db"))
+    for mid in ("m1", "m2"):  # bare member rows: save writes only for a present, not-removed member
+        st.exec("INSERT INTO members(id,workspace,handle,email,role) VALUES(?,'w0',?,NULL,'member')", (mid, mid))
     return st, GitCreds(st, Vault(st, "master"), _validate)
 
 
@@ -139,3 +141,36 @@ def test_bitbucket_cross_member_isolation(env):
     _, gc = env
     gc.save("m1", "bitbucket", "ATATTgood9012", email="ada@x.io")
     assert gc.for_run("m2", "bitbucket") is None and gc.list("m2") == []
+
+
+def test_save_for_unknown_member_writes_nothing(env):
+    st, gc = env
+    with pytest.raises(Rejected, match="no such member"):
+        gc.save("ghost", "github", TOK)
+    assert st.query("SELECT * FROM git_credentials") == []
+
+
+def test_save_for_removed_member_writes_nothing(env):
+    st, gc = env
+    admin = members.create_member(st, "w1", "boss", "boss@example.com", "admin")
+    mid = members.create_member(st, "w1", "pat", "pat@example.com", "member")
+    members.remove(st, mid, admin)
+    with pytest.raises(Rejected, match="no such member"):
+        gc.save(mid, "github", TOK)
+    assert st.query("SELECT * FROM git_credentials") == []
+
+
+def test_member_removed_while_validation_pending_writes_nothing(tmp_path):
+    """C3: removal lands between the host check and the write; the credential must not come back."""
+    st = Store(str(tmp_path / "s.db"))
+    admin = members.create_member(st, "w1", "boss", "boss@example.com", "admin")
+    mid = members.create_member(st, "w1", "pat", "pat@example.com", "member")
+
+    def racing_validate(host, token, email):
+        members.remove(st, mid, admin)
+        return SimpleNamespace(login="octo", name="Octo Cat", expires_at=None)
+
+    gc = GitCreds(st, Vault(st, "master"), racing_validate)
+    with pytest.raises(Rejected, match="no such member"):
+        gc.save(mid, "github", TOK)
+    assert st.query("SELECT * FROM git_credentials") == [] and gc.for_run(mid, "github") is None
