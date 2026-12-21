@@ -489,3 +489,30 @@ def test_label_fd_rules(cmd, want):
 def test_parse_rejects_newline_unicode_digits_and_non_ascii(h):
     assert parse_preview_host(h, "preview.ex") is None
     assert parse_preview_host("0123456789ab-3000.preview.ex:8080", "preview.ex") == ("t_0123456789ab", 3000)
+
+
+@pytest.mark.parametrize("cmd, want", [
+    ("echo $(date) superlite-cli preview 3000", []),
+    ("echo `date` superlite-cli preview 3000", []),
+    ("echo ${x:-$(date)} superlite-cli preview 3000", []),
+    ('echo "$(date)"; superlite-cli preview 3001', [(3001, "")]),
+    ('x="$(pwd)" superlite-cli preview 3002', [(3002, "")]),
+    ("x=$(pwd) superlite-cli preview 3003", [(3003, "")]),
+    ("x=`pwd` superlite-cli preview 3003", [(3003, "")]),
+    ("(superlite-cli preview 3000)", [(3000, "")]),
+    ("echo $(superlite-cli preview 3004 a)", [(3004, "a")]),
+    ("echo $(cd x && superlite-cli preview 3005)", [(3005, "")]),
+    ("echo `superlite-cli preview 3006`", [(3006, "")]),
+    ('echo "$(cd x && superlite-cli preview 3042)"', [(3042, "")]),
+    ("echo $((1<<4)) superlite-cli preview 3007", []),
+    ("echo $((1<<4))\nsuperlite-cli preview 3008", [(3008, "")]),
+    ("echo $( (cd x; superlite-cli preview 3009) )", [(3009, "")]),
+])
+def test_unquoted_command_substitution_is_one_word(cmd, want):
+    assert previews.detect_previews(_bash(cmd)) == want
+
+
+def test_unclosed_unquoted_substitutions_stay_linear():
+    _fast("echo $(" * 20000)
+    _fast("echo `" * 20000)
+    _fast("$(a) " * 20000)

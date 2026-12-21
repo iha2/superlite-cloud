@@ -89,11 +89,12 @@ def url_template(settings) -> str:
 
 # An announce is `superlite-cli preview <port> [label]` (bare, any path ending in superlite-cli, or the
 # plugin's quoted-path form `bash "$SUPERLITE/.../superlite-cli" preview`) at a command position:
-# `_commands` splits the call into simple commands at unquoted `; & | && || ( ) $( ` { }` and newlines,
+# `_commands` splits the call into simple commands at unquoted `; & | && || ( ) { }` and newlines,
 # joins `\<newline>` continuations, drops unquoted `#` comments, skips heredoc bodies (`<<`, `<<-`, quoted
 # or not; not `<<<`, nor `<<` inside `$((...))`/`((...))` arithmetic) through their delimiter line, and
-# parses `"$(...)"`/`` "`...`" `` inside double quotes, and `bash|sh|zsh -c '...'` bodies (Codex wraps
-# commands so), as commands of their own (nesting beyond _NEST_MAX levels is not looked into).
+# parses `$(...)`/`` `...` `` (quoted or not; in the outer command each is one word) and
+# `bash|sh|zsh -c '...'` bodies (Codex wraps commands so) as commands of their own (nesting beyond
+# _NEST_MAX levels is not looked into).
 # `_PATTERN` then needs the CLI first in a command, after only `VAR=val` assignments, `env`/`exec`/
 # `command`/`nohup`, shell keywords (`then`, `do`...) or `bash`/`sh`. So `echo superlite-cli preview 3000`,
 # `grep ... superlite-cli preview` and comments never match. A CLI path held in a variable
@@ -270,11 +271,16 @@ def _commands(text: str, nest: int = 0) -> list[str]:
                 continue
         if ch == "&" and buf and buf[-1][-1:] in "<>":
             buf.append(ch)  # >&, <& are redirects, not separators
-        elif ch == "$" and text.startswith("$(", i):
-            flush()
-            i += 2
+        elif text.startswith("$(", i) or ch == "`":
+            # unquoted command substitution: its body is a command line of its own, and in the outer
+            # command it is one word (`echo $(date) superlite-cli ...` stays one `echo` command)
+            start = i + (2 if ch == "$" else 1)
+            close = _subst_end(text, start) if ch == "$" else _tick_end(text, start)
+            out.extend(_commands(text[start:close], nest + 1))
+            buf.append("_")
+            i = close + 1
             continue
-        elif ch in ";&|()`\n" or (ch in "{}" and at_word and (i + 1 >= n or text[i + 1].isspace() or ch == "}")):
+        elif ch in ";&|()\n" or (ch in "{}" and at_word and (i + 1 >= n or text[i + 1].isspace() or ch == "}")):
             flush()
         else:
             buf.append(ch)
