@@ -70,3 +70,15 @@ def test_limit_settings():
     for k, v in (("SLCLOUD_RUN_IDLE_MINUTES", "-1"), ("SLCLOUD_RUN_MAX_HOURS", "x")):
         with pytest.raises(ValueError):
             load_settings({**base, k: v})
+
+
+def test_limits_cover_teardown(env):
+    """An agent that hangs after its result is still killed by the idle limit; its result stands."""
+    import time as _t
+    env.deps.settings.run_idle_minutes = 0.02  # 1.2 s
+    set_claude(env, "print(json.dumps({'type': 'result', 'session_id': 's_1', 'result': 'ok',"
+                    " 'is_error': False}), flush=True)\ntime.sleep(60)\n")
+    t0 = _t.monotonic()
+    r = worker.run_task(submit(env, "Fix the login redirect"), env.deps)
+    assert _t.monotonic() - t0 < 30
+    assert r.status == "done", r.error

@@ -143,12 +143,6 @@ def test_reopen_before_retain_keeps_dir(env, monkeypatch):
     assert os.path.isdir(run_dir(env, t.id))
 
 
-def test_reopened_only_for_live_status(env):
-    t = submit(env, "x")
-    assert worker._reopened(t, env.deps, "done") is True  # submitted run is queued
-    assert worker._reopened(t, env.deps, "cancelled") is False
-
-
 def _victim(env, name="victim"):
     d = os.path.join(os.path.dirname(env.deps.settings.work_dir), name)
     os.makedirs(d, exist_ok=True)
@@ -221,3 +215,45 @@ def test_run_task_never_rmtrees_outside_run_dir(env, monkeypatch, bad):
     wd = env.deps.settings.work_dir
     assert all(os.path.dirname(os.path.normpath(p)) == os.path.normpath(wd) and p == os.path.join(wd, os.path.basename(p))
                and worker._RUN_DIR.fullmatch(os.path.basename(p)) for p in removed)
+
+
+def _claim_lands_during_delete(env, t, monkeypatch):
+    """Between the cleanup's decision and its delete, a reopen is claimed and starts a new checkout."""
+    real = worker._drop_detached
+
+    def reopen_then_drop(paths):
+        env.eng.reopen(t.id, env.chris, "again")
+        env.eng.claim()
+        os.makedirs(run_dir(env, t.id), exist_ok=True)
+        open(os.path.join(run_dir(env, t.id), "new.txt"), "w").close()
+        real(paths)
+
+    monkeypatch.setattr(worker, "_drop_detached", reopen_then_drop)
+
+
+def test_sweep_never_deletes_a_newly_claimed_checkout(env, monkeypatch):
+    t = submit(env, "first thing")
+    worker.run_task(t, env.deps)
+    past = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    env.store.exec("UPDATE tasks SET retain_until=? WHERE id=?", (past, t.id))
+    _claim_lands_during_delete(env, t, monkeypatch)
+    assert worker._expire_retained(env.deps) == 1
+    assert os.path.isfile(os.path.join(run_dir(env, t.id), "new.txt"))
+    assert not [n for n in os.listdir(env.deps.settings.work_dir) if n.startswith(".trash")]
+
+
+def test_final_cleanup_never_deletes_a_newly_claimed_checkout(env, monkeypatch):
+    env.deps.settings.retain_hours = 0
+    t = submit(env, "first thing")
+    _claim_lands_during_delete(env, t, monkeypatch)
+    worker.run_task(t, env.deps)
+    assert os.path.isfile(os.path.join(run_dir(env, t.id), "new.txt"))
+
+
+def test_sweep_drops_branch_state_of_deleted_runs(env):
+    gs = os.path.join(env.deps.settings.data_dir, "gitstate")
+    os.makedirs(os.path.join(gs, "t_0123456789ab"))
+    t = submit(env, "first thing")
+    os.makedirs(os.path.join(gs, t.id))
+    worker._expire_retained(env.deps)
+    assert not os.path.exists(os.path.join(gs, "t_0123456789ab")) and os.path.isdir(os.path.join(gs, t.id))

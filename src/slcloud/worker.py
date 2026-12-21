@@ -29,7 +29,7 @@ from slcloud.capture import Capture
 from slcloud.drivers import get_driver
 from slcloud.drivers.base import usage_of
 from slcloud.errors import Rejected
-from slcloud.sandbox import Job, Mount, remove_state
+from slcloud.sandbox import Job, Mount, remove_state, state_root
 from slcloud.vault import mask
 
 PLAN_MARK = PLAN_MARKER
@@ -52,6 +52,61 @@ def _safe_remove(work_dir: str, tid) -> None:
     else:
         shutil.rmtree(run_dir, ignore_errors=True)
     remove_state(run_dir)
+
+
+_TRASH = ".trash-"
+
+
+def _remove_if(deps, tid, check_sql: str, params: tuple, update_sql: str | None = None) -> bool:
+    """Remove a run's dir and agent state only while `check_sql` still finds its row, with no reopen
+    or claim able to land in between: inside one write transaction the row is re-checked, updated, and
+    the paths are renamed aside; they are deleted after the commit. A reopen that lands after it then
+    finds no dir and rebuilds. True if removed."""
+    if not isinstance(tid, str) or not _RUN_DIR.fullmatch(tid):
+        return False
+    work_dir, store = deps.settings.work_dir, deps.engine.store
+    moved: list[str] = []
+    with store._lock:
+        db = store._db
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            if db.execute(check_sql, params).fetchone() is None:
+                db.rollback()
+                return False
+            if update_sql:
+                db.execute(update_sql, (tid,))
+            tag = f"{_TRASH}{tid}-{uuid.uuid4().hex[:8]}"
+            run_dir = os.path.join(work_dir, tid)
+            for src, dst in ((run_dir, os.path.join(work_dir, tag)),
+                             (state_root(run_dir), os.path.join(os.path.dirname(state_root(run_dir)), tag))):
+                if os.path.lexists(src):
+                    os.rename(src, dst)
+                    moved.append(dst)
+            db.commit()
+        except BaseException:
+            db.rollback()
+            for dst in moved:  # put back what moved, so a failed attempt never half-detaches
+                try:
+                    os.rename(dst, os.path.join(os.path.dirname(dst), tid))
+                except OSError:
+                    pass
+            raise
+    _drop_detached(moved)
+    return True
+
+
+def _drop_detached(paths: list[str]) -> None:
+    """Delete renamed-aside run paths; a symlink is unlinked, never followed."""
+    for p in paths:
+        if os.path.islink(p):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+        else:
+            shutil.rmtree(p, ignore_errors=True)
+
+
 # The factory identity: it commits every run, but never authors one (the starter does).
 _GIT_ENV = {"GIT_TERMINAL_PROMPT": "0", "GIT_AUTHOR_NAME": "superlite",
             "GIT_AUTHOR_EMAIL": "superlite@localhost", "GIT_COMMITTER_NAME": "superlite",
@@ -330,18 +385,6 @@ def _exit_reason(r, text: str | None = None) -> str:
     return redact(f"{head}: {detail}" if detail else head)
 
 
-def _reopened(task, deps: Deps, status: str | None) -> bool:
-    """True if a done or failed run was reopened before its dir could be retained: the dir is then
-    the reopened run's to reuse or rebuild, and removing it here could delete a claimed run's checkout."""
-    if status not in ("done", "failed"):
-        return False
-    try:
-        rows = deps.engine.store.query("SELECT status FROM tasks WHERE id=?", (task.id,))
-        return bool(rows) and rows[0]["status"] in ("queued", "running", "waiting")
-    except Exception:  # noqa: BLE001
-        return False
-
-
 def run_task(task, deps: Deps):
     run_dir = os.path.join(deps.settings.work_dir, task.id)
     keep, box, status = False, {}, None
@@ -361,8 +404,13 @@ def run_task(task, deps: Deps):
         _record_metrics(task, deps, status, box)
         _save_attempt(task, deps, status, box)
         _forget_unstarted(task, deps, status, box)
-        if not keep and not _retain(task, deps, status, box) and not _reopened(task, deps, status):
-            _safe_remove(deps.settings.work_dir, task.id)
+        if not keep and not _retain(task, deps, status, box):
+            # Detached only while the row is still ended: a reopen claimed since owns the dir.
+            try:
+                _remove_if(deps, task.id, "SELECT 1 FROM tasks WHERE id=? AND status NOT IN "
+                                          "('queued','running','waiting')", (task.id,))
+            except Exception:  # noqa: BLE001 - housekeeping: the sweep removes it later as an orphan or expiry
+                _log.warning("Unable to remove run dir %s", task.id, exc_info=True)
 
 
 def _num(v) -> float:
@@ -812,7 +860,9 @@ def _run_task(task, deps: Deps, run_dir: str, box: dict | None = None):
     finally:
         if tokdir:
             _remove_attempt(tokdir, fd)
-        if getattr(out, "status", None) != "waiting":  # the task's last attempt: drop its state
+        # Waiting, done and failed runs can run again (an answer, a reopen) and must still know which
+        # branch they pushed; the sweep drops the record once the run is deleted.
+        if getattr(out, "status", None) not in ("waiting", "done", "failed"):
             _drop_branch_before(deps, task.id)
 
 
@@ -911,7 +961,10 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
         if not task.base or task.base.startswith("-") or any(c.isspace() or ord(c) < 32 for c in task.base):
             return _fail(task, deps, "invalid base")  # never let a base act as a git option
         state = {"name": task.name}
-        resuming = bool(task.session and task.answer) and os.path.isdir(run_dir)
+        # A reopened run's kept checkout is reused even when its session was dropped (a launch
+        # failure): _session_alive then starts a fresh session there instead of re-cloning.
+        kept = getattr(task, "reopens", 0) > 0 and os.path.isdir(os.path.join(run_dir, ".git"))
+        resuming = bool((task.session or kept) and task.answer) and os.path.isdir(run_dir)
         pushed_gate = bool(_published(cache, task.id)) if resuming else False
         if resuming and getattr(task, "reopens", 0) > 0 and isinstance(task.result, dict):
             pushed_gate = pushed_gate or bool(task.result.get("pushed"))  # its own branch is its own
@@ -1019,33 +1072,35 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
                                 daemon=True)
         pump.start()
         end = None
-        try:
-            for line in driver.lines():
-                box["started"] = True  # the agent ran: its session is real
-                dog.seen()
-                for ev in driver.events(line):
-                    end = _turn_end(ev) or end
-                    if _turn_end(ev) is None:
-                        cap.feed(ev)
-                        _announce(task, deps, ev, secrets)
-                if end or cancel.is_set():
-                    break
+        try:  # the limits hold through teardown too: agent jobs have no timeout of their own
+            try:
+                for line in driver.lines():
+                    box["started"] = True  # the agent ran: its session is real
+                    dog.seen()
+                    for ev in driver.events(line):
+                        end = _turn_end(ev) or end
+                        if _turn_end(ev) is None:
+                            cap.feed(ev)
+                            _announce(task, deps, ev, secrets)
+                    if end or cancel.is_set():
+                        break
+            finally:
+                stop.set()
+                pump.join(5)
+                if _cancelled(task, deps):
+                    cancel.set()
+                    _kill(driver)
+                else:
+                    cap.flush()
+                    driver.stop()
+            proc = getattr(driver, "proc", None)
+            r = proc.wait() if proc is not None else None
         finally:
             dog.stop()
-            stop.set()
-            pump.join(5)
-            if _cancelled(task, deps):
-                cancel.set()
-                _kill(driver)
-            else:
-                cap.flush()
-                driver.stop()
-        proc = getattr(driver, "proc", None)
-        r = proc.wait() if proc is not None else None
         sb.clear()  # the turn's container is gone; the preview is stopped
         if cancel.is_set() or _cancelled(task, deps):
             return _gone(task, deps)
-        if dog.why:
+        if dog.why and end is None:  # a hang after the result only cost the teardown: the result stands
             return _fail(task, deps, dog.why)
         if r is not None and r.timed_out:
             return _fail(task, deps, "timed out")
@@ -1171,11 +1226,9 @@ def _expire_retained(deps: Deps) -> int:
         tid = row["id"]
         if not _RUN_DIR.fullmatch(tid):
             continue
-        n = store.exec("UPDATE tasks SET session=NULL, retain_until=NULL WHERE id=? "
-                       "AND status IN ('done','failed') AND retain_until IS NOT NULL AND retain_until<=?",
-                       (tid, now))
-        if n == 1:
-            _safe_remove(st.work_dir, tid)
+        if _remove_if(deps, tid, "SELECT 1 FROM tasks WHERE id=? AND status IN ('done','failed') "
+                                 "AND retain_until IS NOT NULL AND retain_until<=?", (tid, now),
+                      "UPDATE tasks SET session=NULL, retain_until=NULL WHERE id=?"):
             removed += 1
     try:
         names_ = os.listdir(st.work_dir)
@@ -1188,6 +1241,17 @@ def _expire_retained(deps: Deps) -> int:
             continue
         _safe_remove(st.work_dir, name)
         removed += 1
+    for name in names_:  # leftovers of a delete that died midway
+        if name.startswith(_TRASH):
+            _drop_detached([os.path.join(st.work_dir, name)])
+    gitstate = os.path.join(st.data_dir, "gitstate")
+    try:
+        kept = os.listdir(gitstate)
+    except OSError:
+        kept = []
+    for name in kept:  # a done or failed run keeps its pre-run branch record until it is deleted
+        if _RUN_DIR.fullmatch(name) and not store.query("SELECT 1 FROM tasks WHERE id=?", (name,)):
+            shutil.rmtree(os.path.join(gitstate, name), ignore_errors=True)
     return removed
 
 

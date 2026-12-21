@@ -97,7 +97,7 @@ e.g. load_settings({"SLCLOUD_MASTER_KEY": "k"}).retain_hours -> 12; with SLCLOUD
 **Model:** sonnet
 **Consumes:** none
 **Produces:** Engine.reopen(task_id: str, member: str, text: str) -> Task
-e.g. reopen("t_1", "m_1", "fix the test") on a failed run -> Task(status="queued", answer="fix the test", reopens=1); events gain status {"to": "queued"} then reopened {"from": "failed", "by": "m_1", "text": "fix the test"}
+e.g. reopen("t_1", "m_1", "fix the test") on a failed run -> Task(status="queued", answer="fix the test", reopens=1); events gain status {"to": "queued"} then reopened {"from": "failed", "by": "m_1", "text": "fix the test", "error": "<the cleared error, when there was one>"}; the event text is `adapters.redact`ed, `answer` keeps it whole (PR #21 review)
 e.g. reopen on a cancelled run -> raises Conflict("<name> was cancelled; cancelled runs are final")
 e.g. reopen when a live run in the same workspace+repo holds the name -> raises Conflict("name in use")
 **Review Focus:** `test_reopen_cas_vs_delete`: run done, the row is deleted first -> reopen raises NotFound and no event is inserted; `test_reopen_running_raises`: status running -> BadTransition, row unchanged; `test_reopen_clears_error`: failed run with error "boom" -> error None, result kept; `test_reopen_increments`: two reopen cycles -> reopens == 2.
@@ -136,6 +136,7 @@ e.g. reopen raises Conflict("name in use") -> (409, {"error": "name in use"})
 **Consumes:** none
 **Produces:** reopen.brief(task, events: list[dict], message: str, plans: list[str] | None = None, max_events: int = 20, max_chars: int = 4000) -> str
 e.g. brief(Task(prompt="add login", status="failed", error="pytest failed"), [..30 events..], "try again") -> text with sections "Original request:\nadd login", "Final status: failed", "Why it ended: pytest failed", "Recent activity:" (last 20 events, one line each), "Your instruction:\ntry again"
+e.g. the worker calls it after the claim (row status running, error cleared): status and why then come from the latest `reopened` event's `from` and `error` (PR #21 review)
 e.g. plans=["docs/plans/x.md"] -> includes "Plan: docs/plans/x.md"
 **Review Focus:** `test_brief_trims_events`: 30 events of 500 chars -> recent-activity section <= 4000 chars, keeps the newest; `test_brief_why_from_event`: error None, last event kind "error" data {"text": "exit 2"} -> "Why it ended: exit 2"; `test_brief_done_no_error`: done run -> no "Why it ended" line; `test_brief_skips_status_noise`: `status` events are omitted from recent activity.
 **Test code:** named tests above.
@@ -155,7 +156,7 @@ e.g. one done run with retain_until 1h in the past and its run dir present -> re
 **Review Focus:** `test_done_keeps_dir_and_session`: done run -> run dir exists, `session` saved, retain_until ~ now+12h; `test_failed_keeps_dir`; `test_retain_zero_removes`: retain_hours 0 -> dir removed as today, retain_until NULL; `test_waiting_unchanged`; `test_cancelled_removes_dir`; `test_sweep_expired_only`: one expired, one in window, one running -> only the expired dir removed; `test_sweep_orphan_dir`: dir `t_0123456789ab` with no tasks row -> removed, dir `keepme` untouched; `test_terminal_usage_saved`: done run -> one `run_usage` row for that attempt, so a later reopen sums it.
 **Test code:** named tests above, using the `env` fixture pattern from tests/test_worker.py (import it or copy its fake claude/CLI).
 **Steps:** failing tests, implement, pass.
-**Notes:** `run_task` finally: on done/failed with retain_hours>0, keep the dir and `UPDATE tasks SET session=COALESCE(?,session), retain_until=? WHERE id=? AND status IN ('done','failed')` with the driver's session (`getattr(box.get("driver"), "session", None)`); else rmtree as now. After `_record_metrics` for done/failed, `metrics.save_usage` that attempt's usage (skip when `box["usage_saved"]`). `_expire_retained` runs from the `loop_once` cleanup branch before `_cleanup`; `now` is `deps.clock()` as UTC isoformat; orphan dirs match `^t_[0-9a-f]{12}$`.
+**Notes:** `run_task` finally: on done/failed with retain_hours>0, keep the dir and `UPDATE tasks SET session=COALESCE(?,session), retain_until=? WHERE id=? AND status IN ('done','failed')` with the driver's session (`getattr(box.get("driver"), "session", None)`); else remove the dir. Every removal (here and in `_expire_retained`) re-checks the row, updates it and renames the paths aside inside one `BEGIN IMMEDIATE` transaction, and deletes them after the commit (`_remove_if`), so a reopen claimed in between never loses its checkout. The agent jobs' limits (`_Watchdog`) hold through teardown. Waiting, done and failed runs keep their `gitstate/<id>/branch-before` record; the sweep drops it once the row is gone (PR #21 review). After `_record_metrics` for done/failed, `metrics.save_usage` that attempt's usage (skip when `box["usage_saved"]`). `_expire_retained` runs from the `loop_once` cleanup branch before `_cleanup`; `now` is `deps.clock()` as UTC isoformat; orphan dirs match `^t_[0-9a-f]{12}$`.
 
 ### T7 rebuild start point · Complexity 3 · Est. context 28k
 **Owns:** src/slcloud/rebuild.py, tests/test_rebuild.py
@@ -188,7 +189,7 @@ e.g. was_pushed(store, Task(id="t_1", result={"pushed": True})) -> True; was_pus
 **Review Focus:** `test_reopen_resumes_retained`: reopened retained run -> driver started with the saved session and prompt = message; `test_reopen_rebuild_from_final`: dir gone, reopens 1 -> clone at the final sha, prompt starts with the brief header, its own pushed branch is not renamed; `test_rebuild_fallback_base`: start point "base" -> starts at the pinned base with notice "rebuilt from the base; the final commit was gone".
 **Test code:** named tests above.
 **Steps:** failing tests, implement, pass.
-**Notes:** runs after T4 (same file). In the fresh branch: `rebuild = getattr(task, "reopens", 0) > 0 and not resuming`; under the cache lock, before clearing the filestore row, `pushed_gate = rebuild.was_pushed(...)`; `sha, src = rebuild.start_point(cache, task)`; `start = sha or pinned or task.base`; keep the base pin; prompt = `reopen.brief(task, eng.events(task.id), task.answer or "", plans)` with plans from the filestore row.
+**Notes:** runs after T4 (same file). In the fresh branch: `rebuild = getattr(task, "reopens", 0) > 0 and not resuming`, where a reopened run with a kept checkout (`<run_dir>/.git`) resumes there even when its session was dropped (PR #21 review); under the cache lock, before clearing the filestore row, `pushed_gate = rebuild.was_pushed(...)`; `sha, src = rebuild.start_point(cache, task)`; `start = sha or pinned or task.base`; keep the base pin; prompt = `reopen.brief(task, eng.events(task.id), task.answer or "", plans)` with plans from the filestore row.
 
 ## Package: docs (file: encoding)
 

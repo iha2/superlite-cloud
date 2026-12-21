@@ -117,3 +117,18 @@ def test_state_paths_and_session_ids(tmp_path):
     assert ClaudeDriver.has_session(at, "s_1") is True
     assert ClaudeDriver.has_session(at, "s_2") is False
     assert ClaudeDriver.has_session(at, "../s_1") is False
+
+
+def test_kept_checkout_without_session_is_reused(env):
+    """A retained checkout whose session the row lost (a launch failure dropped it) is reused with a
+    fresh session; it is never deleted and re-cloned."""
+    t = finish(env)
+    env.store.exec("UPDATE tasks SET session=NULL WHERE id=?", (t.id,))
+    marker = os.path.join(run_dir(env, t.id), ".git", "kept-marker")
+    open(marker, "w").close()
+    r = reopen_run(env, t, "now add tests")
+    assert r.status == "done", r.error
+    assert "--resume" not in calls(env)[1]
+    assert os.path.exists(marker)
+    out = open(os.path.join(run_dir(env, t.id), "out.txt")).read()
+    assert reopen.INTRO_KEPT in out and "Final status: done" in out
