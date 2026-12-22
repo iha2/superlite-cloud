@@ -83,8 +83,10 @@ services:
       - server
     restart: unless-stopped
 
-# Sandbox containers started by the worker join this fixed-name network (--network slcloud-sandbox).
 networks:
+  # Declared because podman-compose refuses a service that lists `default` otherwise.
+  default: {}
+  # Sandbox containers started by the worker join this fixed-name network (--network slcloud-sandbox).
   slcloud-sandbox:
     name: slcloud-sandbox
     ipam:

@@ -9,11 +9,13 @@ def _load(name):
     return yaml.safe_load((ROOT / name).read_text())
 
 
-def test_networks_defined_in_both_files():
-    for f in ("compose.yaml", "compose.podman.yaml"):
-        net = _load(f)["networks"]["slcloud-sandbox"]
-        assert net["name"] == "slcloud-sandbox"
-        assert net["ipam"]["config"][0]["subnet"] == "10.89.42.0/24"
+def test_sandbox_network_defined_once():
+    # compose.podman.yaml is merged on top and must not repeat it: podman-compose appends the
+    # merged ipam lists and creates the subnet twice.
+    net = _load("compose.yaml")["networks"]["slcloud-sandbox"]
+    assert net["name"] == "slcloud-sandbox"
+    assert net["ipam"]["config"][0]["subnet"] == "10.89.42.0/24"
+    assert "networks" not in _load("compose.podman.yaml")
 
 
 def test_server_on_both_networks_worker_not_required():

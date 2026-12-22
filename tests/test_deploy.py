@@ -84,6 +84,17 @@ def test_podman_override_keeps_docker_cli_in_worker():
     assert "SLCLOUD_DOCKER_BIN=podman" not in (ROOT / "compose.podman.yaml").read_text()
 
 
+def test_default_network_declared():
+    # podman-compose refuses a service that lists `default` unless the file declares it.
+    assert "default" in _compose()["networks"]
+
+
+def test_podman_override_does_not_repeat_the_sandbox_subnet():
+    # podman-compose appends merged ipam lists, so a repeated subnet makes the network twice
+    # and the server fails to start ("File exists").
+    assert "networks" not in _podman()
+
+
 def test_env_example_leaves_compose_vars_commented():
     lines = (ROOT / ".env.example").read_text().splitlines()
     for var in ("SLCLOUD_PORT", "SLCLOUD_DOCKER_SOCK"):

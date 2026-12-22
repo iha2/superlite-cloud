@@ -92,3 +92,18 @@ def test_sandbox_subnet_refuses_ipv4_mapped_client(tmp_path):
     f = _front(tmp_path, sandbox_subnet="10.89.42.0/24")
     m = asyncio.run(_call(f, _scope("app.localhost", client="::ffff:10.89.42.7")))
     assert m[0]["status"] == 403 and f.proxy.calls == []
+
+
+def test_a_connection_from_the_servers_own_address_is_not_a_sandbox(tmp_path):
+    # Rootless Podman's port forwarder connects from inside the server's network namespace to one of
+    # its addresses, picked at random, so a browser on the host can arrive from the server's own
+    # sandbox-side IP. A sandbox never has that address, so the guard lets it through.
+    f = _front(tmp_path, sandbox_subnet="10.89.42.0/24")
+    own = {**_scope("app.localhost", client="10.89.42.2"), "server": ("10.89.42.2", 8787)}
+    asyncio.run(_call(f, own))
+    assert f.proxy.calls == ["/runs"]
+    other = {**_scope("app.localhost", client="10.89.42.7"), "server": ("10.89.42.2", 8787)}
+    assert asyncio.run(_call(f, other))[0]["status"] == 403
+    mapped = {**_scope("app.localhost", client="::ffff:10.89.42.2"), "server": ("10.89.42.2", 8787)}
+    asyncio.run(_call(f, mapped))
+    assert f.proxy.calls == ["/runs", "/runs"]
