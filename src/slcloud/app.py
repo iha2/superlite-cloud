@@ -55,6 +55,15 @@ def _under(path: str, tree: str) -> bool:
     return path == tree or path.startswith(tree + "/")
 
 
+def _ip(addr):
+    """The IP of an ASGI (host, port) pair, IPv4-mapped IPv6 as IPv4; None when there is none."""
+    try:
+        ip = ipaddress.ip_address((addr or ("",))[0])
+    except ValueError:
+        return None
+    return getattr(ip, "ipv4_mapped", None) or ip  # ::ffff:10.x must not slip past an IPv4 subnet
+
+
 class _Front:
     """Routes /web/api to the cookie JSON app, pages and /_next to the web proxy, the rest to the bearer app.
 
@@ -71,12 +80,13 @@ class _Front:
     def _from_sandbox(self, scope) -> bool:
         if self.subnet is None:
             return False
-        try:
-            ip = ipaddress.ip_address((scope.get("client") or ("",))[0])
-            ip = getattr(ip, "ipv4_mapped", None) or ip  # ::ffff:10.x must not slip past an IPv4 subnet
-            return ip in self.subnet
-        except ValueError:
+        ip = _ip(scope.get("client"))
+        if ip is None or ip not in self.subnet:
             return False
+        # A connection from the server's own address came from inside its own network namespace: rootless
+        # Podman's port forwarder connects that way, to one of the server's addresses picked at random, so a
+        # browser on the host can arrive from the server's sandbox-side IP. No sandbox has that address.
+        return ip != _ip(scope.get("server"))
 
     def _is_preview_host(self, scope) -> bool:
         if self.preview_app is None:

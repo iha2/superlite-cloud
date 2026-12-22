@@ -22,10 +22,5 @@ services:
     environment:
       SLCLOUD_DOCKER_BIN: docker
 
-# Same network as compose.yaml, repeated so the override is self-describing.
-networks:
-  slcloud-sandbox:
-    name: slcloud-sandbox
-    ipam:
-      config:
-        - subnet: 10.89.42.0/24
+# The networks come from compose.yaml alone: podman-compose appends merged ipam lists, so
+# repeating slcloud-sandbox here would create its subnet twice and stop the server starting.
