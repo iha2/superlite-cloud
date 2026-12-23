@@ -843,3 +843,40 @@ def test_lockout_landing_during_a_right_try_wins(env, monkeypatch):
     assert accounts.verify(PW, store.query("SELECT password FROM members WHERE id=?", (bob,))[0]["password"])
     assert other.get("/web/api/me").status_code == 200  # other sessions untouched
     assert store.query("SELECT count FROM sign_in_misses WHERE handle='bob'") == [{"count": accounts.MAX_MISSES}]
+
+
+def test_revoked_legacy_sid_is_never_reissued_by_any_route(tmp_path, monkeypatch):
+    """review: Copilot. If a competing sign-in revokes a pre-cutover plain `sid` while a request runs, no
+    response (here an early 400 for a bad body) re-issues it as __Host-sid over the fresh cookie."""
+    import time as _t
+    from slcloud.webapi import account as account_routes
+    store = Store(str(tmp_path / "h.db"))
+    settings = Settings(data_dir=str(tmp_path), db_path=str(tmp_path / "h.db"), work_dir=str(tmp_path / "w"),
+                        master_key="k", sandbox="process", public_url="https://testserver")
+    app = FastAPI()
+    app.include_router(webapi.make_router({"store": store, "settings": settings}))
+    ws = auth.create_workspace(store, "acme")
+    bob = members.create_member(store, ws, "bob", "bob@example.com", "member")
+    store.exec("UPDATE members SET password=? WHERE id=?", (accounts.hash_password(PW), bob))
+    legacy = accounts.sign_in(store, "bob", PW, _t.time() - 100)
+    store.exec("INSERT INTO meta(k, v) VALUES(?, ?)", ("host_cookie_cutover", str(_t.time() - 50)))
+    real_body = account_routes._body
+
+    async def body_then_revoked(request):  # the competing sign-in lands while the body is read
+        accounts.sign_out(store, legacy)
+        return await real_body(request)
+
+    monkeypatch.setattr(account_routes, "_body", body_then_revoked)
+    with TestClient(app, base_url="https://testserver") as c:
+        c.cookies.set("sid", legacy)
+        r = c.post("/web/api/me/password", content="{", headers={"Origin": "https://testserver",
+                                                                  "Content-Type": "application/json"})
+        assert r.status_code == 400
+        assert not [h for h in r.headers.get_list("set-cookie") if legacy in h]
+        monkeypatch.setattr(account_routes, "_body", real_body)
+        live = accounts.sign_in(store, "bob", PW, _t.time() - 100)  # a live legacy sid still migrates
+        c.cookies.clear()
+        c.cookies.set("sid", live)
+        r = c.get("/web/api/me")
+        assert r.status_code == 200 and any(h.startswith("__Host-sid=") and live in h
+                                            for h in r.headers.get_list("set-cookie"))
