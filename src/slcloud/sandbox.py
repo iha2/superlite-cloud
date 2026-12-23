@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import threading
@@ -49,13 +51,64 @@ def _text(v) -> str:
     return v.decode("utf-8", "replace") if isinstance(v, bytes) else v
 
 
+def _signal_group(p, sig: int) -> bool:
+    """Send `sig` to the process group that job `p` leads (started with start_new_session, so the group
+    id is its pid). False once the group is gone; from then on the id is never signalled again."""
+    pgid = p.pid
+    if getattr(p, "group_gone", False):
+        return False
+    try:
+        if p.returncode is not None:
+            # Reaped. The pid is not reused while the group has members, so a live process with that
+            # pid means our group is gone and the id is someone else's.
+            try:
+                os.getpgid(pgid)
+            except ProcessLookupError:
+                while os.waitpid(-pgid, os.WNOHANG)[0]:  # as PID 1 the orphans are ours to reap
+                    pass
+            else:
+                raise ProcessLookupError
+    except ChildProcessError:
+        pass
+    except ProcessLookupError:
+        p.group_gone = True
+        return False
+    try:
+        os.killpg(pgid, sig)
+    except ProcessLookupError:
+        p.group_gone = True
+        return False
+    except PermissionError:
+        pass  # macOS: only zombies left, not reaped yet
+    return True
+
+
+def _kill_group(p, timeout: float = 15) -> bool:
+    """SIGKILL the job's whole group. True only once every process in it is gone."""
+    end = time.monotonic() + timeout
+    while True:
+        p.poll()
+        if not _signal_group(p, signal.SIGKILL):
+            break
+        if time.monotonic() >= end:
+            return False
+        time.sleep(0.01)
+    try:
+        p.wait(max(0.0, end - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        return False
+    return True
+
+
 class Proc:
     """A running job with open stdin and line-buffered stdout."""
 
     def __init__(self, popen, timeout_s: int | None = None,
                  on_timeout: Callable[[], None] | None = None,
-                 on_kill: Callable[[], None] | None = None, name: str | None = None):
+                 on_kill: Callable[[], None] | None = None, name: str | None = None,
+                 group: bool = False):
         self._p = popen
+        self._group = group  # the job leads its own process group: kill all of it
         self.name = name
         self._on_kill = on_kill
         self._err: list[str] = []
@@ -112,7 +165,11 @@ class Proc:
 
     def kill(self) -> None:
         try:
-            self._p.kill()
+            if self._group:
+                self._p.poll()
+                _signal_group(self._p, signal.SIGKILL)
+            else:
+                self._p.kill()
         except (ProcessLookupError, OSError):
             pass
         if self._on_kill:
@@ -149,7 +206,7 @@ class ProcessRunner:
     def labelled(self) -> list:
         with self._lock:
             for name, (p, _) in list(self._live.items()):
-                if p.poll() is not None:
+                if p.poll() is not None and not _signal_group(p, 0):
                     del self._live[name]
             return [(name, labels["slcloud.run"], labels.get("slcloud.worker", ""))
                     for name, (_, labels) in self._live.items()]
@@ -161,9 +218,9 @@ class ProcessRunner:
             return True
         p = entry[0]
         try:
-            p.kill()
-            p.wait(timeout=15)
-        except (OSError, subprocess.TimeoutExpired):
+            if not _kill_group(p, 15):
+                return False
+        except OSError:
             return False
         with self._lock:
             self._live.pop(name, None)
@@ -186,40 +243,31 @@ class ProcessRunner:
 
     def run(self, job: Job, on_name: Callable[[str], None] | None = None) -> JobResult:
         env = self._env(job)
-        if "slcloud.run" in job.labels:
-            return self._run_tracked(job, env)
-        try:
-            p = subprocess.run(job.command, cwd=job.workdir, env=env, capture_output=True,
-                               text=True, timeout=job.timeout_s)
-        except subprocess.TimeoutExpired as e:
-            return JobResult(-1, _text(e.stdout), _text(e.stderr), True)
-        return JobResult(p.returncode, p.stdout, p.stderr, False)
-
-    def _run_tracked(self, job: Job, env: dict[str, str]) -> JobResult:
-        """run() over a Popen, so remove() can kill the job while it runs."""
         with subprocess.Popen(job.command, cwd=job.workdir, env=env, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, text=True) as p:
-            name = self._track(job, p)
+                              stderr=subprocess.PIPE, text=True, start_new_session=True) as p:
+            name = self._track(job, p)  # so remove() can kill a labelled job while it runs
             try:
                 out, err = p.communicate(timeout=job.timeout_s)
             except subprocess.TimeoutExpired as e:
-                p.kill()
-                p.wait()  # not communicate(): a grandchild can hold the pipes open long after
+                _kill_group(p)  # not communicate(): a process that left the group can hold the pipes
                 return JobResult(-1, _text(e.stdout), _text(e.stderr), True)
             except BaseException:
-                p.kill()
+                _kill_group(p)  # Ctrl-C in the terminal does not reach the job's own session
                 raise
             finally:
-                with self._lock:
-                    self._live.pop(name, None)
+                # A child that outlived the job stays listed, for remove() to end.
+                p.poll()
+                if name and not _signal_group(p, 0):
+                    with self._lock:
+                        self._live.pop(name, None)
         return JobResult(p.returncode, out, err, False)
 
     def start(self, job: Job, popen=subprocess.Popen,
               on_name: Callable[[str], None] | None = None) -> Proc:
         env = self._env(job)
-        p = _spawn(popen, job.command, cwd=job.workdir, env=env)
+        p = _spawn(popen, job.command, cwd=job.workdir, env=env, start_new_session=True)
         self._track(job, p)
-        return Proc(p, job.timeout_s)
+        return Proc(p, job.timeout_s, group=True)
 
 
 # Client settings the container CLI needs to find its daemon. Never job.env secrets.
@@ -242,8 +290,10 @@ class DockerRunner:
                  popen=subprocess.Popen, network: str = ""):
         self.gvisor = gvisor
         self.network = network
-        self._run = run
-        self._popen = popen
+        # Every CLI child gets its own session: a terminal Ctrl-C signals the worker's whole group, and
+        # the worker must still be able to stop its runs and remove their containers.
+        self._run = functools.partial(run, start_new_session=True)
+        self._popen = functools.partial(popen, start_new_session=True)
         self.docker_bin = docker_bin or os.environ.get("SLCLOUD_DOCKER_BIN") or "docker"
 
     def _cli_env(self) -> dict[str, str]:

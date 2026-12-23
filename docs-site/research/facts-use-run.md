@@ -91,7 +91,7 @@ Only facts with a source. Server paths are repo-root relative (`src/slcloud/...`
 ## Run lifecycle
 
 - Statuses: `queued`, `running`, `waiting`, `done`, `failed`, `cancelled`. (src: src/slcloud/engine.py:16-23)
-- Allowed moves: queued to running or cancelled; running to waiting, done, failed or cancelled; waiting to queued or cancelled; done, failed and cancelled are final. Any other move is rejected with `<from> -> <to>` (HTTP 409). (src: src/slcloud/engine.py:16-23, 173-174; src/slcloud/api.py:35-37)
+- Allowed moves: queued to running or cancelled; running to waiting, done, failed or cancelled; running back to queued when its worker crashed (`Engine.recover`) or stopped before starting it (`Engine.unclaim`); waiting to queued or cancelled; done, failed and cancelled are final. Any other move is rejected with `<from> -> <to>` (HTTP 409). (src: src/slcloud/engine.py:16-23, 173-174; src/slcloud/api.py:35-37)
 - Terminal statuses are `done`, `failed`, `cancelled`. (src: src/slcloud/stream.py:27; src/slcloud/runs.py:17)
 - Submit: the run is inserted as `queued` and a `status` event `{"to": "queued"}` is written. (src: src/slcloud/engine.py:96-100, 68-70)
 - Claim: the worker takes the oldest `queued` run and moves it to `running`; only one worker can win a given run. (src: src/slcloud/engine.py:149-163)
@@ -124,6 +124,7 @@ stateDiagram-v2
   running --> done: branch handed back
   running --> failed: error, timeout
   running --> cancelled: cancel
+  running --> queued: worker crashed
   waiting --> queued: approve
   waiting --> cancelled: cancel
   done --> [*]

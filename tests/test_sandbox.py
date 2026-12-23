@@ -534,3 +534,108 @@ def test_remove_waits_for_removal_in_progress(monkeypatch, finishes):
 
     assert DockerRunner(run=fake).remove("slcloud-ab12") is finishes
     assert now[0] <= 15.001 and all(0 < t <= 15 for t in inspects)
+
+
+# --- ProcessRunner ends the whole job, not only its first process ---
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def _reap(pid):
+    """Test cleanup: end a grandchild this test started, if the runner left it behind."""
+    if pid and _alive(pid):
+        os.kill(pid, 9)
+
+
+# The job's child, with its output redirected so it cannot hold the job's pipes open. Prints its pid.
+_CHILD = "sleep 120 >/dev/null 2>&1 & echo $!"
+
+
+@pytest.mark.parametrize("parent_exits", [False, True])
+def test_process_remove_kills_grandchild(tmp_path, parent_exits):
+    r, pid = ProcessRunner(), None
+    script = _CHILD if parent_exits else _CHILD + "; wait"
+    p = r.start(Job("x", ["sh", "-c", script], {}, str(tmp_path), labels=dict(_LABELS)))
+    try:
+        pid = int(next(p.lines()))
+        if parent_exits:
+            p.wait()
+        [(name, _, _)] = r.labelled()
+        assert r.remove(name) is True
+        _wait_for(lambda: not _alive(pid))
+        assert r.labelled() == []
+    finally:
+        p.kill()
+        _reap(pid)
+
+
+def test_process_handle_kill_kills_grandchild(tmp_path):
+    pid = None
+    p = ProcessRunner().start(Job("x", ["sh", "-c", _CHILD + "; wait"], {}, str(tmp_path)))
+    try:
+        pid = int(next(p.lines()))
+        p.kill()
+        assert p.wait().code != 0
+        _wait_for(lambda: not _alive(pid))
+    finally:
+        p.kill()
+        _reap(pid)
+
+
+@pytest.mark.parametrize("labels", [{}, _LABELS])
+def test_process_run_timeout_kills_grandchild(tmp_path, labels):
+    pid = None
+    try:
+        r = ProcessRunner().run(Job("x", ["sh", "-c", _CHILD + "; wait"], {}, str(tmp_path), timeout_s=1,
+                                    labels=dict(labels)))
+        pid = int(r.stdout)
+        assert r.timed_out
+        _wait_for(lambda: not _alive(pid))
+    finally:
+        _reap(pid)
+
+
+def test_process_finished_job_is_fine_to_end(tmp_path):
+    r = ProcessRunner()
+    p = r.start(Job("x", ["true"], {}, str(tmp_path), labels=dict(_LABELS)))
+    name = next(iter(r._live))
+    assert p.wait().code == 0
+    p.kill()
+    assert r.remove(name) is True and r.remove(name) is True and r.labelled() == []
+
+
+def test_docker_cli_children_leave_the_workers_process_group(tmp_path):
+    """Regression: a terminal Ctrl-C signalled the whole group and killed `docker run`, `rm` and the rest."""
+    log, cli = tmp_path / "calls", tmp_path / "docker"
+    cli.write_text(f"""#!{sys.executable}
+import os, sys
+verb = sys.argv[1]
+with open({str(log)!r}, "a") as f:
+    f.write(f"{{verb}} {{os.getpgrp()}}\\n")
+if verb == "info":
+    print("4 100")
+elif verb == "ps":
+    print("slcloud-a")
+elif verb == "inspect":
+    print('{{"slcloud.run": "t_1"}}')
+elif verb == "run" and "-i" in sys.argv:
+    sys.stdin.read()
+""")
+    cli.chmod(0o755)
+    d = DockerRunner(docker_bin=str(cli))
+    d.run(job(workdir=str(tmp_path)))
+    p = d.start(job(workdir=str(tmp_path)))
+    p.close_stdin()
+    p.wait()
+    p.kill()  # the handle's own `rm -f`
+    d.machine()
+    d.labelled()
+    d.live_names()
+    assert d.remove("slcloud-a") is True
+    calls = [line.split() for line in log.read_text().splitlines()]
+    assert {v for v, _ in calls} == {"run", "rm", "info", "ps", "inspect", "kill"}
+    assert [v for v, group in calls if int(group) == os.getpgrp()] == []

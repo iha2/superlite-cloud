@@ -18,6 +18,7 @@ stateDiagram-v2
   running --> done: branch handed back
   running --> failed: error, timeout
   running --> cancelled: cancel
+  running --> queued: worker crashed
   waiting --> queued: you approve
   waiting --> cancelled: cancel
   done --> queued: reopen
@@ -79,7 +80,7 @@ watch      login_fix done
 
 | How the worker stopped | What happens to its live runs |
 |---|---|
-| You stopped it (`compose stop`, `down`, `restart`, a redeploy, Ctrl-C) | The agents are stopped. Each run becomes `failed` with `the worker was stopped; nudge this run to continue`. The checkout is kept, and a nudge reopens the run. |
+| You stopped it (`compose stop`, `down`, `restart`, a redeploy, Ctrl-C) | The agents are stopped. Each run becomes `failed` with `the worker was stopped; nudge this run to continue`. The checkout is kept, and a nudge reopens the run. A run claimed but not yet started goes back to `queued`. |
 | Crash, `kill -9`, out of memory | On the next start the worker removes the leftover sandbox, queues the run again and continues it in the kept checkout. The feed gets a notice. |
 | A crash interrupts the same run a 3rd time | `failed` with `the worker crashed 3 times during this run; nudge it to continue`. A nudge resets the count. |
 
