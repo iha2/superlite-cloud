@@ -199,6 +199,9 @@ def change_password(store: Store, member_id: str, current: str, new: str, sid: s
             cur = store.query("SELECT password, locked, removed FROM members WHERE id=?", (member_id,))
             still = bool(cur and not cur[0]["locked"] and not cur[0]["removed"]
                          and cur[0]["password"] == m["password"])
+            if not still:  # the password or account changed while scrypt ran: a stale check, never a miss
+                db.rollback()
+                return "stale", None
             if not ok:
                 count += 1
                 db.execute(
@@ -207,7 +210,7 @@ def change_password(store: Store, member_id: str, current: str, new: str, sid: s
                     (handle, count, now + WAIT if count >= MAX_MISSES else 0.0))
                 db.commit()
                 return "wrong", None
-            if not still or hashed is None:
+            if hashed is None:
                 db.rollback()
                 return "stale", None
             sid = secrets.token_urlsafe(32)

@@ -698,3 +698,15 @@ def test_audit_row_is_part_of_the_change(env, monkeypatch):
     assert c.get("/web/api/me").status_code == 200  # nothing changed: still signed in on the same session
     assert change(c).status_code == 200
     assert rows() == [{"workspace": ws, "target": bob}]
+
+
+def test_invite_redeemed_during_a_wrong_try_is_not_a_miss(env, monkeypatch):
+    """review: Copilot. A password reset by invite while scrypt runs makes the check stale: 409, uncounted."""
+    import time as _t
+    c, store, ws, admin, bob = env
+    as_user(env, "bob")
+    code = accounts.create_invite(store, bob, _t.time())
+    _during_verify(monkeypatch, lambda: accounts.redeem(store, code, "reset by invite 1", _t.time()))
+    r = change(c, current="not my password!")
+    assert r.status_code == 409
+    assert store.query("SELECT * FROM sign_in_misses") == []
