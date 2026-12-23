@@ -182,14 +182,16 @@ async def me_password(request: Request):
     if not old_sid:
         raise ApiError(401, "unauthorized")
     outcome, sid = await _offload(accounts.change_password, store, who.member, current, new, old_sid,
-                                  time.time(), who.workspace)
+                                  None, who.workspace)  # None: the clock starts in the worker, after the queue
+    # Whatever the outcome, the old sid may have been revoked meanwhile (a competing sign-in or change):
+    # never re-issue it as `__Host-sid` over the cookie that request set (common.reissue_host_cookie).
+    request.state.migrate_sid = None
     if outcome == "wait":
         raise ApiError(429, f"too many wrong passwords: try again in {accounts.WAIT // 60} minutes")
     if outcome == "wrong":
         raise ApiError(403, "current password is wrong")
     if outcome != "ok" or not sid:
         raise ApiError(409, "your session or account changed meanwhile: reload and try again")
-    request.state.migrate_sid = None  # the old sid is gone: never re-issue it (common.reissue_host_cookie)
     resp = JSONResponse({}, headers={"Cache-Control": "no-store"})
     url = settings.public_url
     name = cookie_name(url)

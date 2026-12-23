@@ -782,3 +782,46 @@ def test_change_password_work_does_not_depend_on_the_guess(env, monkeypatch):
     wrong, calls[:] = list(calls), []
     assert change(c).status_code == 200
     assert wrong == calls == ["verify", "hash"]
+
+
+def test_session_expiring_while_queued_is_409(env, monkeypatch):
+    """review: Copilot. The expiry clock starts in the worker, so time waiting in the scrypt queue counts."""
+    import time as _t
+    from slcloud.webapi import account as account_routes
+    c, store, ws, admin, bob = env
+    as_user(env, "bob")
+    real = account_routes._offload
+
+    async def queued(fn, *args):  # a busy pool: the job starts after the session has expired
+        # valid for longer than the scrypt work takes, shorter than the queue wait
+        store.exec("UPDATE web_sessions SET expires=? WHERE member=?", (_t.time() + 0.6, bob))
+        await __import__("asyncio").sleep(1.0)
+        return await real(fn, *args)
+
+    monkeypatch.setattr(account_routes, "_offload", queued)
+    r = change(c)
+    assert r.status_code == 409 and "set-cookie" not in r.headers
+    assert accounts.verify(PW, store.query("SELECT password FROM members WHERE id=?", (bob,))[0]["password"])
+
+
+def test_https_legacy_sid_is_not_reissued_on_a_stale_change(tmp_path, monkeypatch):
+    """review: Copilot. A 409 for a pre-cutover plain `sid` must not re-issue that revoked id as __Host-sid
+    over the cookie a competing sign-in just set."""
+    import time as _t
+    store = Store(str(tmp_path / "h.db"))
+    settings = Settings(data_dir=str(tmp_path), db_path=str(tmp_path / "h.db"), work_dir=str(tmp_path / "w"),
+                        master_key="k", sandbox="process", public_url="https://testserver")
+    app = FastAPI()
+    app.include_router(webapi.make_router({"store": store, "settings": settings}))
+    ws = auth.create_workspace(store, "acme")
+    bob = members.create_member(store, ws, "bob", "bob@example.com", "member")
+    store.exec("UPDATE members SET password=? WHERE id=?", (accounts.hash_password(PW), bob))
+    legacy = accounts.sign_in(store, "bob", PW, _t.time() - 100)
+    store.exec("INSERT INTO meta(k, v) VALUES(?, ?)", ("host_cookie_cutover", str(_t.time() - 50)))
+    _during_verify(monkeypatch, lambda: accounts.sign_out(store, legacy))  # a competing sign-in revoked it
+    with TestClient(app, base_url="https://testserver") as c:
+        c.cookies.set("sid", legacy)
+        r = c.post("/web/api/me/password", json={"current": PW, "password": NEW, "confirm": NEW},
+                   headers={"Origin": "https://testserver"})
+        assert r.status_code == 409
+        assert not [h for h in r.headers.get_list("set-cookie") if legacy in h]

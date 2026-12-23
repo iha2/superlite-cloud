@@ -159,7 +159,7 @@ def _finish_sign_in(store: Store, handle: str, m: dict | None, good: bool, now: 
 
 
 def change_password(store: Store, member_id: str, current: str, new: str, sid: str,
-                    now: float, workspace: str | None = None) -> tuple[str, str | None]:
+                    now: float | None, workspace: str | None = None) -> tuple[str, str | None]:
     """Change a signed-in member's password. Returns (outcome, sid).
 
     outcome is "ok" (sid is the caller's new session id), "wrong" (current password wrong, counted),
@@ -177,6 +177,8 @@ def change_password(store: Store, member_id: str, current: str, new: str, sid: s
     """
     if len(new) < MIN_PW:
         raise ValueError(f"password must be at least {MIN_PW} characters")
+    if now is None:  # the caller's clock: taken here, so time spent queued for a worker counts too
+        now = time.time()
     t0 = time.monotonic()  # `now` plus the time scrypt takes: a session expiring meanwhile does not count
     rows = store.query("SELECT handle, password, locked, removed FROM members WHERE id=?", (member_id,))
     m = rows[0] if rows else None
