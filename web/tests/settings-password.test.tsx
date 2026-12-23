@@ -124,4 +124,28 @@ describe("settings change password", () => {
     expect(document.body.textContent).not.toContain(OLD);
     expect(document.body.textContent).not.toContain(NEW);
   });
+
+  it("counts characters like the server, so six emoji are too short", async () => {
+    wrap();
+    await openAccount();
+    const six = "\u{1F600}".repeat(6); // 12 UTF-16 units, 6 characters
+    fill(OLD, six, six);
+    submit();
+    expect(await screen.findByText("The new password needs at least 12 characters.")).toBeTruthy();
+    expect(mocked.changePassword).not.toHaveBeenCalled();
+  });
+
+  it("sends one request for a double click and shows a 409", async () => {
+    let finish: (v: { error?: string }) => void = () => {};
+    mocked.changePassword.mockReturnValueOnce(new Promise((res) => (finish = res)));
+    wrap();
+    await openAccount();
+    fill(OLD, NEW, NEW);
+    submit();
+    submit();
+    expect(mocked.changePassword).toHaveBeenCalledTimes(1);
+    finish({ error: "your session or account changed meanwhile: reload and try again" });
+    expect(await screen.findByText("your session or account changed meanwhile: reload and try again")).toBeTruthy();
+    expect(screen.queryByText(/Password changed/)).toBeNull();
+  });
 });

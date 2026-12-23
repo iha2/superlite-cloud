@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { Heading } from "@astryxdesign/core/Heading";
@@ -63,15 +63,19 @@ function PasswordForm() {
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   const [busy, setBusy] = useState(false);
+  const inFlight = useRef(false); // state updates are async: two clicks in one tick would both pass `busy`
 
   async function save() {
-    if (busy) return;
+    if (inFlight.current) return;
     setSaved(false);
     if (!current) return setError("Enter your current password.");
-    if (password.length < MIN_PASSWORD) return setError(`The new password needs at least ${MIN_PASSWORD} characters.`);
+    // count characters as the server does, not UTF-16 units (an emoji is one character, two units)
+    if ([...password].length < MIN_PASSWORD) return setError(`The new password needs at least ${MIN_PASSWORD} characters.`);
     if (password !== confirm) return setError("The new passwords don't match.");
+    inFlight.current = true;
     setBusy(true);
     const r = await api.changePassword(current, password, confirm);
+    inFlight.current = false;
     setBusy(false);
     if (r.error) {
       setError(r.error);
