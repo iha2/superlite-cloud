@@ -32,8 +32,9 @@ class Gits:
     """The host git processes of one worker, so that its stop can end them. Each leads its own process
     group, which takes its helpers (git-remote-https, index-pack) with it."""
 
-    def __init__(self, closed: threading.Event):
+    def __init__(self, closed: threading.Event, hold=None):
         self._closed = closed  # the worker's start gate
+        self._hold = hold  # makes the ownership.GitLock each git inherits, so recovery can find it
         self._ended = False
         self._lock = threading.Lock()  # never held while waiting for a process
         self._live: dict = {}  # process -> started under late()
@@ -48,11 +49,20 @@ class Gits:
         with self._lock:  # end() sees every git that was not refused
             if not late and (self._ended or self._closed.is_set()):
                 raise GitStopped("the worker is stopping: git was not started")
-            p = subprocess.Popen(cmd, start_new_session=True, **kw)
+            held = self._hold() if self._hold else None
+            try:
+                p = subprocess.Popen(cmd, start_new_session=True,
+                                     **({"pass_fds": (held.fd,)} if held else {}), **kw)
+            except BaseException:
+                if held:
+                    held.release()
+                raise
             self._live[p] = late
         try:
             with p:
                 try:
+                    if held:
+                        held.started(p.pid)
                     out, err = p.communicate(input, timeout=timeout)
                 except BaseException:
                     _signal_group(p, signal.SIGKILL)
@@ -61,6 +71,8 @@ class Gits:
         finally:
             with self._lock:
                 self._live.pop(p, None)
+            if held:
+                held.release()
         if p.returncode != 0 and getattr(p, "stopped", False):
             raise GitStopped("the worker is stopping: git was ended")
         if check and p.returncode != 0:

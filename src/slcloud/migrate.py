@@ -71,7 +71,9 @@ OLD_COLUMNS = [("tasks", "orchestrator", "TEXT"), ("tasks", "waiting_on", "TEXT"
                # 1 while no agent has taken the request the run's current session was opened with
                ("tasks", "unprompted", "INTEGER NOT NULL DEFAULT 0"),
                # 1 while a nudge marked delivered has not been shown to have reached its agent
-               ("nudges", "unacked", "INTEGER NOT NULL DEFAULT 0")]
+               ("nudges", "unacked", "INTEGER NOT NULL DEFAULT 0"),
+               # set once a purge of the workspace has begun: it cannot be restored or given new runs
+               ("workspaces", "purging", "TEXT")]
 PENDING_MOVES = "cache_moves.pending"  # meta key: raw-URL caches still to carry to their canonical path
 
 

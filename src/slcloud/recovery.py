@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import os
+import signal
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -18,7 +19,9 @@ _LAUNCH_WAIT = 3.0  # one pass waits this long for a dead worker's launches to e
 # A launch lock held longer is taken for a long-lived helper that inherited it (podman's pause
 # process), not for a launch still to come: the run is moved, so none is stuck for ever.
 _LAUNCH_BOUND = 60.0
-_held_since: dict[tuple, float] = {}  # (data dir, dead worker) -> when a pass first saw its lock held
+_GIT_GRACE = 1.0  # seconds a dead worker's git has to end after SIGTERM, before SIGKILL
+# (data dir, dead worker), or a git record -> when a pass first saw its lock held
+_held_since: dict[tuple | str, float] = {}
 
 
 def _unstarted_path(deps, tid: str) -> str:
@@ -84,6 +87,25 @@ def _launching(deps, worker) -> bool:
     return False
 
 
+def _gitting(deps, worker) -> bool:
+    """True while host git of a dead worker may still write. One proven to be that git is ended: a long
+    clone would not end by itself. SIGTERM first, so that it removes its lock files."""
+    busy = False
+    for record, group in ownership.gits(deps.settings.data_dir, worker):
+        held = time.monotonic() - _held_since.setdefault(record, time.monotonic())
+        if held >= _LAUNCH_BOUND:
+            _log.warning("host git of dead worker %s is still held after %d s; going on without it",
+                         worker, _LAUNCH_BOUND)
+            continue
+        busy = True
+        if group:
+            try:
+                os.killpg(group, signal.SIGTERM if held < _GIT_GRACE else signal.SIGKILL)
+            except OSError:  # it ended just now, or is not ours
+                pass
+    return busy
+
+
 def _sweep(deps, dead) -> set:
     """Remove the sandboxes of dead workers and ended runs; the runs with one that would not go."""
     store = deps.engine.store
@@ -129,7 +151,8 @@ def recover(deps: object) -> list:
         # A dead worker launches nothing new, but on a bare host a `docker run` client of it lives on
         # and may create its container late. Read before listing: once its launch lock is free, the
         # listing holds every sandbox there will be. Removing a running one ends its client.
-        late = {r["worker"] for r in orphans if _launching(deps, r["worker"])}
+        # Likewise its host git, which would write into what the next attempt rebuilds.
+        late = {w for w in {r["worker"] for r in orphans} if _launching(deps, w) | _gitting(deps, w)}
         kept = _sweep(deps, dead)
         out += _move_on(deps, [r for r in orphans if r["worker"] not in late and r["id"] not in kept])
         orphans = [r for r in orphans if r["worker"] in late]

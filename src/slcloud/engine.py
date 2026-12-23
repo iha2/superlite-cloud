@@ -120,10 +120,13 @@ class Engine:
 
     def _fire(self, task: Task) -> None:
         if self.notify:
-            try:
-                self.notify(task)
-            except Exception:  # state is already committed; a listener must not break the caller
-                logging.getLogger(__name__).exception("notify failed for %s", task.id)
+            def notify():
+                try:
+                    self.notify(task)
+                except Exception:  # state is already committed; a listener must not break the caller
+                    logging.getLogger(__name__).exception("notify failed for %s", task.id)
+
+            self.store.unlocked(notify)  # a webhook is a network call
 
     def _load(self, task_id: str) -> Task:
         rows = self.store.query("SELECT * FROM tasks WHERE id=?", (task_id,))
@@ -153,6 +156,8 @@ class Engine:
         tid = "t_" + secrets.token_hex(6)
         now = _now()
         with self.store._lock:
+            if self.store.query("SELECT 1 FROM workspaces WHERE id=? AND purging IS NOT NULL", (ws,)):
+                raise NotFound("workspace not found")
             listed = next((r["url"] for r in self.store.query(
                 "SELECT url FROM repos WHERE workspace=?", (ws,))
                 if repos._key(r["url"]) == repos._key(repo)), None)
@@ -372,6 +377,8 @@ class Engine:
             db.execute("BEGIN IMMEDIATE")
             try:
                 cur = self._load(task_id)  # NotFound if delete_run got there first
+                if db.execute("SELECT 1 FROM workspaces WHERE id=? AND purging IS NOT NULL", (cur.ws,)).fetchone():
+                    raise NotFound(f"task {task_id}")  # being purged: as once it is gone
                 if cur.status == "cancelled":
                     raise Conflict(f"{cur.name} was cancelled; cancelled runs are final")
                 if cur.status not in ("done", "failed"):

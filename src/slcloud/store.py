@@ -41,6 +41,7 @@ def _version() -> str:
 class Store:
     def __init__(self, path: str, migrate: bool = True):
         self._lock = threading.RLock()
+        self._local = threading.local()  # .after: see unlocked()
         self.path = path
         self._db = sqlite3.connect(path, check_same_thread=False, timeout=30)
         self._db.row_factory = sqlite3.Row
@@ -55,11 +56,34 @@ class Store:
                 self._db.executescript(SCHEMA)
                 self._db.commit()
 
+    def unlocked(self, fn) -> None:
+        """Call `fn` now, or, inside `briefly`, once this thread has let the lock go: for slow work that
+        must not keep the other threads waiting."""
+        after = getattr(self._local, "after", None)
+        if after is None:
+            fn()
+        else:
+            after.append(fn)
+
     @contextlib.contextmanager
     def briefly(self, seconds: float):
         """For a caller that must not be kept waiting: inside the block, wait at most `seconds` for this
         process's lock and then for the database's write lock, raising sqlite3.OperationalError
         ("database is locked"). The usual timeout is back before the lock is free for other threads."""
+        outer = getattr(self._local, "after", None) is None
+        if outer:
+            self._local.after = []
+        try:
+            with self._held(seconds):
+                yield
+        finally:
+            if outer:
+                after, self._local.after = self._local.after, None
+                for fn in after:
+                    fn()
+
+    @contextlib.contextmanager
+    def _held(self, seconds: float):
         if not self._lock.acquire(timeout=seconds):
             raise sqlite3.OperationalError("database is locked: another thread is using the store")
         try:

@@ -299,7 +299,7 @@ def _serve(deps, size: int, poll: float, stop, signals: list) -> None:
     runs = pool.Pool(size)
     halt = threading.Event()
     stranded: list = []  # runs that broke and could not be marked failed yet
-    gits = repocache.Gits(deps.closed)
+    gits = repocache.Gits(deps.closed, lambda: ownership.GitLock(deps.settings.data_dir, deps.worker_id))
 
     def tracked(fn):
         def call(*args):
