@@ -337,6 +337,8 @@ class Engine:
                 if "result" in fields and fields["result"] is not None:
                     fields["result"] = json.dumps(fields["result"])
                 cols = ["status=?", "updated=?"] + [f"{k}=?" for k in fields]
+                if fields.get("answer") is not None:
+                    cols.append("undelivered=1")  # until an attempt's agent has it
                 if cur.status == "waiting" and status == "queued":
                     cols.append("recoveries=0")  # an answer is a fresh instruction
                 db.execute(f"UPDATE tasks SET {', '.join(cols)} WHERE id=? AND status=?",
@@ -351,7 +353,8 @@ class Engine:
         return task, cur.status
 
     def reopen(self, task_id: str, member: str, text: str) -> Task:
-        """Put a done or failed run back in the queue with `text` as its next instruction.
+        """Put a done or failed run back in the queue with `text` as its next instruction, after any
+        answer or instruction that no agent has received yet.
 
         Compare-and-set on the status, so of two concurrent reopens exactly one wins. Cancelled
         runs are final."""
@@ -367,10 +370,13 @@ class Engine:
                 if cur.name in self._live_names_of(cur.ws, cur.repo, skip=task_id):
                     raise Conflict("name in use")
                 now = _now()
+                owed = ""
+                if db.execute("SELECT undelivered FROM tasks WHERE id=?", (task_id,)).fetchone()["undelivered"]:
+                    owed = (cur.answer or "").replace(CONTINUE, "").strip()  # a crash note says nothing now
                 n = db.execute(
                     "UPDATE tasks SET status='queued', answer=?, error=NULL, waiting_on=NULL, retain_until=NULL, "
-                    "reopens=COALESCE(reopens,0)+1, recoveries=0, updated=? WHERE id=? AND status=?",
-                    (text, now, task_id, cur.status)).rowcount
+                    "reopens=COALESCE(reopens,0)+1, recoveries=0, undelivered=1, updated=? WHERE id=? AND status=?",
+                    (f"{owed}\n\n{text}" if owed else text, now, task_id, cur.status)).rowcount
                 if not n:
                     raise BadTransition(f"{cur.name} has ended")
                 db.execute("INSERT INTO events(task,kind,data,at) VALUES(?,?,?,?)",
