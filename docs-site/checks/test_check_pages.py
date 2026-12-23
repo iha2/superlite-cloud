@@ -57,3 +57,11 @@ def test_superlite_names(tmp_path):
     assert len(out) == 2
 def test_index_exempt_from_tldr(tmp_path):
     assert cp.check(page(tmp_path, "---\ntitle: T\n---\n\nHello.\n", "index.mdx"), MAIN) == []
+def test_web_api_and_prefixed_routes():
+    routes = cp.real_names(MAIN)["routes"]
+    assert "/api/me/password" in routes and "/api/git-hosts/{}/connect" in routes  # webapi/ under /web/api
+    assert "/api/git-hosts" in routes  # githost_routes.py: APIRouter(prefix="/api/git-hosts")
+def test_param_segment_matches_literal(tmp_path):
+    assert cp.check(page(tmp_path, GOOD + "\n`/web/api/git-hosts/github/connect`\n"), MAIN) == []
+    assert any("/api/git-hosts/github/nope" in p
+               for p in cp.check(page(tmp_path, GOOD + "\n`/api/git-hosts/github/nope`\n"), MAIN))

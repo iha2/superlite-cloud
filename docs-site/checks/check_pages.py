@@ -47,6 +47,15 @@ def _norm_route(route):
     return r.rstrip("/.,:;") or "/"
 
 
+def _known_route(route, routes):
+    """True when a real route matches: equal, or each `{}` segment of a real route stands for any segment."""
+    if route in routes:
+        return True
+    parts = route.split("/")
+    return any(len(p) == len(parts) and all(a == b or a == "{}" for a, b in zip(p, parts))
+               for p in (r.split("/") for r in routes))
+
+
 def real_names(main_dir):
     m = Path(main_dir)
     src = m / "src" / "slcloud"
@@ -67,6 +76,13 @@ def real_names(main_dir):
         mcp = set(re.findall(r"^    def (\w+)\(", body, re.M)) - {"guard", "ws"}
     route_re = r"""@\w+\.(?:get|post|put|delete|patch|head|options|api_route)\(\s*["'](/api[^"']*)["']"""
     routes = {_norm_route(r) for f in sorted(src.glob("*.py")) for r in re.findall(route_re, _read(f))}
+    any_re = r"""@\w+\.(?:get|post|put|delete|patch|head|options|api_route)\(\s*["']([^"']*)["']"""
+    for f in sorted(src.glob("*.py")):  # routers built with APIRouter(prefix="/api/...")
+        text = _read(f)
+        for prefix in re.findall(r"""APIRouter\(\s*prefix\s*=\s*["'](/api[^"']*)["']""", text):
+            routes |= {_norm_route(prefix + r) for r in re.findall(any_re, text)}
+    for f in sorted((src / "webapi").glob("*.py")):  # the cookie API under /web/api: docs name it /web/api/...
+        routes |= {_norm_route("/api" + r) for r in re.findall(any_re, _read(f)) if r.startswith("/")}
     return {"slcloud": cmds, "settings": settings, "mcp": mcp, "routes": routes,
             "superlite": set(SUPERLITE_COMMANDS), "superlite_cli": set(SUPERLITE_CLI)}
 
@@ -246,7 +262,7 @@ def check(docs_dir, main_dir):
             if t not in names["superlite_cli"]:
                 problems.append(f"{r}: superlite-cli {t} not a cloud command")
         for route in sorted({_norm_route(x) for x in re.findall(r"/api/[\w/{}<>:.-]*", text)} - {"/api"}):
-            if route not in names["routes"]:
+            if not _known_route(route, names["routes"]):
                 problems.append(f"{r}: unknown route {route}")
         if r in ("reference/mcp.mdx", "reference/mcp.md"):
             for n in _table_names(body):

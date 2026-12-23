@@ -157,6 +157,42 @@ async def me_email(request: Request):
     return await me(request)
 
 
+@router.post("/me/password")
+async def me_password(request: Request):
+    """Change your own password (any member). Every other web session ends; this browser stays signed in
+    on a fresh session id, so a copy of its old cookie stops working too.
+
+    Passwords are never logged, audited or echoed: the audit row names only the member.
+    """
+    who = need_session(request)
+    store, settings = deps_of(request)["store"], deps_of(request)["settings"]
+    b = await _body(request)
+    current, new, confirm = _s(b, "current"), _s(b, "password"), _s(b, "confirm")
+    if not current:
+        raise ApiError(400, "enter your current password")
+    if len(new) < accounts.MIN_PW:
+        raise ApiError(400, f"password must be at least {accounts.MIN_PW} characters")
+    if new != confirm:
+        raise ApiError(400, "the new passwords don't match")
+    outcome, sid = await _offload(accounts.change_password, store, who.member, current, new, time.time())
+    if outcome == "wait":
+        raise ApiError(429, f"too many wrong passwords: try again in {accounts.WAIT // 60} minutes")
+    if outcome == "wrong":
+        raise ApiError(403, "current password is wrong")
+    if outcome != "ok" or not sid:
+        raise ApiError(409, "your account changed meanwhile: reload and try again")
+    audit(store, who.member, who.workspace, "member.password", who.member)  # never a password
+    request.state.migrate_sid = None  # the old sid is gone: never re-issue it (common.reissue_host_cookie)
+    resp = JSONResponse({}, headers={"Cache-Control": "no-store"})
+    url = settings.public_url
+    name = cookie_name(url)
+    resp.set_cookie(name, sid, max_age=MAX_AGE, httponly=True, samesite="strict",
+                    secure=url.lower().startswith("https://"), path="/")
+    if name != COOKIE:  # a leftover pre-migration plain `sid` now names a deleted session
+        resp.delete_cookie(COOKIE, path="/", httponly=True, samesite="strict")
+    return resp
+
+
 @router.get("/tokens")
 async def tokens(request: Request):
     who = need_session(request)

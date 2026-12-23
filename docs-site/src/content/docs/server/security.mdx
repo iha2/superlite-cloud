@@ -31,7 +31,7 @@ flowchart LR
 
 **Tokens.** A token is shown once, when you create it. The server stores only its SHA-256 hash. A locked member's tokens stop working at once.
 
-**Requests.** Every REST and MCP request needs a Bearer token, except `/api/health` and `/setup`. Web pages use a cookie session. Passwords need at least 12 characters and are hashed with scrypt.
+**Requests.** Every REST and MCP request needs a Bearer token, except `/api/health` and `/setup`. Web pages use a cookie session. Passwords need at least 12 characters and are hashed with scrypt. Every member can change their own password in Settings > Account by giving the current one. A wrong current password counts toward the sign-in limit: 5 wrong tries lock the handle for 15 minutes. A change signs out the member's other web sessions and gives this browser a new session cookie, so a stolen copy of any old cookie stops working. API tokens are separate: revoke those on the Tokens page.
 
 ![The sign-in page members use to register and manage their tokens](../../../assets/screens/signin-page.png)
 

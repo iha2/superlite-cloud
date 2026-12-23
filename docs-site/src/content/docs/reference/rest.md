@@ -67,6 +67,7 @@ These use a cookie session, not a Bearer token. A POST is refused unless its `Or
 | `GET /signin`, `POST /signin` | Anyone | Handle and password; success goes to `/tokens`. |
 | `GET /register`, `POST /register` | Invite holder | `?code=`; password of 12 or more characters. |
 | `POST /signout` | Anyone | Ends the session. |
+| `POST /web/api/me/password` | Signed-in member | Change your own password, from Settings > Account. Body `current`, `password` (12 or more characters) and `confirm`. A short or unmatched new password is 400 and does not count as a try. A wrong `current` is 403 `current password is wrong` and counts against the same limit as sign-in: after 5 wrong tries in a row, from either place, the handle waits 15 minutes and gets 429. Success returns `{}` and signs out your other web sessions. This browser stays signed in on a new session cookie, so a copy of the old cookie stops working. If the account changed while the request ran (another change won, or the member was locked), the answer is 409 and does not count as a try. API tokens keep working. Passwords are never logged or returned. |
 | `GET /setup` | Signed-in member | Redirects to `/signin` otherwise. |
 | `GET /tokens`, `POST /tokens` | Signed-in member | List and create your tokens; shown once. |
 | `POST /tokens/{token_id}/revoke` | Member, or admin in the workspace | Revokes a token. |

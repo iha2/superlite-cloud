@@ -336,3 +336,199 @@ def test_set_member_email_other_workspace_and_operator(env):
     # an operator may
     c = as_user(env, "cy")
     assert c.put(f"/web/api/members/{bob}/email", json={"email": "b2@example.com"}, headers=ORIGIN).status_code == 200
+
+
+# --- change password (POST /web/api/me/password) ---
+
+NEW = "a brand new passphrase"
+
+
+def change(c, current=PW, new=NEW, confirm=None, headers=ORIGIN):
+    return c.post("/web/api/me/password",
+                  json={"current": current, "password": new, "confirm": new if confirm is None else confirm},
+                  headers=headers)
+
+
+def _other_browser(app_client, handle, pw=PW):
+    """Sign in from a second browser: a fresh client on the same app, returns it."""
+    other = TestClient(app_client.app, base_url="http://testserver")
+    assert login(other, handle, pw).status_code == 200
+    return other
+
+
+def test_member_changes_password_and_other_sessions_end(env, caplog):
+    c, store, ws, admin, bob = env
+    other = _other_browser(c, "bob")
+    as_user(env, "bob")
+    assert len(_sessions(store, bob)) == 2
+    caplog.set_level("DEBUG")
+    r = change(c)
+    assert r.status_code == 200 and r.json() == {}
+    assert r.headers["cache-control"] == "no-store"
+    assert PW not in r.text and NEW not in r.text
+    assert PW not in caplog.text and NEW not in caplog.text
+    assert len(_sessions(store, bob)) == 1
+    assert c.get("/web/api/me").json()["handle"] == "bob"  # this session stays
+    assert other.get("/web/api/me").status_code == 401  # the other one is signed out
+    c.cookies.clear()
+    assert login(c, "bob", PW).status_code == 401
+    assert login(c, "bob", NEW).status_code == 200
+    rows = store.query("SELECT action, target, detail FROM audit WHERE action='member.password'")
+    assert rows == [{"action": "member.password", "target": bob, "detail": ""}]
+    stored = store.query("SELECT password FROM members WHERE id=?", (bob,))[0]["password"]
+    assert stored.startswith("scrypt$") and NEW not in stored
+
+
+def test_change_password_keeps_other_members_sessions(env):
+    c, store, ws, admin, bob = env
+    _other_browser(c, "ada")
+    as_user(env, "bob")
+    assert change(c).status_code == 200
+    assert len(_sessions(store, admin)) == 1
+
+
+def test_change_password_wrong_current(env):
+    c, store, ws, admin, bob = env
+    as_user(env, "bob")
+    r = change(c, current="not my password!")
+    assert r.status_code == 403 and r.json() == {"error": "current password is wrong"}
+    assert "not my password!" not in r.text
+    assert accounts.verify(PW, store.query("SELECT password FROM members WHERE id=?", (bob,))[0]["password"])
+    assert c.get("/web/api/me").status_code == 200  # a wrong try does not sign you out
+
+
+@pytest.mark.parametrize("body,msg", [
+    ({"current": PW, "password": "short", "confirm": "short"}, "password must be at least 12 characters"),
+    ({"current": PW, "password": NEW, "confirm": NEW + "x"}, "the new passwords don't match"),
+    ({"current": "", "password": NEW, "confirm": NEW}, "enter your current password"),
+    ({"current": PW, "password": 123456789012345, "confirm": 123456789012345},
+     "password must be at least 12 characters"),
+])
+def test_change_password_validation(env, body, msg):
+    c, store, ws, admin, bob = env
+    as_user(env, "bob")
+    r = c.post("/web/api/me/password", json=body, headers=ORIGIN)
+    assert r.status_code == 400 and r.json() == {"error": msg}
+    assert store.query("SELECT * FROM sign_in_misses") == []  # validation never counts as a wrong try
+
+
+def test_change_password_needs_session_and_origin(env):
+    c, *_ = env
+    assert change(c).status_code == 401
+    as_user(env, "bob")
+    assert change(c, headers={"Origin": "https://evil.example"}).status_code == 403
+    assert change(c, headers={}).status_code == 403
+
+
+def test_change_password_lockout_like_signin(env):
+    c, store, ws, admin, bob = env
+    as_user(env, "bob")
+    for _ in range(accounts.MAX_MISSES):
+        assert change(c, current="wrong password!!").status_code == 403
+    r = change(c)  # even the right password waits
+    assert r.status_code == 429 and "try again" in r.json()["error"]
+    other = TestClient(c.app, base_url="http://testserver")
+    assert login(other, "bob").status_code == 401  # sign-in shares the same limit
+    assert accounts.verify(PW, store.query("SELECT password FROM members WHERE id=?", (bob,))[0]["password"])
+    store.exec("UPDATE sign_in_misses SET until=0")  # the wait is over
+    assert change(c).status_code == 200
+    assert store.query("SELECT * FROM sign_in_misses") == []
+
+
+def test_signin_misses_count_toward_change_password(env):
+    c, store, ws, admin, bob = env
+    as_user(env, "bob")
+    other = TestClient(c.app, base_url="http://testserver")
+    for _ in range(accounts.MAX_MISSES):
+        assert login(other, "bob", "wrong password!!").status_code == 401
+    assert change(c).status_code == 429
+
+
+def test_accounts_change_password_unit(tmp_path):
+    from slcloud.store import Store as S
+    store = S(str(tmp_path / "u.db"))
+    ws = auth.create_workspace(store, "acme")
+    m = members.create_member(store, ws, "cy", "cy@example.com", "member")
+    store.exec("UPDATE members SET password=? WHERE id=?", (accounts.hash_password(PW), m))
+    mine = accounts.sign_in(store, "cy", PW, 1000.0)
+    other = accounts.sign_in(store, "cy", PW, 1000.0)
+    with pytest.raises(ValueError):
+        accounts.change_password(store, m, PW, "short", 1000.0)
+    assert accounts.change_password(store, m, "nope nope nope", NEW, 1000.0) == ("wrong", None)
+    outcome, sid = accounts.change_password(store, m, PW, NEW, 1000.0)
+    assert outcome == "ok" and sid and sid not in (mine, other)
+    assert accounts.session_member(store, sid, 1001.0) == m
+    assert accounts.session_member(store, mine, 1001.0) is None  # rotated: a copy of the old cookie dies
+    assert accounts.session_member(store, other, 1001.0) is None
+    store.exec("UPDATE members SET locked=1 WHERE id=?", (m,))
+    assert accounts.change_password(store, m, NEW, PW + "!", 1002.0) == ("wrong", None)
+
+
+def test_copied_cookie_dies_but_this_browser_stays(env):
+    c, store, ws, admin, bob = env
+    as_user(env, "bob")
+    copy = TestClient(c.app, base_url="http://testserver")
+    copy.cookies.set("sid", c.cookies.get("sid"))
+    assert copy.get("/web/api/me").status_code == 200
+    r = change(c)
+    assert r.status_code == 200 and "sid=" in r.headers["set-cookie"].lower()
+    assert copy.get("/web/api/me").status_code == 401
+    assert c.get("/web/api/me").json()["handle"] == "bob"
+    assert len(_sessions(store, bob)) == 1
+
+
+def test_right_password_in_a_race_is_not_a_miss(env, monkeypatch):
+    c, store, ws, admin, bob = env
+    as_user(env, "bob")
+    real = accounts.verify
+
+    def verify_then_race(pw, stored):  # another tab changes the password while this scrypt runs
+        out = real(pw, stored)
+        store.exec("UPDATE members SET password=? WHERE id=?", ("scrypt$changed", bob))
+        return out
+
+    monkeypatch.setattr(accounts, "verify", verify_then_race)
+    r = change(c)
+    assert r.status_code == 409 and "changed meanwhile" in r.json()["error"]
+    assert store.query("SELECT * FROM sign_in_misses") == []
+
+
+def test_change_password_ends_previews_of_other_sessions(env):
+    from slcloud import previews
+    c, store, ws, admin, bob = env
+    other = _other_browser(c, "bob")
+    old = accounts._sha(other.cookies.get("sid"))
+    key = previews.preview_key("k")
+    ref = previews.session_ref(key, old)
+    import time as _t
+    assert previews.session_live(store, key, bob, ref, _t.time())
+    as_user(env, "bob")
+    assert change(c).status_code == 200
+    assert not previews.session_live(store, key, bob, ref, _t.time())
+
+
+def test_https_legacy_plain_sid_is_rotated_into_host_cookie(tmp_path):
+    store = Store(str(tmp_path / "h.db"))
+    settings = Settings(data_dir=str(tmp_path), db_path=str(tmp_path / "h.db"), work_dir=str(tmp_path / "w"),
+                        master_key="k", sandbox="process", public_url="https://testserver")
+    app = FastAPI()
+    app.include_router(webapi.make_router({"store": store, "settings": settings}))
+    ws = auth.create_workspace(store, "acme")
+    bob = members.create_member(store, ws, "bob", "bob@example.com", "member")
+    store.exec("UPDATE members SET password=? WHERE id=?", (accounts.hash_password(PW), bob))
+    import time as _t
+    legacy = accounts.sign_in(store, "bob", PW, _t.time() - 100)  # made before the cutover
+    store.exec("INSERT INTO meta(k, v) VALUES(?, ?)", ("host_cookie_cutover", str(_t.time() - 50)))
+    with TestClient(app, base_url="https://testserver") as c:
+        c.cookies.set("sid", legacy)
+        assert c.get("/web/api/me").status_code == 200
+        r = c.post("/web/api/me/password", json={"current": PW, "password": NEW, "confirm": NEW},
+                   headers={"Origin": "https://testserver"})
+        assert r.status_code == 200
+        cookies = r.headers.get_list("set-cookie")
+        host = [h for h in cookies if h.startswith("__Host-sid=")]
+        assert len(host) == 1 and legacy not in host[0]
+        assert any(h.startswith('sid=""') or h.startswith("sid=;") for h in cookies)  # plain sid cleared
+        fresh = host[0].split(";", 1)[0].split("=", 1)[1]
+        assert accounts.session_member(store, fresh, _t.time()) == bob
+        assert accounts.session_member(store, legacy, _t.time()) is None

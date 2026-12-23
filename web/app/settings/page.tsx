@@ -54,6 +54,72 @@ function EmailForm({ me, onSaved }: { me: Me; onSaved: (m: Me) => void }) {
   );
 }
 
+const MIN_PASSWORD = 12;
+
+function PasswordForm() {
+  const [current, setCurrent] = useState("");
+  const [password, setPassword] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [saved, setSaved] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  async function save() {
+    if (busy) return;
+    setSaved(false);
+    if (!current) return setError("Enter your current password.");
+    if (password.length < MIN_PASSWORD) return setError(`The new password needs at least ${MIN_PASSWORD} characters.`);
+    if (password !== confirm) return setError("The new passwords don't match.");
+    setBusy(true);
+    const r = await api.changePassword(current, password, confirm);
+    setBusy(false);
+    if (r.error) {
+      setError(r.error);
+      setCurrent("");
+      return;
+    }
+    setError(null);
+    setSaved(true);
+    setCurrent("");
+    setPassword("");
+    setConfirm("");
+  }
+
+  return (
+    <VStack gap={2}>
+      <Heading level={3}>Change password</Heading>
+      {error && <Banner status="error" title={error} />}
+      {saved && <Banner status="success" title="Password changed. Your other sessions were signed out." />}
+      <TextInput
+        label="Current password"
+        type="password"
+        value={current}
+        onChange={setCurrent}
+        autoComplete="current-password"
+      />
+      <TextInput
+        label="New password"
+        type="password"
+        value={password}
+        onChange={setPassword}
+        autoComplete="new-password"
+        description={`At least ${MIN_PASSWORD} characters.`}
+      />
+      <TextInput
+        label="Confirm new password"
+        type="password"
+        value={confirm}
+        onChange={setConfirm}
+        onEnter={save}
+        autoComplete="new-password"
+      />
+      <HStack>
+        <Button label="Change password" variant="primary" isDisabled={busy} clickAction={save} />
+      </HStack>
+    </VStack>
+  );
+}
+
 function SettingsBody({ me: initial }: { me: Me }) {
   const [me, setMe] = useState(initial);
   const { mode, setMode } = useThemeMode();
@@ -111,6 +177,7 @@ function SettingsBody({ me: initial }: { me: Me }) {
               <Text>{v}</Text>
             </VStack>
           ))}
+          <PasswordForm />
         </VStack>
       )}
       {tab === "keys" && (
