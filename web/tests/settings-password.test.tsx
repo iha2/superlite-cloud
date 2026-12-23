@@ -77,6 +77,7 @@ describe("settings change password", () => {
     submit();
     await waitFor(() => expect(mocked.changePassword).toHaveBeenCalledWith(OLD, NEW, NEW));
     expect(await screen.findByText("Password changed. Your other sessions were signed out.")).toBeTruthy();
+    expect(screen.getByText(/API tokens keep working/)).toBeTruthy();
     for (const l of ["Current password", "New password", "Confirm new password"]) {
       expect(field(l).value).toBe("");
     }

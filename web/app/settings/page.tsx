@@ -89,7 +89,7 @@ function PasswordForm() {
     <VStack gap={2}>
       <Heading level={3}>Change password</Heading>
       {error && <Banner status="error" title={error} />}
-      {saved && <Banner status="success" title="Password changed. Your other sessions were signed out." />}
+      {saved && <Banner status="success" title="Password changed. Your other sessions were signed out." description="API tokens keep working: revoke any you don't recognise on the Tokens page." />}
       <TextInput
         label="Current password"
         type="password"
