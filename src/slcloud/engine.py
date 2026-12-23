@@ -28,7 +28,19 @@ PUBLIC = ("id", "name", "owner", "repo", "prompt", "agent", "base", "status", "p
           "orchestrator", "waiting_on")
 MAX_CONTINUES = 2  # crashes a run is continued after; the next one fails it
 CRASHED = "the worker crashed 3 times during this run; nudge it to continue"
-_CONTINUE = "the worker crashed during this run; continue where you left off"
+CONTINUE = "the worker crashed during this run; continue where you left off"
+# A run as one attempt holds it: still running, claimed by that worker, in that reopen generation.
+_OWNED = "SELECT 1 FROM tasks WHERE id=? AND status='running' AND worker IS ? AND COALESCE(reopens,0)=?"
+
+
+class Superseded(BadTransition):
+    """The run moved on from the attempt writing it: ended, reopened or claimed by another worker."""
+
+
+def owns(store, task_id: str, attempt: tuple) -> bool:
+    """True while `attempt` (worker, reopens) is the one at work on the run. To act on the answer in
+    the database, ask inside the write transaction."""
+    return bool(store.query(_OWNED, (task_id, *attempt)))
 
 
 def _now() -> str:
@@ -280,8 +292,8 @@ class Engine:
             else:
                 status, note = "queued", "the worker crashed during this run; it is queued to continue"
                 answer = row["answer"] or ""
-                if _CONTINUE not in answer:
-                    answer = f"{_CONTINUE}\n\n{answer}" if answer else _CONTINUE
+                if CONTINUE not in answer:
+                    answer = f"{CONTINUE}\n\n{answer}" if answer else CONTINUE
                 db.execute("UPDATE tasks SET status='queued', answer=?, error=NULL, waiting_on=NULL, "
                            "retain_until=NULL, recoveries=recoveries+1, reopens=COALESCE(reopens,0)+1, "
                            "updated=? WHERE id=?", (answer, now, task_id))
@@ -295,13 +307,15 @@ class Engine:
             self._record_end(task_id)  # its worker is gone, so no one else would
         return status
 
-    def transition(self, task_id: str, status: str, **fields) -> Task:
-        task, _ = self._move(task_id, status, fields)
+    def transition(self, task_id: str, status: str, *, attempt: tuple | None = None, **fields) -> Task:
+        task, _ = self._move(task_id, status, fields, attempt=attempt)
         self._fire(task)
         return task
 
-    def _move(self, task_id: str, status: str, fields: dict, *, before=None) -> tuple[Task, str]:
-        """Change the status under the lock; return the task and the status it left."""
+    def _move(self, task_id: str, status: str, fields: dict, *, before=None,
+              attempt: tuple | None = None) -> tuple[Task, str]:
+        """Change the status under the lock; return the task and the status it left. With `attempt`,
+        raise Superseded and write nothing unless that attempt still owns the run."""
         bad = set(fields) - FIELDS
         if bad:
             raise ValueError(f"unknown fields: {sorted(bad)}")
@@ -312,6 +326,8 @@ class Engine:
             db.execute("BEGIN IMMEDIATE")
             try:
                 cur = self._load(task_id)
+                if attempt is not None and not owns(self.store, task_id, attempt):
+                    raise Superseded(f"run {task_id} moved on")
                 if status not in ALLOWED[cur.status]:
                     raise BadTransition(f"{cur.status} -> {status}")
                 if before is not None:

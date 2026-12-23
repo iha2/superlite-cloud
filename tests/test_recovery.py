@@ -228,3 +228,15 @@ def test_remove_own_gives_up_on_hung_listing(ctx):
         assert time.monotonic() - start < 10
     finally:
         release.set()
+
+
+def test_third_crash_with_retention_off_keeps_the_checkout_12_hours(ctx):
+    ctx.deps.settings.retain_hours = 0
+    ctx.task("red", worker=None)
+    ctx.deps.engine.store.exec("UPDATE tasks SET recoveries=2")
+    recovery.recover(ctx.deps)
+    until = datetime.fromtimestamp(1_700_000_000, timezone.utc) + timedelta(hours=12)
+    if not REAL:
+        assert ctx.moves == [("red", None, until.isoformat())]
+    else:
+        assert ctx.deps.engine.store.query("SELECT retain_until FROM tasks")[0]["retain_until"] == until.isoformat()

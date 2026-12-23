@@ -555,3 +555,33 @@ def test_stop_delivers_the_stopped_notifications(rig):
     rig.finish_when(lambda: len(rig.ran) == 2)
     rig.serve()
     assert [s for s in sent if s[1] == "failed"] == [(t, "failed") for t in ids]
+
+
+def test_run_claimed_again_while_being_failed_is_left_alone(rig):
+    rig.deps.worker_id = rig.engine.worker_id = "me"
+    rig.submit()
+    task = rig.engine.claim()
+    newer = []
+
+    def clock():  # read on the way to the write: the run is stopped, nudged and claimed again here
+        if not newer:
+            newer.append(True)
+            rig.engine.transition(task.id, "failed", error=worker.STOPPED)
+            rig.engine.reopen(task.id, "me", "again")
+            assert rig.engine.claim().id == task.id
+        return time.time()
+
+    rig.deps.clock = clock
+    assert supervisor._fail_run(rig.deps, task) is True
+    assert newer and (rig.row(task.id)["status"], rig.row(task.id)["error"]) == ("running", None)
+
+
+@pytest.mark.parametrize("signalled,error", [(False, FAILED), (True, worker.STOPPED)])
+def test_broken_run_keeps_its_checkout_with_retention_off(rig, signalled, error):
+    rig.deps.worker_id = rig.engine.worker_id = "me"
+    rig.deps.settings.retain_hours = 0
+    rig.deps.signalled = lambda: signalled
+    rig.submit()
+    task = rig.engine.claim()
+    assert supervisor._fail_run(rig.deps, task) is True
+    assert rig.row(task.id)["error"] == error and rig.row(task.id)["retain_until"]

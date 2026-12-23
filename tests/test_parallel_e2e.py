@@ -5,6 +5,7 @@ thread; each test reports its scenario's outcome.
 """
 
 import os
+import shutil
 import signal
 import stat
 import subprocess
@@ -457,4 +458,49 @@ def test_stop_then_nudge_continues(outcomes, request):
 
 
 def test_crash_continues_twice_then_fails(outcomes, request):
+    outcomes[request.node.name].result()
+
+
+# The worker's git: while the flag is there, a clone hangs until a signal ends it.
+FAKE_GIT = """#!/bin/sh
+case " $* " in *" clone "*) if [ -e {flag} ]; then : > {flag}.cloning; exec sleep 60; fi;; esac
+exec {git} "$@"
+"""
+
+
+class OwnGroupWorld(World):
+    """The worker leads its own process group, as one started from a terminal does."""
+
+    def _spawn(self, **env):
+        self.starts += 1
+        self.log = self.root / f"worker{self.starts}.log"
+        with open(self.log, "w") as out:
+            self.proc = subprocess.Popen(
+                [sys.executable, str(self.root / "child.py"), str(self.root / "remote.git"),
+                 str(self.root / "cli.py")], env={**self.env, **env}, stdout=out, stderr=subprocess.STDOUT,
+                start_new_session=True)
+
+
+def ctrl_c_records_every_run_as_stopped(w):
+    w.__class__ = OwnGroupWorld
+    flag = w.root / "hang-clone"
+    fake = w.root / "bin" / "git"
+    fake.write_text(FAKE_GIT.format(flag=flag, git=shutil.which("git")))
+    fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+    w.up(SLCLOUD_MAX_RUNS="3")
+    runs = [w.send("red", 1000), w.send("blue", 1000)]
+    until(lambda: all(len(w.work(t)) >= 2 for t in runs), "both working")
+    flag.touch()
+    runs.append(w.send("green", 1000))  # caught in the worker's own git
+    until(Path(f"{flag}.cloning").exists, "green cloning")
+    os.killpg(w.proc.pid, signal.SIGINT)
+    assert w.proc.wait(28) == 0, w.log.read_text()
+    got = {w.row(t)["name"]: (w.row(t)["status"], w.row(t)["error"]) for t in runs}
+    assert got == {n: ("failed", worker.STOPPED) for n in ("red", "blue", "green")}, w.log.read_text()
+
+
+SCENARIOS["test_ctrl_c_records_every_run_as_stopped"] = ctrl_c_records_every_run_as_stopped
+
+
+def test_ctrl_c_records_every_run_as_stopped(outcomes, request):
     outcomes[request.node.name].result()

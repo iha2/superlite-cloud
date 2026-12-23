@@ -5,9 +5,10 @@ import time
 
 import pytest
 
-from slcloud import gitops, repocache, sandbox, worker
+from slcloud import files, filestore, gitops, repocache, sandbox, worker
 from slcloud.drivers import claude
-from test_worker import env, submit  # noqa: F401 - the fixture and helpers of the worker tests
+from slcloud.engine import Engine
+from test_worker import branches, env, submit  # noqa: F401 - the fixture and helpers of the worker tests
 
 
 def wait_for(pred, secs=30):
@@ -313,3 +314,232 @@ def test_branch_pushed_before_the_stop_stays_the_runs_own(env, runs):
         join(th)
     r = nudge_and_run(env, t)
     assert (r.name, r.result["branch"], r.result["pushed"]) == ("red", "superlite/sessions/red", True)
+
+
+def another_worker(env, wid="w-other"):
+    eng = Engine(env.store)
+    eng.worker_id = wid
+    return eng
+
+
+def nudged_and_claimed_again(env, tid):
+    """The run ends, is nudged and another worker takes it up."""
+    if row(env, tid)["status"] == "running":
+        env.eng.transition(tid, "failed", error="boom")
+    env.eng.reopen(tid, env.chris, "again")
+    assert another_worker(env).claim().id == tid
+
+
+def test_stop_leaves_an_attempt_claimed_after_its_check(env, runs, monkeypatch):
+    t, th = runs("hang", "red")
+    agent_running(env, t)
+    box = env.deps.attempts[t.id][1]
+    real, main, moved = worker._cancelled, threading.current_thread(), []
+
+    def cancelled(task, deps):  # stop_attempts is on its way to the write
+        if threading.current_thread() is main and not moved:
+            moved.append(True)
+            nudged_and_claimed_again(env, t.id)
+        return real(task, deps)
+
+    monkeypatch.setattr(worker, "_cancelled", cancelled)
+    try:
+        assert worker.stop_attempts(env.deps) == []
+        got = row(env, t.id)
+        assert moved and (got["status"], got["error"], got["session"]) == ("running", None, "s_abc")
+        assert env.store.query("SELECT 1 FROM run_usage WHERE task=?", (t.id,)) == []
+    finally:
+        box["kill"]()  # not the stop's to kill any more
+    join(th)
+
+
+@pytest.mark.parametrize("wid", ["w-other", None])  # another worker, or this one again
+def test_stop_leaves_the_resumed_attempt_of_a_paused_run(env, runs, wid):
+    paused, release = threading.Event(), threading.Event()
+
+    def notify(task):
+        if task.status == "waiting":
+            paused.set()
+            assert release.wait(30)
+
+    env.eng.notify = notify
+    t, th = runs("plan the thing", "red")
+    assert paused.wait(30)  # the attempt that paused is still listed
+    env.eng.respond("w1", t.id, "approve")  # no new reopen generation
+    assert another_worker(env, wid).claim().id == t.id
+    try:
+        assert worker.stop_attempts(env.deps) == []
+        assert (row(env, t.id)["status"], row(env, t.id)["error"]) == ("running", None)
+    finally:
+        release.set()
+    join(th)
+
+
+@pytest.fixture
+def handed(monkeypatch):
+    """Every pull request hand off."""
+    calls = []
+    monkeypatch.setattr(worker, "_hand_off", lambda *a: calls.append(a) or [])
+    return calls
+
+
+def cache_of(env, t):
+    return repocache.cache_for(env.deps.settings.data_dir, t.ws, t.repo)
+
+
+@pytest.mark.parametrize("how", ["stopped", "claimed-again"])
+def test_attempt_over_while_it_waits_for_the_cache_writes_nothing(env, runs, handed, monkeypatch, how):
+    entered, release, waiting = threading.Event(), threading.Event(), threading.Event()
+    real_keep, real_lock = worker._keep_final, repocache.RepoCache.lock
+
+    def keep_final(*a):
+        entered.set()
+        assert release.wait(30)
+        return real_keep(*a)
+
+    def lock(self):
+        if release.is_set() and threading.current_thread() is not threading.main_thread():
+            waiting.set()
+        return real_lock(self)
+
+    monkeypatch.setattr(worker, "_keep_final", keep_final)
+    monkeypatch.setattr(repocache.RepoCache, "lock", lock)
+    t, th = runs("Fix it", "red")
+    assert entered.wait(30)
+    cache = cache_of(env, t)
+    with cache.lock():
+        release.set()
+        assert waiting.wait(30)
+        assert worker.stop_attempts(env.deps) == ["red"]
+        if how == "claimed-again":
+            nudged_and_claimed_again(env, t.id)
+        before = row(env, t.id), env.eng.events(t.id)
+    join(th)
+    assert handed == []
+    assert filestore.get(env.store, t.id) is None and not files._has(cache, files.final_ref(t.id))
+    assert (row(env, t.id), env.eng.events(t.id)) == before
+
+
+def test_attempt_over_before_the_pull_request_opens_none(env, handed, monkeypatch):
+    t = submit(env, "Fix it", name="red")
+    real = worker._keep_final
+
+    def keep_final(*a):
+        real(*a)
+        worker.stop_attempts(env.deps)
+
+    monkeypatch.setattr(worker, "_keep_final", keep_final)
+    r = worker.run_task(t, env.deps)
+    assert (r.status, r.error, handed) == ("failed", worker.STOPPED, [])
+
+
+@pytest.mark.parametrize("at", ["commit", "push"])
+def test_attempt_claimed_again_during_the_hand_back_never_pushes(env, handed, monkeypatch, at):
+    t = submit(env, "Fix it", name="red")
+    hand_back, fetch_from = gitops.safe_hand_back, repocache.RepoCache.fetch_from
+
+    def safe_hand_back(*a, **kw):  # before the commit
+        nudged_and_claimed_again(env, t.id)
+        return hand_back(*a, **kw)
+
+    def fetched(self, src, branch, into):  # committed, not pushed yet
+        sha = fetch_from(self, src, branch, into)
+        if into.startswith("refs/runs/"):
+            nudged_and_claimed_again(env, t.id)
+        return sha
+
+    if at == "commit":
+        monkeypatch.setattr(gitops, "safe_hand_back", safe_hand_back)
+    else:
+        monkeypatch.setattr(repocache.RepoCache, "fetch_from", fetched)
+    r = worker.run_task(t, env.deps)
+    assert (r.status, r.error, handed) == ("running", None, [])
+    assert "superlite/sessions/red" not in branches(env.origin)
+    assert filestore.get(env.store, t.id) is None
+    assert "handback" not in kinds(env, t.id)
+
+
+def test_stale_git_locks_go_before_a_kept_checkout_is_resumed(env, runs):
+    t, th = runs("hang", "red")
+    agent_running(env, t)
+    assert worker.stop_attempts(env.deps) == ["red"]
+    join(th)
+    git_dir = os.path.join(env.deps.settings.work_dir, t.id, ".git")
+    target, elsewhere = env.tmp / "outside", env.tmp / "elsewhere"
+    target.write_text("keep")
+    elsewhere.mkdir()
+    (elsewhere / "theirs.lock").write_text("keep")
+    refs = os.path.join(git_dir, "refs", "heads", "superlite", "sessions")
+    locks = [os.path.join(git_dir, n) for n in ("index.lock", "HEAD.lock", "config.lock", "packed-refs.lock")]
+    for p in locks:
+        open(p, "w").close()
+    locks.append(os.path.join(refs, "red.lock"))
+    os.symlink(target, locks[-1])
+    os.symlink(elsewhere, os.path.join(git_dir, "refs", "linked"))
+    nudge_and_run(env, t)
+    assert not any(map(os.path.lexists, locks))
+    assert target.read_text() == "keep" and (elsewhere / "theirs.lock").read_text() == "keep"
+
+
+@pytest.mark.parametrize("how", ["link", "file", "linked-refs"])
+def test_git_locks_are_never_removed_through_a_link(tmp_path, how):
+    real, run = tmp_path / "real", tmp_path / "run"
+    (real / "refs").mkdir(parents=True)
+    for p in (real / "index.lock", real / "refs" / "x.lock"):
+        p.write_text("keep")
+    run.mkdir()
+    if how == "link":
+        os.symlink(real, run / ".git")
+    elif how == "file":
+        (run / ".git").write_text(f"gitdir: {real}\n")
+    else:
+        (run / ".git").mkdir()
+        os.symlink(real / "refs", run / ".git" / "refs")
+    worker._remove_git_locks(str(run))
+    assert (real / "index.lock").exists() and (real / "refs" / "x.lock").exists()
+
+
+def test_a_stopped_run_is_kept_12_hours_with_retention_off(env, runs):
+    t, th = runs("hang", "red")
+    env.deps.settings.retain_hours = 0
+    agent_running(env, t)
+    assert worker.stop_attempts(env.deps) == ["red"]
+    join(th)
+    run_dir = os.path.join(env.deps.settings.work_dir, t.id)
+    now = [time.time()]
+    env.deps.clock = lambda: now[0]
+    for hours, there in ((11.9, True), (12.1, False)):
+        now[0] = time.time() + hours * 3600
+        env.deps.last_cleanup = None
+        worker.upkeep(env.deps)
+        assert os.path.isdir(run_dir) is there, hours
+
+
+@pytest.mark.parametrize("arrives", ["already", "as-the-attempt-fails"])
+def test_a_failure_after_a_stop_signal_is_the_stops_to_record(env, monkeypatch, arrives):
+    """A terminal's Ctrl-C kills host git before the main thread closes the gate."""
+    t = submit(env, "Fix it", name="red")
+    signals, held, got = [], threading.Event(), []
+    th = threading.Thread(target=lambda: got.append(worker.run_task(t, env.deps)), daemon=True)
+
+    class Gate(threading.Event):
+        def wait(self, timeout=None):
+            if threading.current_thread() is th:
+                if signals and timeout > 1:  # the attempt leaves the record to the stop
+                    held.set()
+                signals.append(2)  # the handler runs a moment after the child died
+            return super().wait(timeout)
+
+    def light_clone(self, *a, **kw):
+        if arrives == "already":
+            signals.append(2)
+        raise RuntimeError("git clone failed: killed")
+
+    monkeypatch.setattr(repocache.RepoCache, "light_clone", light_clone)
+    env.deps.signalled, env.deps.closed = lambda: bool(signals), Gate()
+    th.start()
+    wait_for(lambda: held.is_set() or not th.is_alive())
+    assert held.is_set() and row(env, t.id)["status"] == "running"  # nothing of its own written
+    assert worker.stop_attempts(env.deps) == ["red"]
+    join(th)
+    assert (row(env, t.id)["status"], row(env, t.id)["error"]) == ("failed", worker.STOPPED)

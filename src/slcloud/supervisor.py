@@ -8,10 +8,9 @@ import logging
 import signal
 import threading
 import time
-from datetime import datetime, timedelta, timezone
 
 from . import capacity, ownership, pool, recovery, worker
-from .errors import BadTransition
+from .errors import BadTransition, NotFound
 
 FAILED = "the worker could not finish this run; nudge it to continue"
 RECOVER_EVERY = 60.0
@@ -121,18 +120,13 @@ def _fail_run(deps, task) -> bool:
     """Fail a run nobody is working on any more, if this attempt is still the one to fail.
     False if that could not be written, so it has to be tried again."""
     try:
-        rows = deps.engine.store.query("SELECT * FROM tasks WHERE id=?", (task.id,))
-        if (not rows or rows[0]["status"] != "running" or rows[0].get("worker") != deps.worker_id
-                or (rows[0].get("reopens") or 0) != (getattr(task, "reopens", 0) or 0)):
-            return True
-        fields = {"error": worker.STOPPED if deps.closed.is_set() else FAILED}
-        hours = getattr(deps.settings, "retain_hours", 12)
-        if hours and hours > 0:  # keep the checkout for the nudge
-            fields["retain_until"] = (datetime.fromtimestamp(deps.clock(), timezone.utc)
-                                      + timedelta(hours=hours)).isoformat()
-        deps.engine.transition(task.id, "failed", **fields)
+        fields = {"error": worker.STOPPED if worker.stop_arrived(deps) else FAILED,
+                  "retain_until": recovery.nudge_until(deps)}  # keep the checkout for the nudge
+        # Checked inside the write: a stop, nudge and new claim in between leave the newer attempt alone.
+        deps.engine.transition(task.id, "failed",
+                               attempt=(deps.worker_id, getattr(task, "reopens", 0) or 0), **fields)
         deps.engine._record_end(task.id)  # no worker attempt will; it logs its own errors
-    except BadTransition:  # it ended by itself
+    except (BadTransition, NotFound):  # it ended or moved on by itself, or was deleted
         pass
     except Exception:  # noqa: BLE001 - e.g. a busy database
         _log.warning("Unable to fail run %s", task.id, exc_info=True)
@@ -242,6 +236,7 @@ def serve(deps, poll: float, stop) -> None:
         if threading.current_thread() is threading.main_thread():
             for sig in (signal.SIGTERM, signal.SIGINT):
                 old[sig] = signal.signal(sig, lambda signum, _frame: signals.append(signum))
+            deps.signalled = lambda: bool(signals)  # reading the list takes no lock
         probe = getattr(deps.runner, "machine", None)
         machine = _bounded("reading the machine size", probe, float("inf"),
                            lambda: bool(signals)).get("value") if probe else None

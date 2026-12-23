@@ -9,7 +9,7 @@ import pytest
 
 from repo_helpers import register_repo, serve_remote
 from slcloud import filestore, previews, repocache, worker
-from test_worker import env, git, submit  # noqa: F401 - the fixture and helpers of the worker tests
+from test_worker import branches, env, git, submit  # noqa: F401 - the fixture and helpers of the worker tests
 from test_worker_files import cache_of, gated, penv  # noqa: F401
 
 REPO2 = "https://github.com/acme/second"
@@ -279,7 +279,7 @@ def test_leftover_that_never_goes_fails_the_run_and_keeps_everything(env, monkey
     assert "nudge" in r.error
     assert out(env, t.id) == before and len(claude_calls(env)) == calls
     saved = row(env, t.id)
-    assert saved["session"] == "s_abc" and bool(saved["retain_until"]) == bool(hours)
+    assert saved["session"] == "s_abc" and saved["retain_until"]  # kept for the nudge even with retention off
     if how == "stays":
         assert len(left.tries) > 1
     monkeypatch.setattr(env.deps.runner, "labelled", lambda: [])
@@ -343,3 +343,101 @@ def test_attempt_ended_at_the_leftovers_drops_the_branch_record_only_on_cancel(e
     th.join(30)
     assert not th.is_alive()
     assert worker._load_branch_before(env.deps, t.id) == ("abc" if kept else None)
+
+
+@pytest.mark.parametrize("how", ["cancel", "stop", "newer"])
+@pytest.mark.parametrize("during", ["listing", "removal"])
+def test_run_over_while_the_runtime_answered_is_not_entered(env, monkeypatch, during, how):
+    t = reopened(env)
+    left = Leftovers(env, monkeypatch, ("slcloud-old", t.id, "w-old"))
+    answering, release, entered = threading.Event(), threading.Event(), []
+
+    def answer():
+        answering.set()
+        assert release.wait(30)
+
+    def labelled():  # nothing left by the time the runtime answers
+        answer()
+        return []
+
+    if during == "listing":
+        monkeypatch.setattr(env.deps.runner, "labelled", labelled)
+    else:
+        left.seen.append(answer)
+    monkeypatch.setattr(worker, "_run_task", lambda *a: entered.append(a))
+    th, _ = in_thread(env, t)
+    assert answering.wait(30)
+    if how == "cancel":
+        env.eng.cancel("w1", t.id)
+    elif how == "stop":
+        env.deps.closed.set()
+    else:
+        env.store.exec("UPDATE tasks SET reopens=reopens+1 WHERE id=?", (t.id,))
+    release.set()
+    th.join(30)
+    assert not th.is_alive() and entered == []
+
+
+def git_show(env, ref, path):
+    return subprocess.run(["git", "-C", env.origin, "show", f"{ref}:{path}"], check=True,
+                          capture_output=True, text=True).stdout
+
+
+def cloned_by_the_old_version(env, base="main"):
+    """What an upgrade finds: a checkout cloned by a worker that wrote no `cloning` marker and was
+    killed before `session create`, its run recovered to be continued."""
+    env.deps.settings.retain_hours = 12
+    t = submit(env, "Fix the login redirect", name="red")
+    cache = cache_of(env, t)
+    cache.fetch()
+    if base == "sha":
+        base = cache.tip("main")
+    cache.light_clone(base, run_dir(env, t.id))
+    assert env.eng.recover(t.id, None, None) == "queued"
+    return t
+
+
+@pytest.mark.parametrize("base", ["main", "sha"])
+def test_checkout_cut_short_before_the_upgrade_is_rebuilt(env, base):
+    t = cloned_by_the_old_version(env, base)
+    r = worker.run_task(env.eng.claim(), env.deps)
+    assert r.status == "done", r.error
+    assert r.result["pushed"] and r.result["branch"] == "superlite/sessions/red"
+    assert "superlite/sessions/red" in branches(env.origin)
+    assert "Fix the login redirect" in git_show(env, "superlite/sessions/red", "out.txt")
+
+
+@pytest.mark.parametrize("work", ["untracked", "edit", "commit", "stash"])
+def test_checkout_without_a_session_branch_that_holds_work_is_kept(env, work):
+    t = cloned_by_the_old_version(env)
+    d = run_dir(env, t.id)
+    with open(os.path.join(d, "a.txt" if work in ("edit", "stash") else "wip.txt"), "w") as f:
+        f.write("the agent's work\n")
+    if work == "commit":
+        git("add", "-A", cwd=d)
+        git("commit", "-q", "-m", "work", cwd=d)
+    if work == "stash":
+        git("stash", cwd=d)
+    kept = os.path.join(d, ".git", "kept")
+    open(kept, "w").close()
+    worker.run_task(env.eng.claim(), env.deps)
+    assert os.path.exists(kept)
+
+
+def assert_first_start(env, t, r):
+    assert r.status == "done", r.error
+    sent = git_show(env, "superlite/sessions/red", "out.txt")
+    assert sent.startswith("Fix the login redirect") and "superlite-cli preview" in sent
+    assert "worker crashed" not in sent and "Your instruction" not in sent
+    assert not [e for e in env.eng.events(t.id) if "rebuilt from the base" in str(e["data"])]
+
+
+@pytest.mark.parametrize("left", ["nothing", "half"])
+def test_first_clone_cut_short_by_a_crash_is_still_a_first_start(env, left):
+    env.deps.settings.retain_hours = 12
+    t = submit(env, "Fix the login redirect", name="red")
+    worker._mark_cloning(env.deps, t.id)  # what a worker killed during the clone leaves
+    if left == "half":
+        os.makedirs(os.path.join(run_dir(env, t.id), ".git"))
+    assert env.eng.recover(t.id, None, None) == "queued"
+    assert_first_start(env, t, worker.run_task(env.eng.claim(), env.deps))

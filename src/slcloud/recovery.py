@@ -7,17 +7,26 @@ import time
 from datetime import datetime, timedelta, timezone
 
 from slcloud import ownership, previews
+from slcloud.config import Settings
+from slcloud.engine import MAX_CONTINUES
 
 _log = logging.getLogger(__name__)
 
 _ENDED = ("done", "failed", "cancelled")
 
 
-def _retain_until(deps) -> str | None:
-    hours = getattr(deps.settings, "retain_hours", 12)
+def nudge_until(deps) -> str:
+    """When the checkout of a run that ended promising a nudge expires: after the retention time, or
+    after the default one when retention is off, so that a sweep still removes it."""
+    hours = getattr(deps.settings, "retain_hours", Settings.retain_hours)
     if not hours or hours <= 0:
-        return None
+        hours = Settings.retain_hours
     return (datetime.fromtimestamp(deps.clock(), timezone.utc) + timedelta(hours=hours)).isoformat()
+
+
+def _retain_until(deps) -> str | None:
+    hours = getattr(deps.settings, "retain_hours", Settings.retain_hours)
+    return nudge_until(deps) if hours and hours > 0 else None
 
 
 def _remove(deps, name: str, tid: str) -> bool:
@@ -42,7 +51,7 @@ def recover(deps: object) -> list:
 
     # Judged before listing sandboxes: a worker dead by now cannot start another one afterwards.
     orphans = [r for r in store.query(
-        "SELECT id, name, worker FROM tasks WHERE status='running' ORDER BY created, rowid")
+        "SELECT id, name, worker, recoveries FROM tasks WHERE status='running' ORDER BY created, rowid")
         if dead(r["worker"])]
     kept = set()  # runs with a sandbox that could not be removed
     listing = getattr(deps.runner, "labelled", None)
@@ -71,7 +80,8 @@ def recover(deps: object) -> list:
         if r["id"] in kept:
             continue
         try:
-            status = deps.engine.recover(r["id"], r["worker"], until)
+            last = r["recoveries"] >= MAX_CONTINUES  # it fails now, keeping its checkout for a nudge
+            status = deps.engine.recover(r["id"], r["worker"], nudge_until(deps) if last else until)
         except Exception:  # noqa: BLE001 - the row stays running for the next pass
             _log.warning("could not recover %s", r["id"], exc_info=True)
             continue
