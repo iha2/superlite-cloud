@@ -31,7 +31,7 @@ stateDiagram-v2
 
 A run is one task on the server. It has a status, and the server only allows the moves in the diagram. Any other move is refused with a message like `done -> cancelled`.
 
-When you submit a task it is `queued`. The worker is the process that runs tasks. It takes the oldest queued run and sets it `running`. Only one worker can win a given run.
+When you submit a task it is `queued`. The worker is the process that runs tasks. It takes the oldest queued run and sets it `running` as soon as it has a free slot, and runs several at once (see [`SLCLOUD_MAX_RUNS`](/superlite-cloud/server/configuration/)). A `waiting` run holds no slot. Only one worker can win a given run.
 
 The agent plans first. When its final message contains the line `Reply approve to start`, the worker saves the plan and sets the run `waiting`. The run folder stays on disk. This is the point where you decide.
 
@@ -74,6 +74,18 @@ watch      login_fix done
 - **Retention.** After a run ends `done` or `failed`, the worker keeps its run folder and agent session for `SLCLOUD_RETAIN_HOURS` (default 12; `0` turns it off). A reopen inside that window resumes the agent with its memory. After it, the 900 second sweep deletes the folder and clears the session. A later reopen rebuilds from the run's final commit (`refs/final/<id>`), then the pushed branch, then the base, and the agent gets a reopen brief: the original request, why the run ended, recent activity and your message.
 - **Housekeeping.** The run folder is deleted unless the run is `waiting`, or is kept for reopening (see Retention).
 - **Webhooks.** Every status change also notifies the workspace webhooks.
+
+## When the worker stops
+
+| How the worker stopped | What happens to its live runs |
+|---|---|
+| You stopped it (`compose stop`, `down`, `restart`, a redeploy, Ctrl-C) | The agents are stopped. Each run becomes `failed` with `the worker was stopped; nudge this run to continue`. The checkout is kept, and a nudge reopens the run. |
+| Crash, `kill -9`, out of memory | On the next start the worker removes the leftover sandbox, queues the run again and continues it in the kept checkout. The feed gets a notice. |
+| A crash interrupts the same run a 3rd time | `failed` with `the worker crashed 3 times during this run; nudge it to continue`. A nudge resets the count. |
+
+A crash counts against every run that was live, because the worker cannot tell which one caused it. All workers must run on the same host.
+
+Stop the old worker before the new version starts (`docker compose up` and `podman compose up` do this by replacing the container); running both side by side is not supported. Runs that were live at the upgrade are continued.
 
 ## Next
 

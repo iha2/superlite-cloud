@@ -32,10 +32,10 @@ def test_process_env_minimal(tmp_path):
 def test_argv_shape(monkeypatch):
     monkeypatch.delenv("SLCLOUD_DOCKER_BIN", raising=False)
     argv = DockerRunner().argv(job())
-    assert argv[:17] == ["docker", "run", "--rm", "--cpus", "2.0", "--memory", "4g",
+    assert argv[:18] == ["docker", "run", "--rm", "--init", "--cpus", "2.0", "--memory", "4g",
                          "--pids-limit", "512", "--cap-drop", "ALL", "--security-opt",
                          "no-new-privileges", "-v", "/w:/work", "-w", "/work"]
-    assert argv[17:] == ["-e", "ANTHROPIC_API_KEY", "img", "echo", "hi"]
+    assert argv[18:] == ["-e", "ANTHROPIC_API_KEY", "img", "echo", "hi"]
 
 
 def test_gvisor_runtime():
@@ -324,3 +324,213 @@ def test_live_names_raises_when_runtime_fails():
 
     with pytest.raises(RuntimeError):
         DockerRunner(run=fake).live_names()
+
+
+# --- labels, machine, labelled, remove ---
+import threading
+import time
+
+
+def _cp(argv, code=0, out="", err=""):
+    return subprocess.CompletedProcess(argv, code, out, err)
+
+
+def _wait_for(cond):
+    end = time.monotonic() + 30
+    while not cond():
+        assert time.monotonic() < end, "condition not met in 30 s"
+        threading.Event().wait(0.01)
+
+
+def test_labels_in_argv():
+    a = DockerRunner().argv(job(labels={"slcloud.run": "t_1", "slcloud.worker": "3f.2-a"}))
+    assert a[a.index("slcloud.run=t_1") - 1] == "--label"
+    assert a[a.index("slcloud.worker=3f.2-a") - 1] == "--label"
+    assert a.index("slcloud.run=t_1") < a.index("img")
+    assert job().labels == {} and "--label" not in DockerRunner().argv(job())
+
+
+@pytest.mark.parametrize("labels", [
+    {"slcloud.run": "a\nb"}, {"slcloud.run": "a=b"}, {"slcloud.run": "a b"},
+    {"slcloud.run": "a,b"}, {"a=b": "x"}, {"": "x"},
+])
+def test_bad_label_refused(labels):
+    with pytest.raises(ValueError):
+        DockerRunner().argv(job(labels=labels))
+
+
+@pytest.mark.parametrize("podman", [False, True])
+def test_machine(podman):
+    seen = []
+
+    def fake(argv, **kw):
+        seen.append(kw["timeout"])
+        if (".Host." in argv[3]) != podman:
+            return _cp(argv, 1, err="template error")
+        return _cp(argv, out="4 4100000000\n")
+
+    assert DockerRunner(run=fake).machine() == (4, 4100000000)
+    assert set(seen) == {10}
+
+
+@pytest.mark.parametrize("outcome", ["fail", "junk", "timeout", "missing"])
+def test_machine_none_on_failure(outcome):
+    def fake(argv, **kw):
+        if outcome == "timeout":
+            raise subprocess.TimeoutExpired(argv, 10)
+        if outcome == "missing":
+            raise FileNotFoundError(argv[0])
+        return _cp(argv, int(outcome == "fail"), "<no value>")
+
+    assert DockerRunner(run=fake).machine() is None
+
+
+def test_labelled():
+    def fake(argv, **kw):
+        if argv[1] == "ps":
+            assert argv[2:5] == ["-a", "--filter", "label=slcloud.run"]
+            return _cp(argv, out="slcloud-ab12\nslcloud-gone\nslcloud-old\n")
+        assert argv[1] == "inspect"
+        if argv[-1] == "slcloud-gone":
+            return _cp(argv, 1, err="Error: No such object: slcloud-gone")
+        if argv[-1] == "slcloud-old":
+            return _cp(argv, out='{"slcloud.run":"t_2"}\n')
+        return _cp(argv, out='{"slcloud.run":"t_1","slcloud.worker":"3f2a"}\n')
+
+    assert DockerRunner(run=fake).labelled() == [("slcloud-ab12", "t_1", "3f2a"),
+                                                 ("slcloud-old", "t_2", "")]
+
+
+@pytest.mark.parametrize("broken", ["ps", "inspect", "timeout"])
+def test_labelled_raises_when_cli_fails(broken):
+    def fake(argv, **kw):
+        if broken == "timeout":
+            raise subprocess.TimeoutExpired(argv, 30)
+        if argv[1] == broken:
+            return _cp(argv, 1, err="Cannot connect to the Docker daemon")
+        return _cp(argv, out="slcloud-ab12\n")
+
+    with pytest.raises(RuntimeError):
+        DockerRunner(run=fake).labelled()
+
+
+def test_remove():
+    calls = []
+
+    def fake(argv, **kw):
+        calls.append((argv[1:], kw["timeout"]))
+        return _cp(argv)
+
+    assert DockerRunner(run=fake).remove("slcloud-ab12") is True
+    assert calls == [(["kill", "slcloud-ab12"], 5), (["rm", "-f", "slcloud-ab12"], 10)]
+    assert sum(t for _, t in calls) <= 15
+
+
+@pytest.mark.parametrize("outcome", ["not-running", "timeout", "missing"])
+def test_remove_after_failed_kill(outcome):
+    calls = []
+
+    def fake(argv, **kw):
+        calls.append(argv[1])
+        if argv[1] != "kill":
+            return _cp(argv)
+        if outcome == "timeout":
+            raise subprocess.TimeoutExpired(argv, kw["timeout"])
+        if outcome == "missing":
+            raise OSError(argv[0])
+        return _cp(argv, 1, err="Error: can only kill running containers")
+
+    assert DockerRunner(run=fake).remove("slcloud-ab12") is True
+    assert calls == ["kill", "rm"]
+
+
+def test_remove_missing_is_true():
+    def fake(argv, **kw):
+        return _cp(argv, 1, err="Error response from daemon: No such container: slcloud-ab12")
+
+    assert DockerRunner(run=fake).remove("slcloud-ab12") is True
+
+
+@pytest.mark.parametrize("outcome", ["fail", "timeout"])
+def test_remove_failure_is_false(outcome):
+    def fake(argv, **kw):
+        if outcome == "timeout":
+            raise subprocess.TimeoutExpired(argv, 15)
+        return _cp(argv, 1, err="permission denied")
+
+    assert DockerRunner(run=fake).remove("slcloud-ab12") is False
+
+
+_LABELS = {"slcloud.run": "t_1", "slcloud.worker": "3f2a"}
+
+
+def test_process_runner_labelled_and_remove(tmp_path):
+    r = ProcessRunner()
+    assert r.machine() is None
+    plain = r.start(Job("x", ["sleep", "30"], {}, str(tmp_path)))
+    p = r.start(Job("x", ["sleep", "30"], {}, str(tmp_path), labels=dict(_LABELS)))
+    try:
+        [(name, run, worker)] = r.labelled()
+        assert name.startswith("slcloud-") and (run, worker) == ("t_1", "3f2a")
+        assert r.remove(name) is True
+        assert p.wait().code != 0
+        assert r.labelled() == [] and r.remove(name) is True
+    finally:
+        p.kill()
+        plain.kill()
+        plain.wait()
+
+
+def test_process_runner_forgets_exited(tmp_path):
+    r = ProcessRunner()
+    p = r.start(Job("x", ["true"], {}, str(tmp_path), labels=dict(_LABELS)))
+    p.wait()
+    assert r.labelled() == []
+
+
+def test_process_runner_removes_running_job(tmp_path):
+    r, out = ProcessRunner(), []
+    t = threading.Thread(target=lambda: out.append(
+        r.run(Job("x", ["sleep", "30"], {}, str(tmp_path), labels=dict(_LABELS)))), daemon=True)
+    t.start()
+    _wait_for(r.labelled)
+    assert r.remove(r.labelled()[0][0]) is True
+    t.join(30)
+    assert out and out[0].code != 0 and r.labelled() == []
+
+
+def test_process_labelled_run_result_and_timeout(tmp_path):
+    r = ProcessRunner()
+    ok = r.run(Job("x", ["sh", "-c", "echo hi"], {}, str(tmp_path), labels=dict(_LABELS)))
+    assert ok == JobResult(0, "hi\n", "", False)
+    slow = r.run(Job("x", ["sleep", "5"], {}, str(tmp_path), timeout_s=1, labels=dict(_LABELS)))
+    assert slow.timed_out and slow.code == -1 and r.labelled() == []
+
+
+def test_process_labelled_timeout_with_grandchild(tmp_path):
+    """Regression: the timeout waited for every holder of the output pipes, not just the job."""
+    start = time.monotonic()
+    r = ProcessRunner().run(Job("x", ["sh", "-c", "sleep 20 & wait"], {}, str(tmp_path), timeout_s=1,
+                                labels=dict(_LABELS)))
+    assert r.timed_out and time.monotonic() - start < 10
+
+
+@pytest.mark.parametrize("finishes", [True, False])
+def test_remove_waits_for_removal_in_progress(monkeypatch, finishes):
+    now = [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(time, "sleep", lambda s: now.__setitem__(0, now[0] + s))
+    inspects = []
+
+    def fake(argv, **kw):
+        if argv[1] == "rm":
+            return _cp(argv, 1, err="Error response from daemon: removal of container "
+                                    "slcloud-ab12 is already in progress")
+        if argv[1] == "inspect":
+            inspects.append(kw["timeout"])
+            if finishes and len(inspects) == 3:
+                return _cp(argv, 1, err="Error: No such object: slcloud-ab12")
+        return _cp(argv)
+
+    assert DockerRunner(run=fake).remove("slcloud-ab12") is finishes
+    assert now[0] <= 15.001 and all(0 < t <= 15 for t in inspects)

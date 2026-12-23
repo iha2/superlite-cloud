@@ -63,7 +63,9 @@ COLUMNS = [
     ("tasks", "retain_until", "TEXT"),
     ("tasks", "reopens", "INTEGER NOT NULL DEFAULT 0"),
 ]
-OLD_COLUMNS = [("tasks", "orchestrator", "TEXT"), ("tasks", "waiting_on", "TEXT")]
+# added without being reported
+OLD_COLUMNS = [("tasks", "orchestrator", "TEXT"), ("tasks", "waiting_on", "TEXT"),
+               ("tasks", "worker", "TEXT"), ("tasks", "recoveries", "INTEGER NOT NULL DEFAULT 0")]
 PENDING_MOVES = "cache_moves.pending"  # meta key: raw-URL caches still to carry to their canonical path
 
 

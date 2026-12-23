@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
 import stat
 import subprocess
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
@@ -30,6 +32,7 @@ class Job:
     cpus: float = 2.0
     memory: str = "4g"
     mounts: list[Mount] = field(default_factory=list)
+    labels: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -128,6 +131,44 @@ class ProcessRunner:
     """Runs a job as a local process with a minimal environment. Dev and test only: there is no
     container boundary, so the agent runs on the host with whatever permissions it is given."""
 
+    def __init__(self):
+        self._live: dict[str, tuple] = {}  # name -> (process, labels), jobs with a run label only
+        self._lock = threading.Lock()
+
+    def _track(self, job: Job, p) -> str | None:
+        if "slcloud.run" not in job.labels:
+            return None
+        name = f"slcloud-{uuid.uuid4().hex[:12]}"
+        with self._lock:
+            self._live[name] = (p, dict(job.labels))
+        return name
+
+    def machine(self) -> tuple | None:
+        return None
+
+    def labelled(self) -> list:
+        with self._lock:
+            for name, (p, _) in list(self._live.items()):
+                if p.poll() is not None:
+                    del self._live[name]
+            return [(name, labels["slcloud.run"], labels.get("slcloud.worker", ""))
+                    for name, (_, labels) in self._live.items()]
+
+    def remove(self, name: str) -> bool:
+        with self._lock:
+            entry = self._live.get(name)
+        if entry is None:
+            return True
+        p = entry[0]
+        try:
+            p.kill()
+            p.wait(timeout=15)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        with self._lock:
+            self._live.pop(name, None)
+        return True
+
     def workdir_for(self, workdir: str) -> str:
         return workdir  # the agent runs right in the run directory; there is no /work
 
@@ -145,6 +186,8 @@ class ProcessRunner:
 
     def run(self, job: Job, on_name: Callable[[str], None] | None = None) -> JobResult:
         env = self._env(job)
+        if "slcloud.run" in job.labels:
+            return self._run_tracked(job, env)
         try:
             p = subprocess.run(job.command, cwd=job.workdir, env=env, capture_output=True,
                                text=True, timeout=job.timeout_s)
@@ -152,16 +195,39 @@ class ProcessRunner:
             return JobResult(-1, _text(e.stdout), _text(e.stderr), True)
         return JobResult(p.returncode, p.stdout, p.stderr, False)
 
+    def _run_tracked(self, job: Job, env: dict[str, str]) -> JobResult:
+        """run() over a Popen, so remove() can kill the job while it runs."""
+        with subprocess.Popen(job.command, cwd=job.workdir, env=env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) as p:
+            name = self._track(job, p)
+            try:
+                out, err = p.communicate(timeout=job.timeout_s)
+            except subprocess.TimeoutExpired as e:
+                p.kill()
+                p.wait()  # not communicate(): a grandchild can hold the pipes open long after
+                return JobResult(-1, _text(e.stdout), _text(e.stderr), True)
+            except BaseException:
+                p.kill()
+                raise
+            finally:
+                with self._lock:
+                    self._live.pop(name, None)
+        return JobResult(p.returncode, out, err, False)
 
     def start(self, job: Job, popen=subprocess.Popen,
               on_name: Callable[[str], None] | None = None) -> Proc:
         env = self._env(job)
-        return Proc(_spawn(popen, job.command, cwd=job.workdir, env=env), job.timeout_s)
+        p = _spawn(popen, job.command, cwd=job.workdir, env=env)
+        self._track(job, p)
+        return Proc(p, job.timeout_s)
 
 
 # Client settings the container CLI needs to find its daemon. Never job.env secrets.
 _DOCKER_PASSTHROUGH = ("DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG",
                        "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY")
+
+
+_LABEL = re.compile(r"[A-Za-z0-9_.-]+")
 
 
 class DockerRunner:
@@ -202,7 +268,10 @@ class DockerRunner:
         for k in job.env:
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
                 raise ValueError(f"invalid env name: {k!r}")
-        a = [self.docker_bin, "run", "--rm", "--cpus", str(job.cpus), "--memory", job.memory,
+        for k, v in job.labels.items():
+            if not _LABEL.fullmatch(k) or (v and not _LABEL.fullmatch(v)):
+                raise ValueError(f"invalid label: {k!r}")
+        a = [self.docker_bin, "run", "--rm", "--init", "--cpus", str(job.cpus), "--memory", job.memory,
              "--pids-limit", "512", "--cap-drop", "ALL", "--security-opt", "no-new-privileges"]
         if self.gvisor:
             a += ["--runtime", "runsc"]
@@ -213,6 +282,8 @@ class DockerRunner:
             a += ["-v", f"{m.host}:{m.path}" + (":ro" if m.read_only else "")]
         for k in job.env:
             a += ["-e", k]
+        for k, v in job.labels.items():
+            a += ["--label", f"{k}={v}"]
         return a + [job.image, *job.command]
 
     def start(self, job: Job, on_name: Callable[[str], None] | None = None) -> Proc:
@@ -228,6 +299,74 @@ class DockerRunner:
                       text=True, timeout=30)
 
         return Proc(_spawn(self._popen, argv, env={**cli_env, **job.env}), job.timeout_s, rm, on_kill=rm, name=name)
+
+    def _cli(self, args: list[str], timeout: int):
+        return self._run([self.docker_bin, *args], env=self._cli_env(), capture_output=True,
+                         text=True, timeout=timeout)
+
+    def machine(self) -> tuple | None:
+        """(cpus, memory bytes) of the runtime's machine, or None if it cannot be asked."""
+        for fmt in ("{{.NCPU}} {{.MemTotal}}", "{{.Host.CPUs}} {{.Host.MemTotal}}"):  # Docker, Podman
+            try:
+                p = self._cli(["info", "--format", fmt], 10)
+                if p.returncode != 0:
+                    continue
+                cpus, memory = map(int, _text(p.stdout).split())
+            except (OSError, subprocess.TimeoutExpired, ValueError):
+                continue
+            if cpus > 0 and memory > 0:
+                return cpus, memory
+        return None
+
+    def labelled(self) -> list:
+        """(name, run id, worker id) of every container, running or not, that carries a run label.
+        Raises RuntimeError if the runtime cannot be queried."""
+        try:
+            p = self._cli(["ps", "-a", "--filter", "label=slcloud.run", "--format", "{{.Names}}"], 30)
+            if p.returncode != 0:
+                raise RuntimeError(f"{self.docker_bin} ps failed: {_text(p.stderr).strip()}")
+            out = []
+            for name in _text(p.stdout).split():
+                p = self._cli(["inspect", "--format", "{{json .Config.Labels}}", name], 30)
+                if p.returncode != 0:
+                    if "no such" in _text(p.stderr).lower():
+                        continue  # gone since ps
+                    raise RuntimeError(f"{self.docker_bin} inspect failed: {_text(p.stderr).strip()}")
+                labels = json.loads(_text(p.stdout))
+                out.append((name, labels["slcloud.run"], labels.get("slcloud.worker", "")))
+        except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as e:
+            raise RuntimeError(f"cannot list {self.docker_bin} containers: {e}") from e
+        return out
+
+    def remove(self, name: str) -> bool:
+        """Force-remove one container; True when it is gone."""
+        # kill first: Podman's `rm -f` sends SIGTERM and waits up to 10 s (5 s + 10 s = the 15 s limit)
+        deadline = time.monotonic() + 15
+        try:
+            self._cli(["kill", name], 5)  # fails when the container is not running
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        try:
+            p = self._cli(["rm", "-f", name], 10)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        err = _text(p.stderr).lower()
+        if p.returncode == 0 or "no such" in err:
+            return True
+        # the kill started the container's own --rm removal: wait for that one to finish
+        return "already in progress" in err and self._gone_by(name, deadline)
+
+    def _gone_by(self, name: str, deadline: float) -> bool:
+        """True once the runtime no longer knows the container; False at the deadline."""
+        while (left := deadline - time.monotonic()) > 0:
+            try:
+                p = self._cli(["inspect", "--format", "{{.Id}}", name], left)
+            except (OSError, subprocess.TimeoutExpired):
+                return False
+            if p.returncode != 0 and "no such" in _text(p.stderr).lower():
+                return True
+            time.sleep(max(0.0, min(0.2, deadline - time.monotonic())))
+        return False
 
     def live_names(self) -> set[str]:
         """Names of the containers that are not exited or dead (created, running, paused, ...), so a
