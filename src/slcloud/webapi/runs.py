@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import functools
+import time
 from urllib.parse import quote
 
 from fastapi import APIRouter, Request
@@ -9,7 +10,8 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
-from slcloud import bundles, files, filestore, members, repocache, runs, runviews, stream
+from slcloud import accounts, bundles, files, filestore, members, repocache, runs, runviews, stream
+from slcloud.webauth import request_sid
 from slcloud.bundles import make_bundle as _make_bundle
 from slcloud.errors import BadTransition, Forbidden, NotFound, Rejected
 
@@ -85,12 +87,23 @@ async def run_create(request: Request):
     return {"ref": t.id}
 
 
+def _session_check(request: Request, who):
+    """For a cookie stream: True while the web session it was opened with still exists and is this member's.
+    Signing out, a password change or expiry deletes it, and the stream closes (stream.run_stream)."""
+    d = deps_of(request)
+    sid, _ = request_sid(d["store"], d.get("settings"), request)
+    if not sid:
+        return lambda: False
+    return lambda: accounts.session_member(d["store"], sid, time.time()) == who.member
+
+
 @router.get("/events")
 async def events(request: Request, after: int | None = None):
     who = need_session(request)
     d = deps_of(request)
     hdr = request.headers.get("last-event-id", "")
-    return stream.workspace_stream(d["engine"], d["store"], who, int(hdr) if hdr.isdigit() else after)
+    return stream.workspace_stream(d["engine"], d["store"], who, int(hdr) if hdr.isdigit() else after,
+                                   session_ok=_session_check(request, who))
 
 
 @router.get("/run-events")
@@ -98,7 +111,8 @@ async def run_events(request: Request, ref: str = "", after: int = 0):
     who = need_session(request)
     d = deps_of(request)
     hdr = request.headers.get("last-event-id", "")
-    return stream.run_stream(d["engine"], d["store"], who, ref, int(hdr) if hdr.isdigit() else after)
+    return stream.run_stream(d["engine"], d["store"], who, ref, int(hdr) if hdr.isdigit() else after,
+                             session_ok=_session_check(request, who))
 
 
 @router.get("/runs/{ref:path}/plan")

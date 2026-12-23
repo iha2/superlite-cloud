@@ -639,3 +639,35 @@ def test_lone_surrogate_new_password_is_400(env):
                headers={**ORIGIN, "Content-Type": "application/json"})
     assert r.status_code == 400 and r.json() == {"error": "the new password has characters that can't be used"}
     assert store.query("SELECT * FROM sign_in_misses") == []
+
+
+def test_password_change_closes_other_sessions_streams(tmp_path, monkeypatch):
+    """review: Copilot. The web event streams are bound to the session that opened them."""
+    from fastapi.responses import JSONResponse
+    from slcloud import stream
+    store = Store(str(tmp_path / "st.db"))
+    settings = Settings(data_dir=str(tmp_path), db_path=str(tmp_path / "st.db"), work_dir=str(tmp_path / "w"),
+                        master_key="k", sandbox="process", public_url="http://testserver")
+    app = FastAPI()
+    app.include_router(webapi.make_router({"store": store, "settings": settings, "engine": None}))
+    ws = auth.create_workspace(store, "acme")
+    bob = members.create_member(store, ws, "bob", "bob@example.com", "member")
+    store.exec("UPDATE members SET password=? WHERE id=?", (accounts.hash_password(PW), bob))
+    seen = {}
+
+    def capture(name):
+        def fake(*a, session_ok=None, **k):
+            seen[name] = session_ok
+            return JSONResponse({})
+        return fake
+
+    monkeypatch.setattr(stream, "workspace_stream", capture("ws"))
+    monkeypatch.setattr(stream, "run_stream", capture("run"))
+    with TestClient(app, base_url="http://testserver") as other, TestClient(app, base_url="http://testserver") as c:
+        assert login(other, "bob").status_code == 200
+        assert other.get("/web/api/events").status_code == 200
+        assert other.get("/web/api/run-events?ref=x").status_code == 200
+        assert seen["ws"]() and seen["run"]()  # open while the session lives
+        assert login(c, "bob").status_code == 200
+        assert change(c).status_code == 200
+        assert not seen["ws"]() and not seen["run"]()  # the other browser's streams now close
