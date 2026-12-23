@@ -1,4 +1,8 @@
-"""Whether the worker that owns a run is still alive: each worker process holds a locked file."""
+"""Whether the worker that owns a run is still alive: each worker process holds a locked file.
+
+It holds a second one, `<id>.launch`, that the container CLI clients starting its sandboxes inherit:
+such a client outlives a killed worker and may still create its container, so that lock lasts as long as
+the worker or any launch of it."""
 
 from __future__ import annotations
 
@@ -10,6 +14,8 @@ import uuid
 log = logging.getLogger(__name__)
 
 _held: list[int] = []  # open for the life of the process; the kernel drops the lock when it dies
+_launch: list[int] = []  # the launch locks among them
+_LAUNCH = ".launch"
 
 
 def _close_in_child() -> None:
@@ -17,6 +23,7 @@ def _close_in_child() -> None:
     for fd in _held:
         os.close(fd)
     _held.clear()
+    _launch.clear()
 
 
 os.register_at_fork(after_in_child=_close_in_child)
@@ -31,27 +38,45 @@ def hold(data_dir: str) -> str:
     workers = _dir(data_dir)
     os.makedirs(workers, exist_ok=True)
     worker = uuid.uuid4().hex
-    # Locked under a hidden name and then renamed, so no other worker ever sees it unlocked.
-    new = os.path.join(workers, "." + worker)
-    fd = os.open(new, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
-    fcntl.flock(fd, fcntl.LOCK_EX)
-    _held.append(fd)
-    os.rename(new, os.path.join(workers, worker))
+    _launch.append(_take(workers, worker + _LAUNCH))  # first: a worker seen at all has its launch file
+    _take(workers, worker)
     for name in os.listdir(workers):
         if name.startswith("."):
             continue
         try:
-            if not alive(data_dir, name):
+            if not _locked(os.path.join(workers, name)):  # a launch file may outlast its worker
                 os.unlink(os.path.join(workers, name))
         except OSError:  # swept by another worker, or not ours to delete: the start goes on
             pass
     return worker
 
 
+def _take(workers: str, name: str) -> int:
+    # Locked under a hidden name and then renamed, so no other worker ever sees it unlocked.
+    new = os.path.join(workers, "." + name)
+    fd = os.open(new, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    _held.append(fd)
+    os.rename(new, os.path.join(workers, name))
+    return fd
+
+
+def inherit() -> dict:
+    """Popen arguments that hand this worker's launch lock to a child that starts a container."""
+    return {"pass_fds": (_launch[-1],)} if _launch else {}
+
+
 def alive(data_dir: str, worker: str | None) -> bool:
-    if not worker:
-        return False
-    path = os.path.join(_dir(data_dir), worker)
+    return bool(worker) and _locked(os.path.join(_dir(data_dir), worker))
+
+
+def launching(data_dir: str, worker: str | None) -> bool:
+    """True while the worker, or a client it started to launch a sandbox, holds its launch lock. A
+    worker from before there was one has no such file."""
+    return bool(worker) and _locked(os.path.join(_dir(data_dir), worker + _LAUNCH))
+
+
+def _locked(path: str) -> bool:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
     except FileNotFoundError:

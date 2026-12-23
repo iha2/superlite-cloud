@@ -16,6 +16,8 @@ import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 
+from slcloud import ownership
+
 
 @dataclass
 class Mount:
@@ -348,7 +350,8 @@ class DockerRunner:
             self._run([self.docker_bin, "rm", "-f", name], env=cli_env, capture_output=True,
                       text=True, timeout=30)
 
-        return Proc(_spawn(self._popen, argv, env={**cli_env, **job.env}), job.timeout_s, rm, on_kill=rm, name=name)
+        client = _spawn(self._popen, argv, env={**cli_env, **job.env}, **ownership.inherit())
+        return Proc(client, job.timeout_s, rm, on_kill=rm, name=name)
 
     def _cli(self, args: list[str], timeout: int):
         return self._run([self.docker_bin, *args], env=self._cli_env(), capture_output=True,
@@ -464,7 +467,7 @@ class DockerRunner:
             on_name(name)
         try:
             p = self._run(argv, env=env, capture_output=True, text=True,
-                          timeout=job.timeout_s)
+                          timeout=job.timeout_s, **ownership.inherit())
         except subprocess.TimeoutExpired as e:
             try:
                 self._run([self.docker_bin, "rm", "-f", name], env=cli_env, capture_output=True,

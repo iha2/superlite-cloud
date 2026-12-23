@@ -1861,7 +1861,8 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
             # A session that is there but whose agent never took what it was opened with knows nothing
             # either: both get the brief.
             if not alive or unprompted:
-                prompt = reopen.brief(task, eng.events(task.id), prompt, plans, intro=reopen.INTRO_KEPT)
+                brief = reopen.brief(task, eng.events(task.id), prompt, plans, intro=reopen.INTRO_KEPT)
+                prompt = f"{_PREVIEW_HINT.lstrip()}\n\n{brief}"  # ahead of it: the instruction stays last
             if not alive:
                 # --resume of a session the agent no longer has exits at once: start a fresh session
                 # in the kept checkout from the brief instead.
@@ -1945,7 +1946,8 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
                     raise Superseded(f"run {task.id} moved on")
                 os.remove(_cloning_path(deps, task.id))
             if rebuild:
-                prompt = reopen.brief(task, eng.events(task.id), task.answer or "", plans)
+                brief = reopen.brief(task, eng.events(task.id), task.answer or "", plans)
+                prompt = f"{_PREVIEW_HINT.lstrip()}\n\n{brief}"
 
         # None = unknown: a resumed attempt with no record never adopts the branch
         before: str | None = _load_branch_before(deps, task.id)

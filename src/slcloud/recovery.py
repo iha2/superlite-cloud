@@ -14,6 +14,11 @@ from slcloud.engine import MAX_CONTINUES
 _log = logging.getLogger(__name__)
 
 _ENDED = ("done", "failed", "cancelled")
+_LAUNCH_WAIT = 3.0  # one pass waits this long for a dead worker's launches to end
+# A launch lock held longer is taken for a long-lived helper that inherited it (podman's pause
+# process), not for a launch still to come: the run is moved, so none is stuck for ever.
+_LAUNCH_BOUND = 60.0
+_held_since: dict[tuple, float] = {}  # (data dir, dead worker) -> when a pass first saw its lock held
 
 
 def _unstarted_path(deps, tid: str) -> str:
@@ -66,19 +71,22 @@ def _remove(deps, name: str, tid: str) -> bool:
     return True
 
 
-def recover(deps: object) -> list:
-    """(name, status) of each run moved off a dead worker. A run stays `running` while one of its
-    sandboxes remains. RuntimeError from the runner passes through: nothing was swept."""
-    store, data_dir = deps.engine.store, deps.settings.data_dir
+def _launching(deps, worker) -> bool:
+    """True while a launch of a dead worker may still create a sandbox."""
+    key = (deps.settings.data_dir, worker)
+    if not ownership.launching(*key):
+        _held_since.pop(key, None)
+        return False
+    if time.monotonic() - _held_since.setdefault(key, time.monotonic()) < _LAUNCH_BOUND:
+        return True
+    _log.warning("the launch lock of dead worker %s is still held after %d s; going on as if it were free",
+                 worker, _LAUNCH_BOUND)
+    return False
 
-    def dead(worker) -> bool:
-        return not ownership.alive(data_dir, worker)
 
-    # Judged before listing sandboxes: a worker dead by now cannot start another one afterwards.
-    orphans = [r for r in store.query(
-        "SELECT id, name, worker, recoveries, COALESCE(reopens,0) AS reopens FROM tasks "
-        "WHERE status='running' ORDER BY created, rowid")
-        if dead(r["worker"])]
+def _sweep(deps, dead) -> set:
+    """Remove the sandboxes of dead workers and ended runs; the runs with one that would not go."""
+    store = deps.engine.store
     kept = set()  # runs with a sandbox that could not be removed
     listing = getattr(deps.runner, "labelled", None)
     if listing is not None:
@@ -100,11 +108,41 @@ def recover(deps: object) -> list:
             stale = r["status"] in _ENDED or (r["status"] == "running" and dead(r["worker"]))
             if stale and not _remove(deps, name, r["task"]):
                 kept.add(r["task"])
+    return kept
+
+
+def recover(deps: object) -> list:
+    """(name, status) of each run moved off a dead worker. A run stays `running` while one of its
+    sandboxes remains, or a launch of its worker may still make one. RuntimeError from the runner
+    passes through."""
+    store, data_dir = deps.engine.store, deps.settings.data_dir
+
+    def dead(worker) -> bool:
+        return not ownership.alive(data_dir, worker)
+
+    orphans = [r for r in store.query(
+        "SELECT id, name, worker, recoveries, COALESCE(reopens,0) AS reopens FROM tasks "
+        "WHERE status='running' ORDER BY created, rowid")
+        if dead(r["worker"])]
+    out, end = [], time.monotonic() + _LAUNCH_WAIT
+    while True:
+        # A dead worker launches nothing new, but on a bare host a `docker run` client of it lives on
+        # and may create its container late. Read before listing: once its launch lock is free, the
+        # listing holds every sandbox there will be. Removing a running one ends its client.
+        late = {r["worker"] for r in orphans if _launching(deps, r["worker"])}
+        kept = _sweep(deps, dead)
+        out += _move_on(deps, [r for r in orphans if r["worker"] not in late and r["id"] not in kept])
+        orphans = [r for r in orphans if r["worker"] in late]
+        if not orphans or time.monotonic() >= end:
+            return out
+        time.sleep(0.2)
+
+
+def _move_on(deps, orphans: list) -> list:
+    """Queue or fail each of these runs of dead workers; (name, status) of those it moved."""
     out = []
     until = _retain_until(deps)
     for r in orphans:
-        if r["id"] in kept:
-            continue
         try:
             if _never_started(deps, r):
                 if deps.engine.unclaim(r["id"], of=r["worker"]):
