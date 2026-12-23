@@ -1,11 +1,12 @@
 """Stopping the worker: record every live run as failed, then kill its agent; start nothing new."""
 import os
+import sqlite3
 import threading
 import time
 
 import pytest
 
-from slcloud import files, filestore, gitops, metrics, repocache, sandbox, worker
+from slcloud import files, filestore, gitops, metrics, previews, repocache, sandbox, worker
 from slcloud.drivers import claude
 from slcloud.engine import Engine
 from test_worker import branches, env, git, submit  # noqa: F401 - the fixture and helpers of the worker tests
@@ -621,3 +622,224 @@ def test_run_claimed_after_stop_has_one_metrics_row(env):
         worker.run_task(t, env.deps)
     assert recorded == [t.id]
     assert len(env.store.query("SELECT * FROM run_metrics WHERE task=?", (t.id,))) == 1
+
+
+# Refuses as `superlite-cli session rename` does: a name whose remote-tracking ref the checkout has, and
+# a slug its registry (kept in .git here) does not list.
+STRICT_CLI = '''\
+import subprocess, sys
+a = sys.argv[1:]
+def g(*x): subprocess.run(["git", *x], check=True)
+def refuse(why): sys.exit(f"session: rename refused: {why}")
+slug = a[a.index("--slug") + 1]
+if a[1] == "create":
+    g("checkout", "-q", "-b", "superlite/sessions/" + slug)
+    open(".git/registry", "w").write(slug)
+elif a[1] == "rename":
+    to = a[a.index("--to") + 1]
+    if open(".git/registry").read() != slug:
+        refuse(f"no session {slug}")
+    if not subprocess.run(["git", "rev-parse", "-q", "--verify",
+                           "refs/remotes/origin/superlite/sessions/" + to]).returncode:
+        refuse(f"{to} is taken")
+    g("branch", "-m", "superlite/sessions/" + slug, "superlite/sessions/" + to)
+    open(".git/registry", "w").write(to)
+'''
+
+
+@pytest.fixture
+def strict(env):
+    env.deps.settings.retain_hours = 12
+    (env.tmp / "fakecli.py").write_text(STRICT_CLI)
+    taken_on_origin(env)
+    return env
+
+
+def before_the_hand_back(block, act):
+    real = gitops.safe_hand_back
+
+    def hand_back(cache, run_dir, *a, **kw):
+        act(run_dir)
+        return real(cache, run_dir, *a, **kw)
+
+    block.setattr(gitops, "safe_hand_back", hand_back)
+
+
+def nudged(env, t):
+    env.eng.reopen(t.id, env.chris, "more")
+    r = worker.run_task(env.eng.claim(), env.deps)
+    assert r.status == "done", r.error
+    return r
+
+
+def assert_no_record(env, t):
+    assert not os.path.exists(os.path.join(env.deps.settings.data_dir, "gitstate", t.id, "renaming"))
+
+
+def test_a_name_the_cli_calls_taken_is_still_handed_back(strict):
+    env = strict
+    git("push", "-q", env.origin, "HEAD:refs/heads/superlite/sessions/red-2", cwd=env.tmp / "seed")
+    t = submit(env, "Fix it", name="red")
+    with pytest.MonkeyPatch.context() as block:  # deleted on origin after the clone: a stale tracking ref
+        before_the_hand_back(block, lambda _: git("push", "-q", env.origin, ":refs/heads/superlite/sessions/red-2",
+                                                  cwd=env.tmp / "seed"))
+        r = worker.run_task(t, env.deps)
+    assert r.status == "done", r.error
+    assert_handed_back_renamed(env, t, r)
+    assert_handed_back_renamed(env, t, nudged(env, t))
+
+
+@pytest.mark.parametrize("taken_meanwhile", [False, True])
+def test_a_cli_killed_before_its_registry_write(strict, taken_meanwhile):
+    env = strict
+    t = submit(env, "Fix it", name="red")
+    with pytest.MonkeyPatch.context() as block:
+        real = worker._Sandbox.sh
+
+        def sh(self, command, extra=None):
+            if "rename" in command:
+                git("branch", "-m", "superlite/sessions/red", "superlite/sessions/red-2", cwd=self.run_dir)
+                env.deps.closed.set()
+                raise Killed
+            return real(self, command, extra)
+
+        block.setattr(worker._Sandbox, "sh", sh)
+        with pytest.raises(Killed):
+            worker.run_task(t, env.deps)
+    env.deps.closed.clear()
+    if taken_meanwhile:  # a second rename, which the CLI's registry knows nothing about
+        git("push", "-q", env.origin, "HEAD:refs/heads/superlite/sessions/red-2", cwd=env.tmp / "seed")
+    assert env.eng.recover(t.id, None, None) == "queued"
+    r = worker.run_task(env.eng.claim(), env.deps)
+    assert r.status == "done", r.error
+    name = "red-3" if taken_meanwhile else "red-2"
+    assert (r.result["branch"], r.result["pushed"]) == (f"superlite/sessions/{name}", True)
+    assert_no_record(env, t)
+    assert nudged(env, t).result["pushed"]
+
+
+def test_a_rename_that_cannot_work_keeps_the_old_name(strict):
+    env = strict
+    t = submit(env, "Fix it", name="red")
+    with pytest.MonkeyPatch.context() as block:  # a branch of the new name: neither CLI nor git renames
+        before_the_hand_back(block, lambda d: git("branch", "-f", "superlite/sessions/red-2", "origin/main", cwd=d))
+        r = worker.run_task(t, env.deps)
+    assert r.status == "done", r.error
+    assert (r.name, r.result["branch"], r.result["pushed"]) == ("red", "superlite/sessions/red", False)
+    assert_no_record(env, t)
+    assert nudged(env, t).name == "red"
+
+
+def test_a_resume_that_cannot_finish_the_rename_goes_on(env):
+    env.deps.settings.retain_hours = 12
+    taken_on_origin(env)
+    t = submit(env, "Fix it", name="red")
+    with pytest.MonkeyPatch.context() as block:
+        real = worker._Sandbox.sh
+
+        def broken(self, command, extra=None):
+            if "rename" in command or command[:2] == ["git", "branch"]:
+                raise RuntimeError("no")
+            return real(self, command, extra)
+
+        def die(self, command, extra=None):
+            if "rename" in command:
+                env.deps.closed.set()
+                raise Killed
+            return real(self, command, extra)
+
+        block.setattr(worker._Sandbox, "sh", die)
+        with pytest.raises(Killed):
+            worker.run_task(t, env.deps)
+        env.deps.closed.clear()
+        assert env.eng.recover(t.id, None, None) == "queued"
+        block.setattr(worker._Sandbox, "sh", broken)
+        r = worker.run_task(env.eng.claim(), env.deps)
+    assert r.status == "done", r.error
+    assert (r.name, r.result["branch"]) == ("red", "superlite/sessions/red")
+    assert_no_record(env, t)
+
+
+def names_sandboxes(env, monkeypatch):
+    """The process runner, naming each sandbox before it starts it, as the container runners do."""
+    real = env.deps.runner.start
+
+    def start(job, *a, on_name=None, **kw):
+        if on_name:
+            on_name("slcloud-test")
+        return real(job, *a, **kw)
+
+    monkeypatch.setattr(env.deps.runner, "start", start)
+
+
+def sandbox_rows(env):
+    return env.store.query("SELECT * FROM sandboxes")
+
+
+def test_a_slow_registration_holds_up_no_launch_and_no_stop(env, runs, monkeypatch):
+    names_sandboxes(env, monkeypatch)
+    registering, release, real = threading.Event(), threading.Event(), previews.record_sandbox
+    busy = []
+
+    def record_sandbox(*a, **kw):
+        if not busy:  # the try under the gate, which does not wait
+            busy.append(True)
+            raise sqlite3.OperationalError("database is locked")
+        registering.set()  # now waiting for the database's write lock
+        assert release.wait(30)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(previews, "record_sandbox", record_sandbox)
+    t, th = runs("hang", "red")
+    assert registering.wait(30)
+    try:
+        assert env.deps.gate.acquire(timeout=5), "the registration holds the gate"
+        env.deps.gate.release()
+        assert worker.stop_attempts(env.deps) == ["red"]
+        wait_for(lambda: not env.deps.runner.labelled(), 10)  # the stop killed it all the same
+    finally:
+        release.set()
+    join(th)
+    assert sandbox_rows(env) == []  # registered too late: no row
+
+
+def test_a_sandbox_is_registered_while_its_agent_runs(env, runs, monkeypatch):
+    names_sandboxes(env, monkeypatch)
+    t, th = runs("hang", "red")
+    agent_running(env, t)
+    assert [(r["task"], r["container"]) for r in sandbox_rows(env)] == [(t.id, "slcloud-test")]
+
+
+def test_a_failed_registration_does_not_fail_the_run(env, monkeypatch):
+    names_sandboxes(env, monkeypatch)
+
+    def record_sandbox(*a, **kw):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(previews, "record_sandbox", record_sandbox)
+    r = worker.run_task(submit(env, "Fix it"), env.deps)
+    assert r.status == "done", r.error
+    assert sandbox_rows(env) == []
+
+
+def test_a_busy_database_does_not_hold_the_start_gate(env, runs, monkeypatch):
+    launching, real = threading.Event(), env.deps.runner.start
+    other = sqlite3.connect(env.store.path, check_same_thread=False)
+
+    def start(job, *a, on_name=None, **kw):
+        if on_name:
+            other.execute("BEGIN IMMEDIATE")  # another process writes as the sandbox starts
+            launching.set()
+            on_name("slcloud-test")
+        return real(job, *a, **kw)
+
+    monkeypatch.setattr(env.deps.runner, "start", start)
+    t, th = runs("hang", "red")
+    assert launching.wait(30)
+    try:
+        assert env.deps.gate.acquire(timeout=5), "the registration holds the gate"
+        env.deps.gate.release()
+    finally:
+        other.rollback()
+    agent_running(env, t)
+    wait_for(lambda: [r["container"] for r in sandbox_rows(env)] == ["slcloud-test"])  # recorded late

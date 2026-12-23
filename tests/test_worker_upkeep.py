@@ -559,3 +559,29 @@ def test_publish_of_a_run_that_paused_again_meanwhile(penv, monkeypatch, asked_a
 def sha_of(repo, ref):
     return subprocess.run(["git", "-C", repo, "rev-parse", ref], check=True,
                           capture_output=True, text=True).stdout.strip()
+
+
+@pytest.mark.parametrize("asked_again", [True, False])
+def test_an_ended_runs_cleanup_spares_a_newer_pause(penv, monkeypatch, asked_again):
+    t = gated(penv, "red")
+    filestore.request_publish(penv.store, t.id)
+    penv.store.exec("UPDATE tasks SET status='failed', error='boom' WHERE id=?", (t.id,))  # gate row left behind
+    real, resumed = repocache.RepoCache.try_lock, []
+
+    @contextlib.contextmanager
+    def try_lock(self):
+        if not resumed:  # nudged and paused again just before the publisher has the cache
+            resumed.append(True)
+            penv.eng.reopen(t.id, penv.chris, "plan more")
+            r = worker.run_task(penv.eng.claim(), penv.deps)
+            assert r.status == "waiting", r.error
+            if asked_again:
+                filestore.request_publish(penv.store, t.id)
+        with real(self) as held:
+            yield held
+
+    monkeypatch.setattr(repocache.RepoCache, "try_lock", try_lock)
+    worker.publish_pending(penv.deps)
+    row = filestore.get(penv.store, t.id)
+    assert row is not None and row["sha"] == sha_of(cache_of(penv, t).path, files.gate_ref(t.id))
+    assert worker.publish_pending(penv.deps) is asked_again

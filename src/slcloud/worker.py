@@ -249,6 +249,12 @@ def _set_gate_if_same(store, tid: str, was: str | None, branch: str, sha: str, p
             raise
 
 
+def _clear_ended_gate(store, tid: str) -> None:
+    """Delete the run's gate row, only while the run is still ended."""
+    store.exec("DELETE FROM task_files WHERE task_id=? AND EXISTS(SELECT 1 FROM tasks WHERE id=? "
+               f"AND status IN {_TERMINAL!r})", (tid, tid))
+
+
 def publish_pending(deps: Deps) -> bool:
     """Serve publish requests: push each gate to origin, else keep a bundle."""
     eng, st = deps.engine, deps.settings
@@ -261,9 +267,11 @@ def publish_pending(deps: Deps) -> bool:
                 # Never push a stale gate or publish a question wait.
                 if task.status in _TERMINAL:
                     with cache.try_lock() as held:
-                        if held:  # a busy cache leaves the request for the next pass
+                        # A busy cache leaves the request for the next pass. Read again: the run may
+                        # have been nudged and paused since, and then these are its new gate's.
+                        if held and eng._load(tid).status in _TERMINAL:
                             files.drop_refs(cache, tid)
-                            filestore.clear(eng.store, tid)
+                            _clear_ended_gate(eng.store, tid)
                 else:
                     filestore.mark_gated(eng.store, tid)
                 continue
@@ -835,7 +843,9 @@ class _Sandbox:
     def __init__(self, task, deps: Deps, run_dir: str, cache, env: dict[str, str]):
         self.deps, self.run_dir, self.env = deps, run_dir, env
         self.task_id, self.containers = getattr(task, "id", None), []
+        self.attempt = (getattr(deps.engine, "worker_id", None), getattr(task, "reopens", 0) or 0)
         self.procs: list = []  # the sh commands still running, for stop_attempts
+        self.agents: list = []  # the agent jobs started, for stop_attempts
         self.mounts = [Mount(cache.path, cache.path, True)]
 
     @property
@@ -852,7 +862,8 @@ class _Sandbox:
                    self.run_dir, mounts=list(self.mounts), labels=labels)
 
     def _launch(self, start: Callable[[], Any]):
-        """Every launch goes through the start gate, held only while the process is started."""
+        """Every launch goes through the start gate, held only while the process is started: never
+        for the database, a container or git, which a stop waiting for the gate cannot afford."""
         with self.deps.gate:
             if self.deps.closed.is_set():
                 raise RuntimeError(STOPPED)
@@ -863,17 +874,44 @@ class _Sandbox:
         limits); its container is registered so previews can reach it."""
         job = self.job(command)
         job.timeout_s = 0
-        if _accepts_on_name(self.deps.runner):
-            return self._launch(lambda: self.deps.runner.start(job, on_name=self._named))
-        return self._launch(lambda: self.deps.runner.start(job))
+        late: list[str] = []  # not recorded under the gate: the database was busy
+        naming = ({"on_name": lambda name: self._named(name, late)}
+                  if _accepts_on_name(self.deps.runner) else {})
+
+        def start():
+            p = self.deps.runner.start(job, **naming)
+            self.agents.append(p)  # listed before the gate is free: a stop that takes it next kills it
+            return p
+
+        p = self._launch(start)
+        for name in late:
+            self._register(name)
+        return p
 
     def kill(self) -> None:
-        for p in list(self.procs):
+        for p in [*self.procs, *self.agents]:
             p.kill()
 
-    def _named(self, name: str) -> None:
+    def _record(self, name: str) -> None:
+        """Record the sandbox for previews; no row is written for a run that is over."""
+        previews.record_sandbox(self.deps.engine.store, self.task_id, name, attempt=self.attempt)
+
+    def _named(self, name: str, late: list[str]) -> None:
+        """Called under the start gate, so it records only if that takes no waiting at all."""
         self.containers.append(name)
-        previews.record_sandbox(self.deps.engine.store, self.task_id, name)
+        try:
+            with self.deps.engine.store.briefly(0):
+                self._record(name)
+        except Exception:  # noqa: BLE001 - busy: recorded once the gate is free
+            late.append(name)
+
+    def _register(self, name: str) -> None:
+        """Record after the gate, waiting for the database. A failure costs only the previews; recovery
+        and a stop find the sandbox by its labels."""
+        try:
+            self._record(name)
+        except Exception:  # noqa: BLE001 - the agent is running; the run does not depend on the row
+            _log.warning("could not register sandbox %s of %s", name, self.task_id, exc_info=True)
 
     def clear(self) -> None:
         for name in self.containers:
@@ -1338,6 +1376,29 @@ def _drop_renaming(deps: Deps, task_id: str) -> None:
         pass
 
 
+def _rename_session(task, deps: Deps, sb, run_dir: str, old: str, new: str) -> None:
+    """Give the checkout's session branch the name the database got, then drop the record of the
+    rename. When the CLI refuses (it takes a stale tracking ref for the name in use, or lost track of
+    the session) git renames the branch itself. When that fails too, the database takes the old name
+    back, so that both agree and no resume repeats what cannot work; RuntimeError then."""
+    try:
+        try:
+            sb.sh([*deps.cli, "session", "rename", "--slug", names.slug(old), "--to", names.slug(new)])
+        except RuntimeError:
+            if _branch_state(run_dir, new) != 0 or _branch_state(run_dir, old) != 1:  # not moved already
+                sb.sh(["git", "branch", "-m", f"superlite/sessions/{names.slug(old)}",
+                       f"superlite/sessions/{names.slug(new)}"])
+    except RuntimeError:
+        if not deps.closed.is_set():  # a stopping worker's run keeps the record for the nudge
+            back = deps.engine.rename(task.id, old).name
+            if back == old:  # else another live run has it: the record stays, to rename to `back`
+                _drop_renaming(deps, task.id)
+            deps.engine.add_live_event(task.id, "notice", {
+                "text": f"could not rename the session branch to {new}; it stays {old}"})
+        raise
+    _drop_renaming(deps, task.id)
+
+
 def _finish_rename(task, deps: Deps, sb, run_dir: str) -> None:
     """Rename the kept checkout's session branch when the database got the new name and it did not."""
     try:
@@ -1349,7 +1410,13 @@ def _finish_rename(task, deps: Deps, sb, run_dir: str) -> None:
     if has not in (0, 1):  # git could not say: keep the record
         return
     if has == 1 and old != task.name and _branch_state(run_dir, old) == 0:
-        sb.sh([*deps.cli, "session", "rename", "--slug", names.slug(old), "--to", names.slug(task.name)])
+        try:
+            _rename_session(task, deps, sb, run_dir, old, task.name)
+        except RuntimeError:
+            if deps.closed.is_set():
+                raise
+            task.name = old  # the branch kept it: this attempt goes on with it
+        return
     _drop_renaming(deps, task.id)
 
 
@@ -1452,7 +1519,6 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
         box["sandbox"] = sb
         if not task.base or task.base.startswith("-") or any(c.isspace() or ord(c) < 32 for c in task.base):
             return _fail(task, deps, "invalid base", box=box)  # never let a base act as a git option
-        state = {"name": task.name}
         # A reopened run's kept checkout is reused even when its session was dropped (a launch
         # failure): _session_alive then starts a fresh session there instead of re-cloning.
         half = os.path.exists(_cloning_path(deps, task.id))  # cut short: neither kept nor resumed
@@ -1462,6 +1528,7 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
             _remove_git_locks(run_dir)
             _finish_rename(task, deps, sb, run_dir)
             half = _half_made(sb, run_dir, task.name)
+        state = {"name": task.name}
         kept = not half and getattr(task, "reopens", 0) > 0 and os.path.isdir(os.path.join(run_dir, ".git"))
         resuming = not half and bool((task.session or kept) and task.answer) and os.path.isdir(run_dir)
         pushed_gate = bool(_published(cache, task.id)) if resuming else False
@@ -1702,8 +1769,7 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
             _require(deps, task, box)
             _record_renaming(deps, task.id, old)  # before the database: a resume finishes what is cut short
             new = eng.rename(task.id, new).name  # reserved against other live runs; may differ
-            sb.sh([*deps.cli, "session", "rename", "--slug", names.slug(old), "--to", names.slug(new)])
-            _drop_renaming(deps, task.id)
+            _rename_session(task, deps, sb, run_dir, old, new)
             state["name"] = new
             eng.add_live_event(task.id, "rename", {"from": old, "to": new, "why": "branch taken on origin"})
             return new
