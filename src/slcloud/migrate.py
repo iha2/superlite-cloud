@@ -67,7 +67,11 @@ COLUMNS = [
 OLD_COLUMNS = [("tasks", "orchestrator", "TEXT"), ("tasks", "waiting_on", "TEXT"),
                ("tasks", "worker", "TEXT"), ("tasks", "recoveries", "INTEGER NOT NULL DEFAULT 0"),
                # 1 while `answer` has reached no agent; rows from before count as delivered
-               ("tasks", "undelivered", "INTEGER NOT NULL DEFAULT 0")]
+               ("tasks", "undelivered", "INTEGER NOT NULL DEFAULT 0"),
+               # 1 while no agent has taken the request the run's current session was opened with
+               ("tasks", "unprompted", "INTEGER NOT NULL DEFAULT 0"),
+               # 1 while a nudge marked delivered has not been shown to have reached its agent
+               ("nudges", "unacked", "INTEGER NOT NULL DEFAULT 0")]
 PENDING_MOVES = "cache_moves.pending"  # meta key: raw-URL caches still to carry to their canonical path
 
 

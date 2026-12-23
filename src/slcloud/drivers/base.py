@@ -45,6 +45,13 @@ class Driver:
     name = ""
     supports_nudge = True
     handshake = False  # True when start() returns only after the agent answered (it has started)
+    # True once the agent has shown it took the prompt: starting, or opening a session, shows nothing.
+    # A driver that cannot tell leaves it False, and the text is sent again (a finished turn counts too).
+    accepted = False
+    # True while a nudge handed over as sent has not been shown to have reached the agent; a driver
+    # that sets it calls on_ack() once it has.
+    pending_ack = False
+    on_ack: Callable[[], None] | None = None
 
     @classmethod
     def has_session(cls, state_path, session: str) -> bool | None:
@@ -137,6 +144,12 @@ class Driver:
         self.stopped = True
         if self.proc is not None:
             self.proc.close_stdin()
+
+    def _ack(self) -> None:
+        if self.pending_ack:
+            self.pending_ack = False
+            if self.on_ack is not None:
+                self.on_ack()
 
     def observe(self, line: str) -> None:
         """Remember the final result and session from one output line."""

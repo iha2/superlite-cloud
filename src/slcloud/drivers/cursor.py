@@ -51,6 +51,7 @@ class CursorDriver(Driver):
                     return
                 batch, self.queue = self.queue, []
             self.proc = self._start(self.argv("\n\n".join(batch)))
+            self.pending_ack = True  # the process has them as argv: nothing says it read them yet
             if self.on_resume is not None:
                 self.on_resume(len(batch))
 
@@ -64,6 +65,11 @@ class CursorDriver(Driver):
         if not e:
             return
         self._stream_usage(e)
+        # cursor-agent acknowledges no prompt: only the model's own output, or a good result, shows it.
+        if e.get("type") in ("assistant", "thinking", "tool_call") \
+                or (e.get("type") == "result" and not e.get("is_error")):
+            self.accepted = True
+            self._ack()
         if isinstance(e.get("session_id"), str):
             self.session = e["session_id"]
         if e.get("type") == "result" and isinstance(e.get("result"), str):

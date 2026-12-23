@@ -4,6 +4,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import sys
 import threading
 from types import SimpleNamespace
 
@@ -801,3 +802,38 @@ def test_dirs_detached_and_never_deleted_are_swept(env, monkeypatch):
     assert len(trash()) >= 2
     worker.upkeep(env.deps)
     assert trash() == []
+
+
+# S1: a branch the run itself handed back with no commits is still its own
+
+QUIET = '''#!{py}
+import json, os, sys
+text = json.loads(sys.stdin.readline())["message"]["content"]
+def say(obj):
+    print(json.dumps(obj), flush=True)
+os.makedirs(os.path.join(os.environ["HOME"], ".claude", "projects", "-work"), exist_ok=True)
+open(os.path.join(os.environ["HOME"], ".claude", "projects", "-work", "s_abc.jsonl"), "a").close()
+say({{"type": "user", "isReplay": True, "message": {{"role": "user", "content": text}}}})
+plan = "plan it" in text
+say({{"type": "result", "session_id": "s_abc", "is_error": False,
+     "result": "Plan ready. Reply approve to start" if plan else "nothing to change"}})
+'''
+
+
+@pytest.mark.parametrize("own", [True, False])
+def test_publishing_a_branch_handed_back_without_commits(env, own):
+    (env.tmp / "bin" / "claude").write_text(QUIET.format(py=sys.executable))
+    if own:
+        t = submit(env, "Look around", name="red")
+        r = worker.run_task(t, env.deps)
+        assert r.status == "done" and r.result["pushed"] is True, r.error
+        r = nudge(env, t, "plan it")
+    else:  # another run's branch stands at the base under this run's name
+        t = submit(env, "plan it", name="red")
+        git("push", "-q", env.origin, f"main:{RED}", cwd=str(env.tmp / "seed"))
+        r = worker.run_task(t, env.deps)
+    assert r.status == "waiting", r.error
+    assert head(env.origin, RED) == head(env.origin, "main")
+    filestore.request_publish(env.store, t.id)
+    assert worker.publish_pending(env.deps)
+    assert bool(filestore.get(env.store, t.id)["pushed"]) is own

@@ -201,11 +201,18 @@ class Engine:
 
     def pending_nudges(self, task_id: str) -> list[dict]:
         rows = self.store.query(
-            "SELECT id,sender,text,at FROM nudges WHERE task=? AND status='queued' ORDER BY id", (task_id,))
+            "SELECT id,sender,text,at FROM nudges WHERE task=? AND (status='queued' OR unacked=1) ORDER BY id",
+            (task_id,))
         return rows
 
-    def mark_nudge(self, nudge_id: int, status: str) -> None:
-        self.store.exec("UPDATE nudges SET status=?, delivered_at=? WHERE id=?", (status, _now(), nudge_id))
+    def mark_nudge(self, nudge_id: int, status: str, *, unacked: bool = False) -> None:
+        """`unacked`: handed over with nothing to show the agent has it, so a later attempt sends it again."""
+        self.store.exec("UPDATE nudges SET status=?, delivered_at=?, unacked=? WHERE id=?",
+                        (status, _now(), int(unacked), nudge_id))
+
+    def ack_nudges(self, task_id: str) -> None:
+        """The run's agent has what it was handed: none of it is sent again."""
+        self.store.exec("UPDATE nudges SET unacked=0 WHERE task=? AND unacked=1", (task_id,))
 
     def get(self, ws: str, task_id: str) -> Task:
         task = self._load(task_id)

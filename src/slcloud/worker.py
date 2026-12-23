@@ -260,17 +260,22 @@ def _push_over_own(deps, cache, task_id: str, ref: str, branch: str) -> bool:
             and cache.push(ref, branch, expect=tip))
 
 
-def _anothers_branch(cache, task_id: str, ref: str, branch: str) -> bool:
-    """With nothing of the run's to push, a branch already on origin that it never published is someone
-    else's: git would call that push up to date, lease or not, and publishing would take the branch."""
-    if not _nothing_new(cache, task_id, ref):
+def _anothers_branch(cache, task, ref: str, branch: str) -> bool:
+    """With nothing of the run's to push, a branch already on origin that it neither published nor handed
+    back is someone else's: git would call that push up to date, lease or not, and publishing would take
+    the branch."""
+    if not _nothing_new(cache, task.id, ref):
         return False
     try:
         cache.fetch()
     except RuntimeError:  # origin unreachable: the push fails by itself
         return False
     tip = cache.tip(branch)
-    return bool(tip) and tip != _published(cache, task_id)
+    if not tip or tip == _published(cache, task.id):
+        return False
+    # A hand back records its push in the run's result only; a reopen leaves that there.
+    last = task.result if isinstance(task.result, dict) else {}
+    return not (last.get("pushed") and last.get("branch") == branch and last.get("sha") == tip)
 
 
 def _has_run_refs(cache, task_id: str) -> bool:
@@ -386,7 +391,7 @@ def publish_pending(deps: Deps) -> bool:
                     cache.drop_ref(f"refs/runs/{tid}")  # as in _gate
                     sha = cache.fetch_from(os.path.join(st.work_dir, tid), branch, into=gref)
                 _record_push(deps, cache, tid, gref, branch)
-                pushed = (not _anothers_branch(cache, tid, gref, branch)
+                pushed = (not _anothers_branch(cache, task, gref, branch)
                           and (cache.push(gref, branch, expect=_published(cache, tid))
                                or _push_over_own(deps, cache, tid, gref, branch)))
                 if pushed:
@@ -479,10 +484,16 @@ def _fail(task, deps: Deps, message: str, secrets: list[str] | None = None, box:
     return _end(task, deps, "failed", box, error=text[-2000:])
 
 
+def _accepted(box: dict) -> bool:
+    """True once the attempt's agent has its prompt: the driver saw it taken, or a turn finished.
+    An agent that only started (box["started"]) may still be waiting to read it."""
+    return bool(box.get("accepted") or getattr(box.get("driver"), "accepted", False))
+
+
 def _delivered(db, task, box: dict) -> None:
     """In the attempt's own write: its agent has the prompt, so a reopen must not send it again."""
-    if box.get("started"):
-        db.execute("UPDATE tasks SET undelivered=0 WHERE id=?", (task.id,))
+    if _accepted(box):
+        db.execute("UPDATE tasks SET undelivered=0, unprompted=0 WHERE id=?", (task.id,))
 
 
 def _end(task, deps: Deps, status: str, box: dict | None, **fields):
@@ -692,10 +703,16 @@ class _AttemptEngine:
         with _writing(self._deps, self._task, self._box) as ours:
             return ours and self._engine.add_live_event(task_id, kind, data)
 
-    def mark_nudge(self, nudge_id: int, status: str) -> None:
+    def mark_nudge(self, nudge_id: int, status: str, *, unacked: bool = False) -> None:
         with _writing(self._deps, self._task, self._box) as ours:
-            if ours and not self._deps.closed.is_set():
-                self._engine.mark_nudge(nudge_id, status)
+            # A stopping worker's dead drivers refuse nudges; only what an agent was handed is recorded.
+            if ours and (status == "delivered" or not self._deps.closed.is_set()):
+                self._engine.mark_nudge(nudge_id, status, unacked=unacked)
+
+    def ack_nudges(self, task_id: str) -> None:
+        with _writing(self._deps, self._task, self._box) as ours:
+            if ours:
+                self._engine.ack_nudges(task_id)
 
     def rename(self, task_id: str, name: str):
         with _writing(self._deps, self._task, self._box) as ours:
@@ -1317,12 +1334,25 @@ def _pump_nudges(task, deps: Deps, driver, stop: threading.Event, secrets: list[
     # must not hand it over again (F-R8-5).
     lock, accepted, handed = threading.Lock(), [], set()
 
+    marking = threading.Lock()  # a driver's ack can arrive while its nudge is still being marked
+
+    def delivered(nudge_id: int) -> None:
+        with marking:
+            eng.mark_nudge(nudge_id, "delivered", unacked=getattr(driver, "pending_ack", False))
+
+    def acked() -> None:
+        try:
+            with marking:
+                eng.ack_nudges(task.id)
+        except Exception:  # noqa: BLE001 - left unacked: a later attempt sends it again
+            pass
+
     def resumed(count: int) -> None:
         with lock:
             batch, accepted[:] = accepted[:count], accepted[count:]
         for n in batch:
             try:
-                eng.mark_nudge(n["id"], "delivered")
+                delivered(n["id"])
                 eng.add_live_event(task.id, "nudge", {"by": _handle(deps, n["sender"]),
                                                       "text": redact(mask(n["text"], secrets))})
             except Exception:  # noqa: BLE001 - bookkeeping must not break the turn
@@ -1336,6 +1366,8 @@ def _pump_nudges(task, deps: Deps, driver, stop: threading.Event, secrets: list[
 
     if hasattr(driver, "on_resume"):
         driver.on_resume = resumed
+    if hasattr(driver, "on_ack"):
+        driver.on_ack = acked
     if hasattr(driver, "on_notice"):
         driver.on_notice = notice
     while not stop.is_set():
@@ -1345,19 +1377,22 @@ def _pump_nudges(task, deps: Deps, driver, stop: threading.Event, secrets: list[
                 _kill(driver)
                 return
             for n in eng.pending_nudges(task.id):
-                if off:
-                    eng.mark_nudge(n["id"], "unsupported")
-                    continue
                 with lock:
                     if n["id"] in handed:
                         continue  # queued in the driver or already delivered: stale snapshot
                     # Registered before the hand-over, so resumed() finds it however soon the agent
                     # reads it; the lock is not held during driver.nudge(), which may block on a full
                     # stdin pipe while the output reader (which calls resumed()) must keep draining.
-                    handed.add(n["id"])
-                    accepted.append(n)
+                    if not off:
+                        handed.add(n["id"])
+                        accepted.append(n)
+                if off:
+                    eng.mark_nudge(n["id"], "unsupported")
+                    continue
                 try:
                     res = driver.nudge(n["text"])
+                except (OSError, ValueError):  # the pipe to the agent is gone
+                    res = "failed"
                 except Exception:  # noqa: BLE001 - a broken driver means watch-only
                     res = "unsupported"
                 if res == "queued":
@@ -1365,15 +1400,19 @@ def _pump_nudges(task, deps: Deps, driver, stop: threading.Event, secrets: list[
                 with lock:
                     if n in accepted:
                         accepted.remove(n)
-                    if res != "delivered":
-                        handed.discard(n["id"])
                 if res == "delivered":
-                    eng.mark_nudge(n["id"], "delivered")
+                    delivered(n["id"])
                     eng.add_live_event(task.id, "nudge",
                                        {"by": _handle(deps, n["sender"]),
                                         "text": redact(mask(n["text"], secrets))})
+                elif stop.is_set() or getattr(driver, "stopped", False):
+                    continue  # the run is ending: still queued, for the next attempt
+                elif res == "failed":  # not offered again in this attempt (it stays in `handed`)
+                    notice("a nudge could not be sent; it is kept for the next attempt")
                 else:
                     off = True
+                    with lock:
+                        handed.discard(n["id"])  # a write that fails here is made again next poll
                     eng.mark_nudge(n["id"], "unsupported")
                     eng.add_live_event(task.id, "notice", {"text": "nudges are off"})
             if hasattr(driver, "tick"):
@@ -1816,6 +1855,12 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
                 prompt = reopen.brief(task, eng.events(task.id), prompt, plans, intro=reopen.INTRO_KEPT)
                 eng.add_live_event(task.id, "notice", {
                     "text": "the agent's earlier session was gone, so it starts a fresh one in the kept checkout"})
+                with _writing(deps, task, box) as ours:
+                    if ours:  # a new session again: until its agent has the brief, it has no request
+                        eng.store._db.execute("UPDATE tasks SET unprompted=1 WHERE id=?", (task.id,))
+            elif eng.store.query("SELECT unprompted FROM tasks WHERE id=?", (task.id,))[0]["unprompted"]:
+                # The session is there, but no agent took the request it was opened with.
+                prompt = f"{task.prompt}{_PREVIEW_HINT}\n\n{prompt}"
         else:
             prompt, session = task.prompt + _PREVIEW_HINT, None
             plans: list[str] = []
@@ -1827,6 +1872,7 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
                 if not ours:
                     raise Superseded(f"run {task.id} moved on")
                 _mark_cloning(deps, task.id)  # before the old dir goes; a run that cannot write it fails
+                eng.store._db.execute("UPDATE tasks SET unprompted=1 WHERE id=?", (task.id,))  # a new session
                 _drop_renaming(deps, task.id)  # no branch of the old checkout is left to rename
                 _drop_merging(deps, task.id)  # nor a merge in it to finish
                 _detach(st.work_dir, task.id, old)
@@ -1937,11 +1983,11 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
             # As soon as the agent has the prompt, so a run cut later does not send it twice; a write
             # that fails here is made again with the attempt's own status change.
             nonlocal delivered
-            if delivered or not box.get("started"):
+            if delivered or not _accepted(box):
                 return
             try:
-                eng.store.exec("UPDATE tasks SET undelivered=0 WHERE id=? AND status='running' AND worker IS ? "
-                               "AND COALESCE(reopens,0)=?",
+                eng.store.exec("UPDATE tasks SET undelivered=0, unprompted=0 "
+                               "WHERE id=? AND status='running' AND worker IS ? AND COALESCE(reopens,0)=?",
                                (task.id, eng.worker_id, getattr(task, "reopens", 0) or 0))
                 delivered = True
             except Exception:  # noqa: BLE001 - saved again at the end of the attempt
@@ -1984,7 +2030,6 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
             raise
         if driver.handshake:
             box["started"] = True
-            save_delivered()
             save_session()
         pump = threading.Thread(target=_pump_nudges, args=(task, deps, driver, stop, secrets, cancel),
                                 daemon=True)
@@ -1999,6 +2044,8 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
                     events = list(driver.events(line))
                     save_session()
                     for ev in events:
+                        if _turn_end(ev) == "done":
+                            box["accepted"] = True
                         end = _turn_end(ev) or end
                         if _turn_end(ev) is None:
                             cap.feed(ev)

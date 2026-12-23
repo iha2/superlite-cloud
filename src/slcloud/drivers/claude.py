@@ -166,6 +166,11 @@ class ClaudeDriver(Driver):
                 self._in_turn, self._turn_owed = True, set(self._owed)  # a turn starts
             msg = e.get("message") if isinstance(e.get("message"), dict) else {}
             blocks = msg.get("content") if isinstance(msg.get("content"), list) else []
+            # Its own message, or a turn that ended well, shows the prompt was taken even by a claude
+            # that echoes nothing; a "<synthetic>" message is claude's, not the model's.
+            if (kind == "assistant" and top and msg.get("model") != "<synthetic>") \
+                    or (kind == "result" and not e.get("is_error")):
+                self.accepted = True
             if kind == "assistant" and top:
                 for b in blocks:
                     if isinstance(b, dict) and b.get("type") == "tool_use" and isinstance(b.get("id"), str):
@@ -237,6 +242,8 @@ class ClaudeDriver(Driver):
         k = next((j for i in range(len(texts)) for j in range(i + 1, len(texts) + 1)
                   if "\n\n".join(texts[i:j]) == text), 0)
         read = sum(1 for _, n in self._sent[:k] if n)
+        if read < k:  # the prompt is among them, or was taken before them
+            self.accepted = True
         del self._sent[:k]
         return read
 

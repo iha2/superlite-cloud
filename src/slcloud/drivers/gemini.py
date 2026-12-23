@@ -3,6 +3,9 @@ from __future__ import annotations
 
 from slcloud.drivers.codex import RpcDriver, RpcError, _parse
 
+# session/update kinds only the model's work produces
+_WORK = ("agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan")
+
 
 class GeminiDriver(RpcDriver):
     cmd = ["gemini", "--experimental-acp"]
@@ -15,8 +18,31 @@ class GeminiDriver(RpcDriver):
                                              "prompt": [{"type": "text", "text": text}]},
                           track=False, on_id=self._set_prompt)
 
+    def __init__(self, start, session: str | None = None, slug: str | None = None,
+                 workdir: str = "/work") -> None:
+        super().__init__(start, session, slug, workdir)
+        self._last_prompt = 0
+        self._prompted = False  # a prompt was sent: updates before it are a loaded session's history
+        self._cancelled_ids: set[int] = set()  # prompts a nudge cancelled that have not answered yet
+
     def _set_prompt(self, rid: int) -> None:
-        self._last_prompt = rid
+        self._last_prompt, self._prompted = rid, True
+
+    def _note_accepted(self, msg) -> None:
+        if not self._prompted or not isinstance(msg, dict):
+            return
+        if "method" not in msg:
+            rid = msg.get("id")
+            self._cancelled_ids.discard(rid)
+            if rid is not None and rid == self._last_prompt and "error" not in msg:
+                self._ack()
+            return
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+        update = params.get("update") if isinstance(params.get("update"), dict) else {}
+        if msg["method"] == "session/update" and update.get("sessionUpdate") in _WORK:
+            self.accepted = True
+            if not self._cancelled_ids:  # until then it may be the cancelled prompt's work
+                self._ack()
 
     def start(self, prompt: str) -> None:
         self._last_prompt = 0
@@ -38,9 +64,14 @@ class GeminiDriver(RpcDriver):
             return "unsupported"
         try:
             with self._lock:
+                if self._last_prompt:
+                    self._cancelled_ids.add(self._last_prompt)
                 self._last_prompt = 0  # the cancelled prompt's response is no longer the end
+            self.pending_ack = True
             self._send("session/cancel", {"sessionId": self.session}, notify=True)
             self._prompt(text)
+        except (OSError, ValueError):  # the pipe is gone: this says nothing about nudges
+            return "failed"
         except Exception:
             return "unsupported"
         return "delivered"
