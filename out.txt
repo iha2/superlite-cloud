@@ -1,0 +1,3 @@
+plan the login fix
+
+To share a running server for testing, run `superlite-cli preview <port> [label]` after it listens on 0.0.0.0.
