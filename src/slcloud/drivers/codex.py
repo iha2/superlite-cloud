@@ -76,6 +76,8 @@ class RpcDriver(Driver):
                     box.append(msg)
                     ev.set()
                     continue
+                if self._skip(msg):
+                    continue
                 self._note_usage(msg)
                 self._note_accepted(msg)
                 self._q.put(line)
@@ -89,6 +91,10 @@ class RpcDriver(Driver):
             self._q.put(None)
 
     def _finished(self, msg) -> bool:
+        return False
+
+    def _skip(self, msg) -> bool:
+        """Hook, on the reader thread: a message that is no part of this run, so nothing sees it."""
         return False
 
     def _note_usage(self, msg) -> None:

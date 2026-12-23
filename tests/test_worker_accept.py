@@ -9,14 +9,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from slcloud import worker
+from slcloud import files, reopen, worker
 from slcloud.drivers.base import Driver
 from slcloud.drivers.claude import ClaudeDriver
 from slcloud.drivers.codex import CodexDriver
 from slcloud.drivers.cursor import CursorDriver
 from slcloud.drivers.gemini import GeminiDriver
-from test_worker import env  # noqa: F401 - the fixture of the worker tests
+from test_worker import env, git  # noqa: F401 - the fixture of the worker tests
 from test_worker_cuts import nudge
+from test_worker_files import cache_of
 from test_worker_stop import join, row
 
 AGENTS = ("claude", "codex", "gemini", "cursor")
@@ -97,10 +98,24 @@ for line in sys.stdin:
     elif method == "session/new":
         say({{"id": rid, "result": {{"sessionId": "s_1"}}}})
     elif method == "session/load":
-        update("agent_message_chunk", "history")  # a loaded session replays before it answers
+        # a loaded session replays its conversation before it answers
+        update("agent_message_chunk", "Old plan.\\nReply approve to start")
+        say({{"method": "session/update", "params": {{"update": {{"sessionUpdate": "tool_call",
+             "kind": "edit", "title": "old.py"}}}}}})
         say({{"id": rid, "result": {{}}}})
     elif method == "session/prompt":
         got(m["params"]["prompt"][0]["text"])
+        if mode().startswith("quiet"):  # no work shows until, perhaps, the third prompt
+            if prompt_id is not None:
+                say({{"id": prompt_id, "result": {{"stopReason": "cancelled"}}}})
+            prompt_id = rid
+            with open({log!r}) as f:
+                said = len(f.readlines())
+            if said == 3 and mode() == "quiet_then_works":
+                update("agent_message_chunk", "working")
+            if said in (1, 3):
+                mark()
+            continue
         if prompt_id is not None:  # a nudge: the cancelled prompt answers first
             say({{"id": prompt_id, "result": {{"stopReason": "cancelled"}}}})
             if mode() == "nudge_init":
@@ -113,6 +128,10 @@ for line in sys.stdin:
         prompt_id = rid
         if mode() == "init":
             hang()
+        if mode() == "plan":
+            update("agent_message_chunk", "Old plan.\\nReply approve to start")
+            say({{"id": rid, "result": {{"stopReason": "end_turn"}}}})
+            continue
         update("agent_message_chunk", "working")
         if mode() == "ack":
             hang()
@@ -242,7 +261,7 @@ def fake(env, monkeypatch, request):
         marked()
         return th
 
-    f.__dict__.update(set_mode=set_mode, prompts=prompts, start=start, marked_wait=marked, stop=stop,
+    f.__dict__.update(set_mode=set_mode, submit=submit, prompts=prompts, start=start, marked_wait=marked, stop=stop,
                       again=again, reopened=reopened, first=first)
     yield f
     if f.threads and f.threads[-1].is_alive():
@@ -302,6 +321,47 @@ def test_a_first_request_the_agent_took_is_not_sent_again(fake, agent):
     assert "Fix the login redirect" not in fake.again()
 
 
+def expire(f):
+    """The retention time passes: the checkout and the agent's session go."""
+    f.env.store.exec("UPDATE tasks SET retain_until='2000-01-01T00:00:00+00:00' WHERE id=?", (f.task.id,))
+    assert worker._expire_retained(f.env.deps) == 1
+
+
+@pytest.mark.parametrize("source", ["kept commit", "base"])
+@pytest.mark.parametrize("agent", ["codex", "gemini", "cursor"])
+def test_a_rebuilt_session_cut_before_its_brief_is_sent_the_brief_again(fake, agent, source):
+    env = fake.env
+    fake.stop(fake.reopened(agent, "ack"))  # "use postgres", which the agent took
+    env.deps.closed.clear()
+    expire(fake)
+    if source == "base":
+        files._git(cache_of(env, fake.task), ["update-ref", "-d", files.final_ref(fake.task.id)], check=False)
+        git("push", "-q", env.origin, ":superlite/sessions/red", cwd=str(env.tmp / "seed"))
+    env.eng.reopen(fake.task.id, env.chris, "add tests")
+    fake.task = env.eng.claim()
+    th = fake.start(fake.task, "init")  # rebuilt: a new session, which gets no further than opening
+    fake.marked_wait()
+    fake.stop(th)
+    sent = fake.again()
+    in_order(sent, "Fix the login redirect", "use postgres", "add tests", "go on")
+    assert reopen.INTRO_KEPT in sent
+    assert ("rebuilt from the base" in sent) is (source == "base")
+
+
+def test_a_loaded_gemini_session_does_not_repeat_its_conversation(fake):
+    env = fake.env
+    fake.task = fake.submit("gemini")
+    fake.set_mode("plan")
+    assert worker.run_task(fake.task, env.deps).status == "waiting"
+    env.eng.respond("w1", fake.task.id, "approve")
+    fake.set_mode("done")
+    r = worker.run_task(env.eng.claim(), env.deps)
+    assert r.status == "done", (r.status, r.error)
+    said = [e for e in env.eng.events(fake.task.id) if "approve to start" in str(e["data"])]
+    assert [e["kind"] for e in said] == ["text", "result"], said  # the first turn's own
+    assert not any("old.py" in str(e["data"]) for e in env.eng.events(fake.task.id))
+
+
 # live nudges
 
 
@@ -339,6 +399,106 @@ def test_a_nudge_handed_over_without_an_echo(fake, agent, took):
         join(th)
         assert row(env, task.id)["status"] == "done" and not env.eng.pending_nudges(task.id)
     assert "\n".join(fake.prompts()[before:]).count("use sqlite") == (0 if took else 1), fake.prompts()
+
+
+@pytest.mark.parametrize("took", [True, False])
+def test_two_quick_nudges_that_cancel_an_untaken_prompt_lose_nothing(fake, took):
+    env = fake.env
+    th = fake.first("gemini", "quiet_then_works" if took else "quiet")
+    for text in ("use sqlite", "keep it small"):
+        env.eng.add_nudge(fake.task.id, env.chris, text)
+    fake.marked_wait()  # the third prompt: the second nudge's, the only one gemini may work on
+    third = fake.prompts()[-1]
+    in_order(third, "Fix the login redirect", "use sqlite", "keep it small")
+    for _ in range(2):  # both marked, whichever side of the ack that happened
+        assert fake.recorded.wait(30)
+        if len([x for x in env.store.query("SELECT status FROM nudges") if x["status"] == "delivered"]) == 2:
+            break
+        fake.recorded.clear()
+    fake.stop(th)
+    owed = [n["text"] for n in env.eng.pending_nudges(fake.task.id)]
+    assert owed == ([] if took else ["use sqlite", "keep it small"])
+    assert undelivered(fake) == 0 and row(env, fake.task.id)["unprompted"] == (0 if took else 1)
+    before = len(fake.prompts())
+    env.deps.closed.clear()
+    env.eng.reopen(fake.task.id, env.chris, "go on")
+    task = env.eng.claim()
+    if took:
+        fake.set_mode("done")
+        assert worker.run_task(task, env.deps).status == "done"
+    else:
+        fake.queued.clear()
+        th = fake.start(task, "take")  # its turn stays open for the owed nudges
+        join(th)
+    sent = "\n".join(fake.prompts()[before:])
+    assert ("Fix the login redirect" in sent) is not took
+    assert [x in sent for x in ("use sqlite", "keep it small")] == [not took] * 2
+
+
+def test_a_cancelled_prompts_late_answer_acks_nothing():
+    written, acks = [], []
+    d = GeminiDriver(lambda argv: None)
+    d.proc, d.session = SimpleNamespace(write=written.append), "s"
+    d.on_ack = lambda lo, hi: acks.append((lo, hi))
+    d._prompt("go")
+    assert d.nudge("a") == "delivered"
+    first, second = (json.loads(x) for x in written if "session/prompt" in x)
+    assert second["params"]["prompt"][0]["text"] == "go\n\na"
+    d._note_accepted({"id": first["id"], "result": {"stopReason": "end_turn"}})
+    assert acks == []
+    d._note_accepted({"id": second["id"], "result": {"stopReason": "end_turn"}})
+    assert acks == [(0, 1)]
+
+
+@pytest.mark.parametrize("a_works", [True, False])
+def test_each_cursor_batch_acks_its_own(a_works):
+    work, argvs, acks = json.dumps({"type": "assistant", "message": {"content": []}}), [], []
+    d = None
+
+    def start(argv):
+        argvs.append(argv[-1])
+        turn = len(argvs)
+
+        def lines():
+            if turn == 1:
+                d.nudge("a")
+                yield work
+            elif turn == 2:
+                d.nudge("b")
+                if a_works:
+                    yield work
+            elif not a_works:
+                yield work
+
+        return SimpleNamespace(lines=lines)
+
+    d = CursorDriver(start)
+    d.on_ack = lambda lo, hi: acks.append((lo, hi))
+    d.start("go")
+    list(d.lines())
+    # a turn that showed no work leaves its text to the next, which then answers for both
+    assert argvs == ["go", "a", "b" if a_works else "a\n\nb"]
+    assert acks == ([(0, 1)] if a_works else [(0, 2)])
+
+
+def test_an_ack_that_arrives_while_the_nudge_is_marked_is_kept(env, monkeypatch):
+    env.eng.submit("w1", env.remote, "Fix it", "claude", "main", owner=env.chris)
+    t = env.eng.claim()
+    nid = env.eng.add_nudge(t.id, env.chris, "use v2")
+    stop, threads = threading.Event(), []
+    driver = SimpleNamespace(acks=True, on_ack=None, stopped=False, nudge=lambda text: "delivered",
+                             tick=stop.set)
+    marking = env.eng.mark_nudge
+
+    def mark_nudge(*a, **kw):
+        threads.append(threading.Thread(target=driver.on_ack, args=(0, 1), daemon=True))
+        threads[0].start()
+        marking(*a, **kw)
+
+    monkeypatch.setattr(env.eng, "mark_nudge", mark_nudge)
+    worker._pump_nudges(t, env.deps, driver, stop, [], threading.Event())
+    join(threads[0])
+    assert nudge_status(env, nid) == "delivered" and env.eng.pending_nudges(t.id) == []
 
 
 def pump(env, result, stopped=False, raises=None):

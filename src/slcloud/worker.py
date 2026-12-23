@@ -709,10 +709,10 @@ class _AttemptEngine:
             if ours and (status == "delivered" or not self._deps.closed.is_set()):
                 self._engine.mark_nudge(nudge_id, status, unacked=unacked)
 
-    def ack_nudges(self, task_id: str) -> None:
+    def ack_nudges(self, task_id: str, ids: list[int]) -> None:
         with _writing(self._deps, self._task, self._box) as ours:
             if ours:
-                self._engine.ack_nudges(task_id)
+                self._engine.ack_nudges(task_id, ids)
 
     def rename(self, task_id: str, name: str):
         with _writing(self._deps, self._task, self._box) as ours:
@@ -1334,16 +1334,21 @@ def _pump_nudges(task, deps: Deps, driver, stop: threading.Event, secrets: list[
     # must not hand it over again (F-R8-5).
     lock, accepted, handed = threading.Lock(), [], set()
 
-    marking = threading.Lock()  # a driver's ack can arrive while its nudge is still being marked
+    # The ids the driver took, in order, and those its ack has named; an ack can arrive before or while
+    # its nudge is marked, so both happen under one lock.
+    sent, taken, marking = [], set(), threading.Lock()
 
     def delivered(nudge_id: int) -> None:
         with marking:
-            eng.mark_nudge(nudge_id, "delivered", unacked=getattr(driver, "pending_ack", False))
+            eng.mark_nudge(nudge_id, "delivered",
+                           unacked=getattr(driver, "acks", False) and nudge_id not in taken)
 
-    def acked() -> None:
+    def acked(lo: int, hi: int) -> None:
         try:
             with marking:
-                eng.ack_nudges(task.id)
+                ids = sent[lo:hi]
+                taken.update(ids)
+                eng.ack_nudges(task.id, ids)
         except Exception:  # noqa: BLE001 - left unacked: a later attempt sends it again
             pass
 
@@ -1386,6 +1391,7 @@ def _pump_nudges(task, deps: Deps, driver, stop: threading.Event, secrets: list[
                     if not off:
                         handed.add(n["id"])
                         accepted.append(n)
+                        sent.append(n["id"])  # before the hand-over: its ack may beat the return
                 if off:
                     eng.mark_nudge(n["id"], "unsupported")
                     continue
@@ -1400,6 +1406,8 @@ def _pump_nudges(task, deps: Deps, driver, stop: threading.Event, secrets: list[
                 with lock:
                     if n in accepted:
                         accepted.remove(n)
+                    if res != "delivered":
+                        sent.pop()  # the driver did not take it, and counts only those it took
                 if res == "delivered":
                     delivered(n["id"])
                     eng.add_live_event(task.id, "nudge",
@@ -1848,19 +1856,21 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
                                 # an attempt cut before its agent has the prompt still names them.
                                 eng.store._db.execute("UPDATE tasks SET answer=? WHERE id=?", (prompt, task.id))
                             filestore.clear(eng.store, task.id)
-            if not _session_alive(deps, task, run_dir, session):
+            alive = _session_alive(deps, task, run_dir, session)
+            unprompted = eng.store.query("SELECT unprompted FROM tasks WHERE id=?", (task.id,))[0]["unprompted"]
+            # A session that is there but whose agent never took what it was opened with knows nothing
+            # either: both get the brief.
+            if not alive or unprompted:
+                prompt = reopen.brief(task, eng.events(task.id), prompt, plans, intro=reopen.INTRO_KEPT)
+            if not alive:
                 # --resume of a session the agent no longer has exits at once: start a fresh session
                 # in the kept checkout from the brief instead.
                 session = None
-                prompt = reopen.brief(task, eng.events(task.id), prompt, plans, intro=reopen.INTRO_KEPT)
                 eng.add_live_event(task.id, "notice", {
                     "text": "the agent's earlier session was gone, so it starts a fresh one in the kept checkout"})
                 with _writing(deps, task, box) as ours:
                     if ours:  # a new session again: until its agent has the brief, it has no request
                         eng.store._db.execute("UPDATE tasks SET unprompted=1 WHERE id=?", (task.id,))
-            elif eng.store.query("SELECT unprompted FROM tasks WHERE id=?", (task.id,))[0]["unprompted"]:
-                # The session is there, but no agent took the request it was opened with.
-                prompt = f"{task.prompt}{_PREVIEW_HINT}\n\n{prompt}"
         else:
             prompt, session = task.prompt + _PREVIEW_HINT, None
             plans: list[str] = []

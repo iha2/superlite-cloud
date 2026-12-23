@@ -210,9 +210,11 @@ class Engine:
         self.store.exec("UPDATE nudges SET status=?, delivered_at=?, unacked=? WHERE id=?",
                         (status, _now(), int(unacked), nudge_id))
 
-    def ack_nudges(self, task_id: str) -> None:
-        """The run's agent has what it was handed: none of it is sent again."""
-        self.store.exec("UPDATE nudges SET unacked=0 WHERE task=? AND unacked=1", (task_id,))
+    def ack_nudges(self, task_id: str, ids: list[int]) -> None:
+        """The run's agent has these nudges: they are not sent again."""
+        if ids:
+            self.store.exec(f"UPDATE nudges SET unacked=0 WHERE task=? AND id IN ({','.join('?' * len(ids))})",
+                            (task_id, *ids))
 
     def get(self, ws: str, task_id: str) -> Task:
         task = self._load(task_id)
