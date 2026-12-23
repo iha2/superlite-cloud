@@ -710,3 +710,60 @@ def test_invite_redeemed_during_a_wrong_try_is_not_a_miss(env, monkeypatch):
     r = change(c, current="not my password!")
     assert r.status_code == 409
     assert store.query("SELECT * FROM sign_in_misses") == []
+
+
+
+@pytest.mark.parametrize("raw", ["{", "[]", "null", '"just a string"'])
+def test_change_password_bad_body_is_400(env, raw):
+    c, store, ws, admin, bob = env
+    as_user(env, "bob")
+    r = c.post("/web/api/me/password", content=raw, headers={**ORIGIN, "Content-Type": "application/json"})
+    assert r.status_code == 400 and r.json() == {"error": "invalid JSON body"}
+    assert store.query("SELECT * FROM sign_in_misses") == []
+
+
+def test_session_expiring_during_change_is_409(env, monkeypatch):
+    """review: Copilot. Expiry is judged when the change commits, not when the request started."""
+    c, store, ws, admin, bob = env
+    as_user(env, "bob")
+    import time as _t
+
+    def expire_soon():  # valid when the request started, expired by the time scrypt is done
+        store.exec("UPDATE web_sessions SET expires=? WHERE member=?", (_t.time() + 0.05, bob))
+        _t.sleep(0.2)
+
+    _during_verify(monkeypatch, expire_soon)
+    r = change(c)
+    assert r.status_code == 409 and "set-cookie" not in r.headers
+    assert accounts.verify(PW, store.query("SELECT password FROM members WHERE id=?", (bob,))[0]["password"])
+    assert store.query("SELECT * FROM sign_in_misses") == []
+
+
+def test_workspace_deleted_during_change_is_409(env, monkeypatch):
+    """review: Copilot. A workspace soft-deleted while scrypt runs gets no password change."""
+    c, store, ws, admin, bob = env
+    as_user(env, "bob")
+    _during_verify(monkeypatch, lambda: store.exec("UPDATE workspaces SET deleted_at='2026-12-23T00:00:00Z' "
+                                                  "WHERE id=?", (ws,)))
+    r = change(c)
+    assert r.status_code == 409
+    assert accounts.verify(PW, store.query("SELECT password FROM members WHERE id=?", (bob,))[0]["password"])
+    assert store.query("SELECT * FROM sign_in_misses") == []
+
+
+def test_fresh_signin_during_change_keeps_its_cookie(env, monkeypatch):
+    """review: Copilot. Signing in again in this browser while a change runs: the change goes stale and
+    sets no cookie, so the new sign-in is not overwritten."""
+    c, store, ws, admin, bob = env
+    as_user(env, "bob")
+    old = c.cookies.get("sid")
+    fresh = {}
+
+    def sign_in_as_ada():  # what /signin does in this browser: revoke the old session, make a new one
+        accounts.sign_out(store, old)
+        fresh["sid"] = accounts._finish_sign_in(store, "ada", {"id": admin}, True, __import__("time").time())
+
+    _during_verify(monkeypatch, sign_in_as_ada)
+    r = change(c)
+    assert r.status_code == 409 and "set-cookie" not in r.headers
+    assert accounts.session_member(store, fresh["sid"], __import__("time").time()) == admin

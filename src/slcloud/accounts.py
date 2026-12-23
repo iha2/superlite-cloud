@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import os
 import secrets
+import time
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
@@ -163,7 +164,8 @@ def change_password(store: Store, member_id: str, current: str, new: str, sid: s
 
     outcome is "ok" (sid is the caller's new session id), "wrong" (current password wrong, counted),
     "wait" (locked out, nothing checked) or "stale" (not counted: the caller's session `sid` is gone, because
-    another change won the race or it signed out meanwhile, or the member was locked or removed).
+    another change won the race, it signed out or it expired meanwhile, or the member was locked or removed,
+    or their workspace was deleted).
     Wrong current passwords count against the same per-handle limit as sign-in (sign_in_misses), so the two
     routes share one budget of MAX_MISSES tries per WAIT. On success every web session of the member is
     deleted (which also ends preview access bound to them and closes their cookie event streams) and one new
@@ -175,6 +177,7 @@ def change_password(store: Store, member_id: str, current: str, new: str, sid: s
     """
     if len(new) < MIN_PW:
         raise ValueError(f"password must be at least {MIN_PW} characters")
+    t0 = time.monotonic()  # `now` plus the time scrypt takes: a session expiring meanwhile does not count
     rows = store.query("SELECT handle, password, locked, removed FROM members WHERE id=?", (member_id,))
     m = rows[0] if rows else None
     if not m or m["locked"] or m["removed"] or not m["password"]:
@@ -189,14 +192,16 @@ def change_password(store: Store, member_id: str, current: str, new: str, sid: s
         try:
             db.execute("BEGIN IMMEDIATE")
             if not store.query("SELECT 1 FROM web_sessions WHERE sid_hash=? AND member=? AND expires>=?",
-                               (_sha(sid or ""), member_id, now)):
+                               (_sha(sid or ""), member_id, now + time.monotonic() - t0)):  # as of commit
                 db.rollback()  # signed out, or another change rotated it, while scrypt ran: not a wrong try
                 return "stale", None
             count, waiting = _misses(store, handle, now)
             if waiting:
                 db.rollback()
                 return "wait", None
-            cur = store.query("SELECT password, locked, removed FROM members WHERE id=?", (member_id,))
+            cur = store.query(
+                "SELECT m.password, m.locked, m.removed FROM members m WHERE m.id=? AND NOT EXISTS "
+                "(SELECT 1 FROM workspaces w WHERE w.id=m.workspace AND w.deleted_at IS NOT NULL)", (member_id,))
             still = bool(cur and not cur[0]["locked"] and not cur[0]["removed"]
                          and cur[0]["password"] == m["password"])
             if not still:  # the password or account changed while scrypt ran: a stale check, never a miss
