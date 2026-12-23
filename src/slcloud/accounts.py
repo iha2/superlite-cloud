@@ -156,35 +156,39 @@ def _finish_sign_in(store: Store, handle: str, m: dict | None, good: bool, now: 
     return sid
 
 
-def change_password(store: Store, member_id: str, current: str, new: str,
+def change_password(store: Store, member_id: str, current: str, new: str, sid: str,
                     now: float) -> tuple[str, str | None]:
     """Change a signed-in member's password. Returns (outcome, sid).
 
     outcome is "ok" (sid is the caller's new session id), "wrong" (current password wrong, counted),
-    "wait" (locked out, nothing checked) or "stale" (the right password, but the account changed meanwhile:
-    another change won the race, or the member was locked; not counted).
+    "wait" (locked out, nothing checked) or "stale" (not counted: the caller's session `sid` is gone, because
+    another change won the race or it signed out meanwhile, or the member was locked or removed).
     Wrong current passwords count against the same per-handle limit as sign-in (sign_in_misses), so the two
     routes share one budget of MAX_MISSES tries per WAIT. On success every web session of the member is
-    deleted (which also ends preview access bound to them) and one new session is made for the caller, so
-    the browser stays signed in but a copy of its old cookie stops working.
+    deleted (which also ends preview access bound to them and closes their cookie event streams) and one new
+    session is made for the caller, so the browser stays signed in but a copy of its old cookie stops working.
+    The member's unused invites are deleted too: redeeming one would set a password without the current one.
     ValueError when `new` is too short, before anything is checked or counted.
     """
     if len(new) < MIN_PW:
         raise ValueError(f"password must be at least {MIN_PW} characters")
     rows = store.query("SELECT handle, password, locked, removed FROM members WHERE id=?", (member_id,))
     m = rows[0] if rows else None
-    if not m:
-        return "stale", None
+    if not m or m["locked"] or m["removed"] or not m["password"]:
+        return "stale", None  # no password check at all: the answer does not depend on it
     handle = m["handle"].strip().lower()
     if _misses(store, handle, now)[1]:
         return "wait", None  # no scrypt while waiting: the answer must not depend on the password
-    usable = bool(not m["locked"] and not m["removed"] and m["password"])
-    ok = verify(current, m["password"] if usable else DUMMY_HASH)
-    hashed = hash_password(new) if ok and usable else None  # slow scrypt, unlocked, only when it will be used
+    ok = verify(current, m["password"])
+    hashed = hash_password(new) if ok else None  # slow scrypt, unlocked, only when it will be used
     with store._lock:  # the slow work above ran unlocked; the checks and the change are one transaction
         db = store._db
         try:
             db.execute("BEGIN IMMEDIATE")
+            if not store.query("SELECT 1 FROM web_sessions WHERE sid_hash=? AND member=? AND expires>=?",
+                               (_sha(sid or ""), member_id, now)):
+                db.rollback()  # signed out, or another change rotated it, while scrypt ran: not a wrong try
+                return "stale", None
             count, waiting = _misses(store, handle, now)
             if waiting:
                 db.rollback()
@@ -192,7 +196,7 @@ def change_password(store: Store, member_id: str, current: str, new: str,
             cur = store.query("SELECT password, locked, removed FROM members WHERE id=?", (member_id,))
             still = bool(cur and not cur[0]["locked"] and not cur[0]["removed"]
                          and cur[0]["password"] == m["password"])
-            if not (ok and usable):
+            if not ok:
                 count += 1
                 db.execute(
                     "INSERT INTO sign_in_misses(handle, count, until) VALUES(?,?,?) "
@@ -206,6 +210,7 @@ def change_password(store: Store, member_id: str, current: str, new: str,
             sid = secrets.token_urlsafe(32)
             db.execute("UPDATE members SET password=? WHERE id=?", (hashed, member_id))
             db.execute("DELETE FROM web_sessions WHERE member=?", (member_id,))
+            db.execute("DELETE FROM invites WHERE member=? AND used=0", (member_id,))
             db.execute("INSERT INTO web_sessions(sid_hash, member, expires) VALUES(?,?,?)",
                        (_sha(sid), member_id, now + SESSION_TTL))
             db.execute("DELETE FROM sign_in_misses WHERE handle=?", (handle,))

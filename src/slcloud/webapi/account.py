@@ -174,13 +174,21 @@ async def me_password(request: Request):
         raise ApiError(400, f"password must be at least {accounts.MIN_PW} characters")
     if new != confirm:
         raise ApiError(400, "the new passwords don't match")
-    outcome, sid = await _offload(accounts.change_password, store, who.member, current, new, time.time())
+    try:
+        new.encode("utf-8")
+    except UnicodeEncodeError:  # a lone surrogate: scrypt can't take it
+        raise ApiError(400, "the new password has characters that can't be used") from None
+    old_sid, _ = request_sid(store, settings, request)  # the session need_session just accepted
+    if not old_sid:
+        raise ApiError(401, "unauthorized")
+    outcome, sid = await _offload(accounts.change_password, store, who.member, current, new, old_sid,
+                                  time.time())
     if outcome == "wait":
         raise ApiError(429, f"too many wrong passwords: try again in {accounts.WAIT // 60} minutes")
     if outcome == "wrong":
         raise ApiError(403, "current password is wrong")
     if outcome != "ok" or not sid:
-        raise ApiError(409, "your account changed meanwhile: reload and try again")
+        raise ApiError(409, "your session or account changed meanwhile: reload and try again")
     audit(store, who.member, who.workspace, "member.password", who.member)  # never a password
     request.state.migrate_sid = None  # the old sid is gone: never re-issue it (common.reissue_host_cookie)
     resp = JSONResponse({}, headers={"Cache-Control": "no-store"})

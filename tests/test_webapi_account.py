@@ -453,15 +453,17 @@ def test_accounts_change_password_unit(tmp_path):
     mine = accounts.sign_in(store, "cy", PW, 1000.0)
     other = accounts.sign_in(store, "cy", PW, 1000.0)
     with pytest.raises(ValueError):
-        accounts.change_password(store, m, PW, "short", 1000.0)
-    assert accounts.change_password(store, m, "nope nope nope", NEW, 1000.0) == ("wrong", None)
-    outcome, sid = accounts.change_password(store, m, PW, NEW, 1000.0)
+        accounts.change_password(store, m, PW, "short", mine, 1000.0)
+    assert accounts.change_password(store, m, "nope nope nope", NEW, mine, 1000.0) == ("wrong", None)
+    outcome, sid = accounts.change_password(store, m, PW, NEW, mine, 1000.0)
     assert outcome == "ok" and sid and sid not in (mine, other)
     assert accounts.session_member(store, sid, 1001.0) == m
     assert accounts.session_member(store, mine, 1001.0) is None  # rotated: a copy of the old cookie dies
     assert accounts.session_member(store, other, 1001.0) is None
     store.exec("UPDATE members SET locked=1 WHERE id=?", (m,))
-    assert accounts.change_password(store, m, NEW, PW + "!", 1002.0) == ("wrong", None)
+    assert accounts.change_password(store, m, NEW, PW + "!", sid, 1002.0) == ("stale", None)
+    assert accounts.change_password(store, m, "wrong wrong wrong", PW + "!", sid, 1002.0) == ("stale", None)
+    assert store.query("SELECT * FROM sign_in_misses") == []  # a locked member's tries are not counted here
 
 
 def test_copied_cookie_dies_but_this_browser_stays(env):
@@ -532,3 +534,108 @@ def test_https_legacy_plain_sid_is_rotated_into_host_cookie(tmp_path):
         fresh = host[0].split(";", 1)[0].split("=", 1)[1]
         assert accounts.session_member(store, fresh, _t.time()) == bob
         assert accounts.session_member(store, legacy, _t.time()) is None
+
+
+def test_change_password_revokes_unused_invites(env):
+    """review: Copilot. An invite issued before the change must not reset the password afterwards."""
+    import time as _t
+    c, store, ws, admin, bob = env
+    code = accounts.create_invite(store, bob, _t.time())
+    as_user(env, "bob")
+    assert change(c).status_code == 200
+    assert accounts.invite_info(store, code, _t.time()) is None
+    anon = TestClient(c.app, base_url="http://testserver")
+    r = anon.post("/web/api/register", json={"code": code, "password": "attacker password 1"}, headers=ORIGIN)
+    assert r.status_code == 404
+    assert accounts.verify(NEW, store.query("SELECT password FROM members WHERE id=?", (bob,))[0]["password"])
+
+
+def _during_verify(monkeypatch, action):
+    real = accounts.verify
+
+    def verify(pw, stored):
+        out = real(pw, stored)
+        action()
+        return out
+
+    monkeypatch.setattr(accounts, "verify", verify)
+
+
+def test_signout_during_change_is_not_undone(env, monkeypatch):
+    """review: Copilot. Signing out while scrypt runs must not be followed by a fresh session."""
+    c, store, ws, admin, bob = env
+    as_user(env, "bob")
+    _during_verify(monkeypatch, lambda: store.exec("DELETE FROM web_sessions WHERE member=?", (bob,)))
+    r = change(c)
+    assert r.status_code == 409 and "set-cookie" not in r.headers
+    assert _sessions(store, bob) == []  # still signed out
+    assert accounts.verify(PW, store.query("SELECT password FROM members WHERE id=?", (bob,))[0]["password"])
+    assert store.query("SELECT * FROM sign_in_misses") == []
+
+
+def test_second_change_after_rotation_is_not_a_miss(env, monkeypatch):
+    """Two submits at once: the loser's session was rotated away, so it gets 409, not a counted 403."""
+    c, store, ws, admin, bob = env
+    as_user(env, "bob")
+    sid = c.cookies.get("sid")
+    first = []
+
+    def rotate_first():  # the other request commits while this one hashes
+        if not first:
+            first.append(None)  # set before the call: the nested change runs this hook too
+            first[0] = accounts.change_password(store, bob, PW, NEW, sid, __import__("time").time())
+
+    _during_verify(monkeypatch, rotate_first)
+    r = change(c, new="third password 789")
+    assert first[0][0] == "ok"
+    assert r.status_code == 409
+    assert store.query("SELECT * FROM sign_in_misses") == []
+    assert accounts.verify(NEW, store.query("SELECT password FROM members WHERE id=?", (bob,))[0]["password"])
+
+
+def test_locked_during_change_is_409_not_a_miss(env, monkeypatch):
+    c, store, ws, admin, bob = env
+    as_user(env, "bob")
+    _during_verify(monkeypatch, lambda: store.exec("UPDATE members SET locked=1 WHERE id=?", (bob,)))
+    r = change(c)
+    assert r.status_code in (401, 409)  # locked: the session is refused, or the change is stale
+    assert store.query("SELECT * FROM sign_in_misses") == []
+    assert accounts.verify(PW, store.query("SELECT password FROM members WHERE id=?", (bob,))[0]["password"])
+
+
+def test_failed_write_rolls_back_everything(tmp_path, monkeypatch):
+    from slcloud.store import Store as S
+    store = S(str(tmp_path / "r.db"))
+    ws = auth.create_workspace(store, "acme")
+    m = members.create_member(store, ws, "cy", "cy@example.com", "member")
+    store.exec("UPDATE members SET password=? WHERE id=?", (accounts.hash_password(PW), m))
+    import time as _t
+    sid = accounts.sign_in(store, "cy", PW, _t.time())
+    real = store._db
+
+    class Boom:
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+        def execute(self, sql, *a):
+            if sql.startswith("DELETE FROM invites"):
+                raise RuntimeError("disk full")
+            return real.execute(sql, *a)
+
+    monkeypatch.setattr(store, "_db", Boom())
+    with pytest.raises(RuntimeError):
+        accounts.change_password(store, m, PW, NEW, sid, _t.time())
+    monkeypatch.setattr(store, "_db", real)
+    assert accounts.verify(PW, store.query("SELECT password FROM members WHERE id=?", (m,))[0]["password"])
+    assert accounts.session_member(store, sid, _t.time()) == m
+
+
+def test_lone_surrogate_new_password_is_400(env):
+    c, store, ws, admin, bob = env
+    as_user(env, "bob")
+    bad = "abcdefghijkl\ud800"
+    import json as _json
+    r = c.post("/web/api/me/password", content=_json.dumps({"current": PW, "password": bad, "confirm": bad}),
+               headers={**ORIGIN, "Content-Type": "application/json"})
+    assert r.status_code == 400 and r.json() == {"error": "the new password has characters that can't be used"}
+    assert store.query("SELECT * FROM sign_in_misses") == []
