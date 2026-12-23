@@ -187,6 +187,15 @@ def _fail_run(deps, task) -> bool:
     return True
 
 
+def _fail_unstarted(deps, task) -> bool:
+    """_fail_run on the main thread, which a stop is waiting for: a busy database holds it only briefly."""
+    try:
+        with deps.engine.store.briefly(CLAIM_WAIT):
+            return _fail_run(deps, task)
+    except sqlite3.OperationalError:
+        return False
+
+
 def _attempt(task, deps, stranded: list) -> None:
     try:
         worker.run_task(task, deps)
@@ -241,17 +250,20 @@ def _claim_loop(deps, runs, size: int, poll: float, stop, signals: list, strande
             continue
         if signals:  # told to stop while claiming: the run never started
             try:
-                deps.engine.unclaim(task.id)
+                with deps.engine.store.briefly(CLAIM_WAIT):  # the grace period is for the live runs
+                    deps.engine.unclaim(task.id)
             except Exception:  # noqa: BLE001 - recovered at the next start
                 _log.warning("Unable to unclaim %s", task.name, exc_info=True)
+                recovery.mark_unstarted(deps, task)
             return
         count = len(runs) + 1  # before run: a short run may be gone right after
         try:
             runs.run(task, lambda t: attempt(t, deps, stranded))
         except Exception as e:  # noqa: BLE001 - e.g. no more threads
             _log.warning("could not start %s: %s", task.name, e, exc_info=True)
-            if not _fail_run(deps, task):
+            if not _fail_unstarted(deps, task):
                 stranded.append(task)
+                recovery.mark_unstarted(deps, task)  # should a stop come before the next try
             continue
         _say(f"start {task.name} ({count} of {size})")
 

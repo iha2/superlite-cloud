@@ -375,18 +375,39 @@ class DockerRunner:
             p = self._cli(["ps", "-a", "--filter", "label=slcloud.run", "--format", "{{.Names}}"], 30)
             if p.returncode != 0:
                 raise RuntimeError(f"{self.docker_bin} ps failed: {_text(p.stderr).strip()}")
+            names = _text(p.stdout).split()
+            found = {}
+            for i in range(0, len(names), _INSPECT_BATCH):  # bounded: the argument list has a limit
+                found.update(self._labels(names[i:i + _INSPECT_BATCH]))
             out = []
-            for name in _text(p.stdout).split():
-                p = self._cli(["inspect", "--format", "{{json .Config.Labels}}", name], 30)
-                if p.returncode != 0:
-                    if "no such" in _text(p.stderr).lower():
-                        continue  # gone since ps
-                    raise RuntimeError(f"{self.docker_bin} inspect failed: {_text(p.stderr).strip()}")
-                labels = json.loads(_text(p.stdout))
+            for name in names:
+                labels = found.get(name)
+                if labels is None:  # not in the answer: gone since ps, or the call failed. Ask alone.
+                    p = self._cli(["inspect", "--format", "{{json .Config.Labels}}", name], 30)
+                    if p.returncode != 0:
+                        if "no such" in _text(p.stderr).lower():
+                            continue  # gone since ps
+                        raise RuntimeError(f"{self.docker_bin} inspect failed: {_text(p.stderr).strip()}")
+                    labels = json.loads(_text(p.stdout))
                 out.append((name, labels["slcloud.run"], labels.get("slcloud.worker", "")))
         except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as e:
             raise RuntimeError(f"cannot list {self.docker_bin} containers: {e}") from e
         return out
+
+    def _labels(self, names: list[str]) -> dict:
+        """name -> labels for what one inspect of all `names` printed. Its exit code is not read: it is
+        non-zero when any one is gone, with the others still printed. Each line names its container, and
+        whatever is missing is asked for alone."""
+        p = self._cli(["inspect", "--format", "{{.Name}}\t{{json .Config.Labels}}", *names], 30)
+        found = {}
+        for line in _text(p.stdout).splitlines():
+            name, tab, labels = line.partition("\t")
+            if tab:
+                try:
+                    found[name.removeprefix("/")] = json.loads(labels)  # Docker names have a slash
+                except ValueError:
+                    pass
+        return found
 
     def remove(self, name: str) -> bool:
         """Force-remove one container; True when it is gone."""
@@ -452,6 +473,9 @@ class DockerRunner:
                 pass
             return JobResult(-1, _text(e.stdout), _text(e.stderr), True)
         return JobResult(p.returncode, _text(p.stdout), _text(p.stderr), False)
+
+
+_INSPECT_BATCH = 100  # containers named in one inspect
 
 
 # Agent session state that must survive between the per-turn containers of one run.

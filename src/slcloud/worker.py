@@ -86,13 +86,7 @@ def _remove_if(deps, tid, check_sql: str, params: tuple, update_sql: str | None 
                 return False
             if update_sql:
                 db.execute(update_sql, (tid,))
-            tag = f"{_TRASH}{tid}-{uuid.uuid4().hex[:8]}"
-            run_dir = os.path.join(work_dir, tid)
-            for src, dst in ((run_dir, os.path.join(work_dir, tag)),
-                             (state_root(run_dir), os.path.join(os.path.dirname(state_root(run_dir)), tag))):
-                if os.path.lexists(src):
-                    os.rename(src, dst)
-                    moved.append(dst)
+            _detach(work_dir, tid, moved)
             db.commit()
         except BaseException:
             db.rollback()
@@ -104,6 +98,19 @@ def _remove_if(deps, tid, check_sql: str, params: tuple, update_sql: str | None 
             raise
     _drop_detached(moved)
     return True
+
+
+def _detach(work_dir: str, tid: str, moved: list[str]) -> None:
+    """Rename a run's dir and agent state aside, adding the new paths to `moved`; the sweep removes
+    any that are never deleted (_stale_trash). Only inside the write transaction that has just checked
+    the run may lose them."""
+    tag = f"{_TRASH}{tid}-{uuid.uuid4().hex[:8]}"
+    run_dir = os.path.join(work_dir, tid)
+    for src, dst in ((run_dir, os.path.join(work_dir, tag)),
+                     (state_root(run_dir), os.path.join(os.path.dirname(state_root(run_dir)), tag))):
+        if os.path.lexists(src):
+            os.rename(src, dst)
+            moved.append(dst)
 
 
 def _stale_trash(deps) -> list[str]:
@@ -211,10 +218,20 @@ def _pushed(deps, task_id: str, branch: str) -> list[str]:
     return [r[0] for r in rows if len(r) == 2 and r[1] == branch]
 
 
+def _nothing_new(cache, task_id: str, commit: str) -> bool:
+    """True when `commit` holds nothing of the run's: it is the run's pinned base or behind it."""
+    base = files.artifact_base_ref(task_id)
+    return files._has(cache, base) and _is_ancestor(cache.path, commit, base)
+
+
 def _record_push(deps, cache, task_id: str, ref: str, branch: str) -> None:
-    """Record what `ref` holds as about to go to `branch`. The caller holds the cache lock, as every
-    writer of this record does."""
+    """Record what `ref` holds as about to go to `branch`, if only this run can have put it there: not
+    its base, and nothing a branch of origin already holds, where another run's branch may stand too.
+    The caller holds the cache lock, as every writer of this record does."""
     sha = files._git(cache, ["rev-parse", "--verify", ref]).stdout.strip()
+    if (_nothing_new(cache, task_id, sha)
+            or not files._git(cache, ["rev-list", "-n1", sha, "--not", "--branches"]).stdout.strip()):
+        return
     try:
         with open(_pushed_path(deps, task_id)) as f:
             lines = f.read().splitlines()
@@ -239,7 +256,21 @@ def _push_over_own(deps, cache, task_id: str, ref: str, branch: str) -> bool:
     except RuntimeError:  # origin unreachable: the bundle
         return False
     tip = cache.tip(branch)
-    return bool(tip) and tip in _pushed(deps, task_id, branch) and cache.push(ref, branch, expect=tip)
+    return (bool(tip) and tip in _pushed(deps, task_id, branch) and not _nothing_new(cache, task_id, tip)
+            and cache.push(ref, branch, expect=tip))
+
+
+def _anothers_branch(cache, task_id: str, ref: str, branch: str) -> bool:
+    """With nothing of the run's to push, a branch already on origin that it never published is someone
+    else's: git would call that push up to date, lease or not, and publishing would take the branch."""
+    if not _nothing_new(cache, task_id, ref):
+        return False
+    try:
+        cache.fetch()
+    except RuntimeError:  # origin unreachable: the push fails by itself
+        return False
+    tip = cache.tip(branch)
+    return bool(tip) and tip != _published(cache, task_id)
 
 
 def _has_run_refs(cache, task_id: str) -> bool:
@@ -355,8 +386,9 @@ def publish_pending(deps: Deps) -> bool:
                     cache.drop_ref(f"refs/runs/{tid}")  # as in _gate
                     sha = cache.fetch_from(os.path.join(st.work_dir, tid), branch, into=gref)
                 _record_push(deps, cache, tid, gref, branch)
-                pushed = (cache.push(gref, branch, expect=_published(cache, tid))
-                          or _push_over_own(deps, cache, tid, gref, branch))
+                pushed = (not _anothers_branch(cache, tid, gref, branch)
+                          and (cache.push(gref, branch, expect=_published(cache, tid))
+                               or _push_over_own(deps, cache, tid, gref, branch)))
                 if pushed:
                     with repocache.late():  # it was pushed: recorded even as the worker stops
                         repocache.run(["git", "-C", cache.path, "update-ref", _pub_ref(tid), sha],
@@ -824,9 +856,10 @@ def _finish(task, deps: Deps, run_dir: str, status: str | None, keep: bool, box:
     if not keep and not _retain(task, deps, status, box, gen):
         # Detached only while the row is still ended and still this attempt's.
         try:
+            # A stop can record the run after _retain read it as running: retain_until then says to keep it.
             _remove_if(deps, task.id, "SELECT 1 FROM tasks WHERE id=? AND status NOT IN "
-                                      "('queued','running','waiting') AND COALESCE(reopens,0)=?",
-                       (task.id, gen))
+                                      "('queued','running','waiting') AND COALESCE(reopens,0)=? "
+                                      "AND retain_until IS NULL", (task.id, gen))
         except Exception:  # noqa: BLE001 - housekeeping: the sweep removes it later as an orphan or expiry
             _log.warning("Unable to remove run dir %s", task.id, exc_info=True)
 
@@ -1365,13 +1398,21 @@ def _run_task(task, deps: Deps, run_dir: str, box: dict | None = None):
     finally:
         if tokdir:
             _remove_attempt(tokdir, fd)
-        # Waiting, done and failed runs can run again (an answer, a reopen) and must still know which
-        # branch they pushed; the sweep drops the record once the run is deleted.
-        if (getattr(out, "status", None) not in ("waiting", "done", "failed", "queued", "running")
-                and not deps.closed.is_set() and not _superseded(task, deps)):  # else a newer one's
-            if getattr(out, "status", None) == "cancelled":  # final: nothing of it is pushed again
-                _drop_pushed(deps, task.id)
+        # Every other run can run again (an answer, a reopen, also after an exception left it for the
+        # supervisor to fail) and must still know which branch it pushed; the sweep drops the records
+        # once the run is deleted.
+        if not deps.closed.is_set() and _over_for_good(deps, task.id):
+            _drop_pushed(deps, task.id)
             _drop_branch_before(deps, task.id)
+
+
+def _over_for_good(deps: Deps, task_id: str) -> bool:
+    """True once the run is cancelled or deleted: neither is undone."""
+    try:
+        rows = deps.engine.store.query("SELECT status FROM tasks WHERE id=?", (task_id,))
+    except Exception:  # noqa: BLE001 - on any doubt, keep the records
+        return False
+    return not rows or rows[0]["status"] == "cancelled"
 
 
 # Present from before a run's clone until its `session create` succeeded: while it is there the checkout
@@ -1387,18 +1428,23 @@ def _mark_cloning(deps: Deps, task_id: str) -> None:
         pass
 
 
-def _remove_git_locks(run_dir: str) -> None:
-    """Remove the lock files a killed git left in the checkout's own .git; only with no sandbox of the
-    run left. The agent wrote that tree: no link is followed, so nothing outside it is touched."""
+def _git_locks(run_dir: str) -> list[str]:
+    """The lock files in the checkout's own .git. The agent wrote that tree: no link is followed, so
+    nothing outside it is named."""
     git_dir = os.path.join(run_dir, ".git")
     if os.path.islink(git_dir) or not os.path.isdir(git_dir):
-        return
+        return []
     found = [os.path.join(git_dir, n) for n in os.listdir(git_dir) if n.endswith(".lock")]
     refs = os.path.join(git_dir, "refs")
     if not os.path.islink(refs):
         for root, _, names_ in os.walk(refs):  # does not descend into linked directories
             found += [os.path.join(root, n) for n in names_ if n.endswith(".lock")]
-    for path in found:
+    return found
+
+
+def _remove_git_locks(run_dir: str, found: list[str] | None = None) -> None:
+    """Remove the lock files a killed git left; only with no sandbox of the run left."""
+    for path in _git_locks(run_dir) if found is None else found:
         try:
             os.remove(path)  # of a link: the link itself, never its target
         except OSError:
@@ -1439,6 +1485,72 @@ def _half_made(sb, run_dir: str, name: str) -> bool:
     except RuntimeError:
         return False
     return True
+
+
+# Written before the edits are merged into a checkout that holds nothing of its own on any path they
+# change: "<HEAD> <edits>". A retry that finds HEAD still there knows the merge alone wrote those paths.
+def _merging_path(deps: Deps, task_id: str) -> str:
+    return os.path.join(deps.settings.data_dir, "gitstate", task_id, "merging")
+
+
+def _drop_merging(deps: Deps, task_id: str) -> None:
+    try:
+        os.remove(_merging_path(deps, task_id))
+    except FileNotFoundError:
+        pass
+
+
+# Run `$2` in sh with the paths commit `$1` changes against HEAD as its arguments, in the checkout.
+_ON_EDITED = ('d=$(mktemp -d) && git diff --name-only --no-renames -z HEAD "$1" >"$d/paths" && '
+              'xargs -0 sh -c "$2" sh <"$d/paths"')
+# Exit 0 only when no path holds anything a merge or its undoing could lose: a file as HEAD has it in
+# the index and the checkout (as git compares them, filters applied), or nothing at all.
+_PATHS_CLEAN = ('for p; do if [ "$(git cat-file -t "HEAD:$p" 2>/dev/null)" = blob ]; then '
+                'git --literal-pathspecs diff --quiet --cached HEAD -- "$p" && '
+                'git --literal-pathspecs diff --quiet HEAD -- "$p" || exit 1; '
+                'else [ ! -e "$p" ] && [ ! -L "$p" ] && [ -z "$(git --literal-pathspecs ls-files -- "$p")" ] '
+                '|| exit 1; fi; done')
+# Put those paths back as HEAD has them, whole or half written: first drop the added ones, then restore.
+_UNMERGE = ('for p; do git cat-file -e "HEAD:$p" 2>/dev/null && continue; '
+            'git --literal-pathspecs rm -q -f --cached --ignore-unmatch -- "$p" || exit 1; '
+            'if [ -e "$p" ] || [ -L "$p" ]; then rm -f -- "$p" || exit 1; fi; '
+            'd=$(dirname -- "$p"); while [ "$d" != . ] && rmdir -- "$d" 2>/dev/null; do d=$(dirname -- "$d"); '
+            'done; done; '
+            'for p; do git cat-file -e "HEAD:$p" 2>/dev/null || continue; '
+            'git --literal-pathspecs checkout -q HEAD -- "$p" || exit 1; done')
+
+
+def _merge_edits(task, deps: Deps, sb, run_dir: str, sha: str, box: dict) -> None:
+    """Fast-forward the checkout to the user's edits, finishing a merge that was cut after it wrote
+    files and before it moved HEAD. All git that reads the files runs in the sandbox."""
+    head = repocache.run(["git", "-C", run_dir, "rev-parse", "--verify", "HEAD"],
+                         capture_output=True, text=True, timeout=60, check=True).stdout.strip()
+    mark = f"{head} {sha}"
+    try:
+        with open(_merging_path(deps, task.id)) as f:
+            cut = f.read() == mark
+    except FileNotFoundError:
+        cut = False
+    if cut:
+        sb.sh(["sh", "-c", _ON_EDITED, "sh", sha, _UNMERGE])
+    try:
+        sb.sh(["sh", "-c", _ON_EDITED, "sh", sha, _PATHS_CLEAN])
+        clean = True
+    except RuntimeError:
+        if deps.closed.is_set():
+            raise
+        clean = False  # something of the agent's is on a path the merge writes: it is never undone
+    with _writing(deps, task, box) as ours:
+        if not ours:
+            raise Superseded(f"run {task.id} moved on")
+        if clean:
+            _replace_file(_merging_path(deps, task.id), mark)
+        else:
+            _drop_merging(deps, task.id)
+    sb.sh(["git", "merge", "--ff-only", "-q", sha])
+    with _writing(deps, task, box) as ours:
+        if ours:
+            _drop_merging(deps, task.id)
 
 
 # The run's name before a rename at hand back, kept from before the database changes until the
@@ -1651,8 +1763,11 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
         half = os.path.exists(_cloning_path(deps, task.id))  # cut short: neither kept nor resumed
         if (not half and task.answer and (task.session or getattr(task, "reopens", 0) > 0)
                 and os.path.isdir(os.path.join(run_dir, ".git"))):  # a kept checkout
-            _require(deps, task, box)
-            _remove_git_locks(run_dir)
+            locks = _git_locks(run_dir)
+            with _writing(deps, task, box) as ours:  # a newer attempt's git may hold the same paths
+                if not ours:
+                    raise Superseded(f"run {task.id} moved on")
+                _remove_git_locks(run_dir, locks)
             _finish_rename(task, deps, sb, run_dir, box)
             half = _half_made(sb, run_dir, task.name)
         state = {"name": task.name}
@@ -1681,7 +1796,7 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
                         if not _is_ancestor(run_dir, sha, "HEAD"):
                             if files._has(cache, files.edits_ref(task.id)):
                                 sb.sh(["git", "fetch", "-q", cache.path, files.edits_ref(task.id)])
-                            sb.sh(["git", "merge", "--ff-only", "-q", sha])
+                            _merge_edits(task, deps, sb, run_dir, sha, box)
                         edited = list(row["edits"]["files"])
                     prompt = answer_for(task.answer, edited)
                     plans = list(row.get("plans") or [])
@@ -1707,13 +1822,15 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
             added = (task.answer or "").replace(CONTINUE, "").strip()  # a crash note says nothing here
             if half and added and not rebuild:  # the first clone was cut short: keep the added text
                 prompt += "\n\n" + added
+            old: list[str] = []
             with _writing(deps, task, box) as ours:  # the marker and old dir may be a newer attempt's
                 if not ours:
                     raise Superseded(f"run {task.id} moved on")
                 _mark_cloning(deps, task.id)  # before the old dir goes; a run that cannot write it fails
                 _drop_renaming(deps, task.id)  # no branch of the old checkout is left to rename
-            shutil.rmtree(run_dir, ignore_errors=True)
-            remove_state(run_dir)
+                _drop_merging(deps, task.id)  # nor a merge in it to finish
+                _detach(st.work_dir, task.id, old)
+            _drop_detached(old)
             os.makedirs(os.path.dirname(run_dir), exist_ok=True)
             with cache.lock():
                 _require(deps, task, box)
@@ -1977,7 +2094,8 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
             tip = cache.tip(branch)
             own.clear()
             own.update(kept_own)
-            if tip and tip in _pushed(deps, task.id, branch) and _is_ancestor(run_dir, tip, "HEAD"):
+            if (tip and tip in _pushed(deps, task.id, branch) and not _nothing_new(cache, task.id, tip)
+                    and _is_ancestor(run_dir, tip, "HEAD")):
                 own.add(state["name"])
 
         seen = _published(cache, task.id)
@@ -1993,7 +2111,8 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
             if hb.pushed:  # still this run's branch: a nudge advances it instead of taking another name
                 with cache.lock(), repocache.late():
                     # Never over a newer publish (compare-and-set on what this attempt saw) or push.
-                    if _pushed(deps, task.id, hb.branch)[-1:] in ([], [hb.sha]):
+                    later = _pushed(deps, task.id, hb.branch)
+                    if hb.sha not in later or later[-1] == hb.sha:
                         repocache.run(["git", "-C", cache.path, "update-ref", _pub_ref(task.id), hb.sha, seen],
                                       capture_output=True, timeout=60)
             return _gone(task, deps)

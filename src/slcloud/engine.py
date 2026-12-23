@@ -259,13 +259,13 @@ class Engine:
             logging.getLogger(__name__).error("run %s failed: %s", tid, broken)
             self._record_end(tid)
 
-    def unclaim(self, task_id: str) -> bool:
-        """Put a run this worker claimed but never started back in the queue."""
+    def unclaim(self, task_id: str, *, of: str | None = None) -> bool:
+        """Put a run this worker (or worker `of`) claimed but never started back in the queue."""
         with self._write() as db:
             now = _now()
             n = db.execute("UPDATE tasks SET status='queued', updated=? "
                            "WHERE id=? AND status='running' AND worker IS ?",
-                           (now, task_id, self.worker_id)).rowcount
+                           (now, task_id, self.worker_id if of is None else of)).rowcount
             if not n:
                 return False
             db.execute("INSERT INTO events(task,kind,data,at) VALUES(?,?,?,?)",

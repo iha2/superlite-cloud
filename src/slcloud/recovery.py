@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -13,6 +14,30 @@ from slcloud.engine import MAX_CONTINUES
 _log = logging.getLogger(__name__)
 
 _ENDED = ("done", "failed", "cancelled")
+
+
+def _unstarted_path(deps, tid: str) -> str:
+    return os.path.join(deps.settings.data_dir, "gitstate", tid, "unstarted")
+
+
+def mark_unstarted(deps, task) -> None:
+    """Note, without the database, that this worker claimed `tid` and never started it: recover() then
+    queues it again as if unclaimed, not as a run a crash cut off."""
+    try:
+        os.makedirs(os.path.dirname(_unstarted_path(deps, task.id)), mode=0o700, exist_ok=True)
+        with open(_unstarted_path(deps, task.id), "w") as f:
+            f.write(f"{deps.worker_id} {task.reopens}")
+    except OSError:  # it is then continued with the crash notice
+        _log.warning("could not note that %s never started", task.id, exc_info=True)
+
+
+def _never_started(deps, row: dict) -> bool:
+    """True for the very claim that was noted: the same worker, and no reopen since."""
+    try:
+        with open(_unstarted_path(deps, row["id"])) as f:
+            return bool(row["worker"]) and f.read() == f"{row['worker']} {row['reopens']}"
+    except OSError:
+        return False
 
 
 def nudge_until(deps) -> str:
@@ -51,7 +76,8 @@ def recover(deps: object) -> list:
 
     # Judged before listing sandboxes: a worker dead by now cannot start another one afterwards.
     orphans = [r for r in store.query(
-        "SELECT id, name, worker, recoveries FROM tasks WHERE status='running' ORDER BY created, rowid")
+        "SELECT id, name, worker, recoveries, COALESCE(reopens,0) AS reopens FROM tasks "
+        "WHERE status='running' ORDER BY created, rowid")
         if dead(r["worker"])]
     kept = set()  # runs with a sandbox that could not be removed
     listing = getattr(deps.runner, "labelled", None)
@@ -80,6 +106,11 @@ def recover(deps: object) -> list:
         if r["id"] in kept:
             continue
         try:
+            if _never_started(deps, r):
+                if deps.engine.unclaim(r["id"], of=r["worker"]):
+                    out.append((r["name"], "queued"))
+                os.remove(_unstarted_path(deps, r["id"]))
+                continue
             last = r["recoveries"] >= MAX_CONTINUES  # it fails now, keeping its checkout for a nudge
             status = deps.engine.recover(r["id"], r["worker"], nudge_until(deps) if last else until)
         except Exception:  # noqa: BLE001 - the row stays running for the next pass

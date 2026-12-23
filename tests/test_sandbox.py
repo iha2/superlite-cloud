@@ -639,3 +639,60 @@ elif verb == "run" and "-i" in sys.argv:
     calls = [line.split() for line in log.read_text().splitlines()]
     assert {v for v, _ in calls} == {"run", "rm", "info", "ps", "inspect", "kill"}
     assert [v for v, group in calls if int(group) == os.getpgrp()] == []
+
+
+# --- labelled: one ps and one inspect of everything it named ---
+import json  # noqa: E402
+
+
+def _runtime(containers, *, gone=(), prints_names=True, slash="/"):
+    """A fake CLI over {name: labels}; `gone` names are listed by ps and no longer there for inspect."""
+    calls = []
+
+    def fake(argv, **kw):
+        calls.append(argv[1:])
+        if argv[1] == "ps":
+            return _cp(argv, out="".join(f"{n}\n" for n in containers))
+        fmt, names = argv[3], argv[4:]
+        here = [n for n in names if n not in gone]
+        lines = [(f"{slash}{n}\t" if "{{.Name}}" in fmt and prints_names else "") + json.dumps(containers[n])
+                 for n in reversed(here)]  # not in the order asked
+        missing = "".join(f"Error: No such object: {n}\n" for n in names if n in gone)
+        return _cp(argv, 1 if missing else 0, "".join(f"{x}\n" for x in lines), missing)
+
+    return fake, calls
+
+
+def _runs(n):
+    return {f"slcloud-{i}": {"slcloud.run": f"t_{i}", "slcloud.worker": f"w{i}"} for i in range(n)}
+
+
+@pytest.mark.parametrize("slash", ["/", ""])  # Docker, Podman
+def test_labelled_inspects_all_at_once(slash):
+    fake, calls = _runtime(_runs(3), slash=slash)
+    assert DockerRunner(run=fake).labelled() == [(f"slcloud-{i}", f"t_{i}", f"w{i}") for i in range(3)]
+    assert [c[0] for c in calls] == ["ps", "inspect"]
+
+
+def test_labelled_with_one_gone_keeps_the_others_without_asking_again():
+    fake, calls = _runtime(_runs(3), gone={"slcloud-1"})
+    assert DockerRunner(run=fake).labelled() == [("slcloud-0", "t_0", "w0"), ("slcloud-2", "t_2", "w2")]
+    assert [c[0] for c in calls] == ["ps", "inspect", "inspect"] and calls[-1][-1] == "slcloud-1"
+
+
+def test_labelled_asks_one_by_one_when_the_answer_cannot_be_matched():
+    fake, calls = _runtime(_runs(3), prints_names=False)
+    assert DockerRunner(run=fake).labelled() == [(f"slcloud-{i}", f"t_{i}", f"w{i}") for i in range(3)]
+    assert [c[0] for c in calls] == ["ps", "inspect", "inspect", "inspect", "inspect"]
+
+
+def test_labelled_with_nothing_inspects_nothing():
+    fake, calls = _runtime({})
+    assert DockerRunner(run=fake).labelled() == [] and [c[0] for c in calls] == ["ps"]
+
+
+def test_labelled_names_a_bounded_number_in_each_inspect():
+    fake, calls = _runtime(_runs(1001))
+    assert len(DockerRunner(run=fake).labelled()) == 1001
+    inspects = [c for c in calls if c[0] == "inspect"]
+    assert len(inspects) == 11 and max(len(c[3:]) for c in inspects) == 100

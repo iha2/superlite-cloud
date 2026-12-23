@@ -9,8 +9,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from slcloud import files, filestore, gitops, repocache, worker
-from slcloud.engine import CONTINUE, Engine
+from slcloud import files, filestore, gitops, recovery, repocache, supervisor, worker
+from slcloud.engine import CONTINUE
+from slcloud.sandbox import state_root
 from test_worker import branches, env, git, submit  # noqa: F401 - the fixture and helpers of the worker tests
 from test_worker_files import _edit, cache_of, gated, penv  # noqa: F401
 from test_worker_stop import join, nudged_and_claimed_again, row, taken_on_origin
@@ -490,7 +491,8 @@ def test_an_abandoned_attempt_keeps_the_newer_publish_marker(env, monkeypatch, n
             if newer == "published":
                 git("-C", cache.path, "update-ref", worker._pub_ref(t.id), "main")
             else:  # pushed, not published: nothing to compare with but the push record
-                worker._record_push(env.deps, cache, t.id, "main", RED)
+                newer_commit = files._git(cache, ["commit-tree", "main^{tree}", "-p", "main", "-m", "newer"])
+                worker._record_push(env.deps, cache, t.id, newer_commit.stdout.strip(), RED)
         want.append(worker._published(cache, t.id))
         return hb
 
@@ -522,3 +524,280 @@ def test_an_older_attempt_keeps_the_newer_attempts_record(env, monkeypatch, reco
     if record == "renaming":
         with open(path) as f:
             assert f.read() == "newer"
+
+
+# P1: a merge of the edits cut after it wrote files and before HEAD moved
+
+NEW = "docs/new.md"
+
+
+def two_edits(env):
+    """A gate whose edits change README.md and add docs/new.md."""
+    env.gate = t = gated(env)
+    cache = cache_of(env, t)
+    gate = filestore.get(env.store, t.id)["sha"]
+    for path, text in (("README.md", "edited text\n"), (NEW, "new text\n")):
+        sha, edited = files.write_file(cache, t.id, gate, path, text)
+        filestore.set_edits(env.store, t.id, sha, edited)
+    return t
+
+
+def cut_the_merge(env, t, upper=False):
+    """git is killed by the filter of the last file it writes: the others are there, HEAD has not moved.
+    With `upper`, a filter also changes the other files' content in the checkout."""
+    checkout, flag = run_dir(env, t), env.tmp / "kill-once"
+    script = env.tmp / "kill-git.sh"
+    script.write_text(f"#!/bin/sh\nif [ -e {flag} ]; then rm {flag}; kill -9 $PPID; fi\nexec cat\n")
+    script.chmod(0o755)
+    flag.write_text("")
+    git("config", "filter.cut.smudge", str(script), cwd=checkout)
+    git("config", "filter.cut.clean", "cat", cwd=checkout)
+    attributes = f"{NEW} filter=cut\n"
+    if upper:
+        git("config", "filter.up.smudge", "tr a-z A-Z", cwd=checkout)
+        git("config", "filter.up.clean", "tr A-Z a-z", cwd=checkout)
+        attributes += "README.md filter=up\n"
+    os.makedirs(os.path.join(checkout, ".git", "info"), exist_ok=True)
+    with open(os.path.join(checkout, ".git", "info", "attributes"), "a") as f:
+        f.write(attributes)
+
+
+def read(env, t, path):
+    with open(os.path.join(run_dir(env, t), path)) as f:
+        return f.read()
+
+
+def write(env, t, path, text):
+    with open(os.path.join(run_dir(env, t), path), "w") as f:
+        f.write(text)
+
+
+@pytest.mark.parametrize("state", ["whole", "half written", "filtered"])
+def test_a_cut_merge_of_the_edits_is_finished(penv, state):
+    env = penv
+    t = two_edits(env)
+    cut_the_merge(env, t, upper=state == "filtered")
+    assert resume(env).status == "failed"
+    readme = "EDITED TEXT\n" if state == "filtered" else "edited text\n"
+    assert read(env, t, "README.md") == readme and not os.path.exists(os.path.join(run_dir(env, t), NEW))
+    if state == "half written":
+        write(env, t, "README.md", "edi")
+        os.makedirs(os.path.join(run_dir(env, t), "docs"), exist_ok=True)
+        write(env, t, NEW, "ne")
+    write(env, t, "notes.txt", "mine\n")  # not a path the merge writes
+    r = nudge(env, t)
+    assert r.status == "done", r.error
+    assert prompts(env, t).count("Before approving, the user edited these files") == 1
+    assert (read(env, t, "README.md"), read(env, t, NEW)) == (readme, "new text\n")
+    assert read(env, t, "notes.txt") == "mine\n"
+    assert filestore.get(env.store, t.id)["edits"] is None
+
+
+@pytest.mark.parametrize("where", ["changed", "added"])
+def test_a_local_change_on_a_path_of_the_edits_is_never_undone(penv, where):
+    env = penv
+    t = two_edits(env)
+    path = "README.md" if where == "changed" else NEW
+    os.makedirs(os.path.join(run_dir(env, t), "docs"), exist_ok=True)
+    write(env, t, path, "the agent's own\n")
+    assert resume(env).status == "failed"
+    assert nudge(env, t).status == "failed"
+    assert read(env, t, path) == "the agent's own\n"
+
+
+# P2: what another run may hold too is never taken as pushed by this run
+
+
+def quiet_agent(env):
+    """The fake agent leaves the checkout as it found it, so its run has no commit."""
+    claude = env.tmp / "bin" / "claude"
+    works = claude.read_text()
+    claude.write_text(works.replace('open("out.txt", "a").write(prompt + "\\n")', "pass"))
+    return lambda: claude.write_text(works)
+
+
+@pytest.mark.parametrize("record", ["written now", "left by an earlier worker"])
+def test_a_push_of_the_base_never_adopts_another_runs_branch(env, monkeypatch, record):
+    b = submit(env, "Fix it", name="red")
+    works = quiet_agent(env)
+    with pytest.MonkeyPatch.context() as block:
+        block.setattr(repocache.RepoCache, "push", lambda self, *a, **kw: False)  # origin refuses or is down
+        r = worker.run_task(b, env.deps)
+    assert r.status == "done" and r.result["pushed"] is False, r.error
+    c = submit(env, "Fix it", name="red")
+    assert worker.run_task(c, env.deps).result["branch"] == RED
+    theirs = head(env.origin, RED)
+    assert theirs == head(env.origin, "main")
+    if record != "written now":
+        worker._replace_file(worker._pushed_path(env.deps, b.id), f"{theirs} {RED}\n")
+    works()
+    r = nudge(env, b)
+    assert (r.status, r.name) == ("done", "red_2"), r.error
+    assert head(env.origin, RED) == theirs
+
+
+def test_publishing_no_commit_never_takes_another_runs_branch(env):
+    env.gate = t = submit(env, "plan it", name="red")
+    works = quiet_agent(env)
+    assert worker.run_task(t, env.deps).status == "waiting"
+    git("-C", env.origin, "update-ref", f"refs/heads/{RED}", "main")  # another run's, at the same commit
+    theirs = head(env.origin, RED)
+    filestore.request_publish(env.store, t.id)
+    assert worker.publish_pending(env.deps) is True
+    assert filestore.get(env.store, t.id)["pushed"] is False
+    works()
+    r = resume(env)
+    assert (r.status, r.name) == ("done", "red_2"), r.error
+    assert head(env.origin, RED) == theirs
+
+
+# P3: an exception that leaves the run for the supervisor to fail keeps its records
+
+
+def test_a_run_that_could_not_be_recorded_keeps_its_branch(env, monkeypatch):
+    env.eng.worker_id = env.deps.worker_id = "w"
+    connected(env, monkeypatch)
+    claude = env.tmp / "bin" / "claude"  # the agent pushes the branch itself, then asks to go on
+    claude.write_text(claude.read_text().replace(
+        'text = "Plan ready. Reply approve to start"',
+        'text = "Plan ready. Reply approve to start"; import subprocess; subprocess.run("git add -A && git -c '
+        f'user.name=a -c user.email=a@x commit -qm x && git push -q {env.origin} HEAD:{RED}", shell=True)', 1))
+    t = submit(env, "plan it", name="red")
+
+    def busy(*a, **kw):
+        raise sqlite3.OperationalError("database is locked")
+
+    with pytest.MonkeyPatch.context() as block:
+        block.setattr(worker, "_move", busy)
+        supervisor._attempt(t, env.deps, [])
+    assert row(env, t.id)["status"] == "failed"
+    assert worker._load_branch_before(env.deps, t.id) == ""
+    r = nudge(env, t)
+    assert (r.status, r.name, r.result["branch"]) == ("done", "red", RED), r.error
+
+
+def test_a_stop_during_the_finalizer_keeps_the_checkout(env, monkeypatch):
+    env.deps.settings.retain_hours = 0
+    t = submit(env, "Fix it", name="red")
+
+    def broke(task, deps, checkout, box):
+        os.makedirs(checkout)
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(worker, "_run_task", broke)
+    monkeypatch.setattr(worker, "_forget_unstarted", lambda *a: worker.stop_attempts(env.deps))
+    with pytest.raises(RuntimeError):
+        worker.run_task(t, env.deps)
+    assert row(env, t.id)["error"] == worker.STOPPED and os.path.isdir(run_dir(env, t))
+
+
+# Q1: the main thread never waits long for the database once it may have to stop
+
+
+class Runs:
+    def __init__(self, run):
+        self.run = run
+
+    def wait_free(self, seconds):
+        return True
+
+    def __len__(self):
+        return 0
+
+
+@pytest.mark.parametrize("write", ["unclaim", "fail"])
+def test_a_busy_database_does_not_hold_up_a_stop(env, write):
+    env.eng.worker_id = env.deps.worker_id = "gone"
+    env.eng.submit("w1", env.remote, "Fix it", "claude", "main", owner=env.chris, name="red")
+    other = sqlite3.connect(env.store.path, check_same_thread=False)
+    signals, stranded, ran, real = [], [], [], env.eng.claim
+
+    def claim():
+        task = real()
+        other.execute("BEGIN IMMEDIATE")  # someone else is writing
+        if write == "unclaim":
+            signals.append(15)
+        return task
+
+    def no_thread(task, attempt):
+        ran.append(task)
+        raise RuntimeError("can't start new thread")
+
+    env.eng.claim = claim
+    th = threading.Thread(target=supervisor._claim_loop, daemon=True,
+                          args=(env.deps, Runs(no_thread), 1, 0.01, lambda: bool(ran), signals, stranded))
+    th.start()
+    try:
+        th.join(10)  # far less than the database's own 30 s
+        assert not th.is_alive()
+    finally:
+        other.rollback()
+        join(th)
+    tid = env.store.query("SELECT id FROM tasks")[0]["id"]
+    assert row(env, tid)["status"] == "running"
+    assert [name for name, status in recovery.recover(env.deps)] == ["red"]
+    r = row(env, tid)
+    assert (r["status"], r["recoveries"], r["reopens"] or 0, r["answer"], r["error"]) == ("queued", 0, 0, None, None)
+    assert not [e for e in env.eng.events(tid) if e["kind"] == "notice"]
+
+
+# Q2 and Q3: check and act in one
+
+
+def test_an_older_attempt_leaves_the_newer_attempts_git_locks(env, monkeypatch):
+    t = submit(env, "Fix it", name="red")
+    assert worker.run_task(t, env.deps).status == "done"
+    env.eng.reopen(t.id, env.chris, "more")
+    claimed = env.eng.claim()
+    git_dir = os.path.join(run_dir(env, t), ".git")
+    lock, real, done = os.path.join(git_dir, "index.lock"), os.listdir, []
+
+    def listdir(path="."):
+        if path == git_dir and not done:  # after the ownership check, before the removal
+            done.append(1)
+            nudged_and_claimed_again(env, t.id)
+            open(lock, "w").close()
+        return real(path)
+
+    monkeypatch.setattr(os, "listdir", listdir)
+    worker.run_task(claimed, env.deps)
+    assert done and os.path.exists(lock)
+
+
+def test_an_older_attempt_never_deletes_the_newer_attempts_dirs(env, monkeypatch):
+    t = submit(env, "Fix it", name="red")
+    checkout, state = run_dir(env, t), state_root(run_dir(env, t))
+    for d in (checkout, state):
+        os.makedirs(d)
+    real, done = shutil.rmtree, []
+
+    def rmtree(path, *a, **kw):
+        if not done and (path == checkout or os.path.basename(path).startswith(".trash-")):
+            done.append(1)  # the newer attempt takes over just as the older one deletes
+            nudged_and_claimed_again(env, t.id)
+            for d in (checkout, state):
+                os.makedirs(d, exist_ok=True)
+                open(os.path.join(d, "newer"), "w").close()
+        real(path, *a, **kw)
+
+    monkeypatch.setattr(shutil, "rmtree", rmtree)
+    worker.run_task(t, env.deps)
+    assert done and os.path.exists(os.path.join(checkout, "newer")) and os.path.exists(os.path.join(state, "newer"))
+
+
+def test_dirs_detached_and_never_deleted_are_swept(env, monkeypatch):
+    t = submit(env, "Fix it", name="red")
+    checkout = run_dir(env, t)
+    os.makedirs(checkout)
+    os.makedirs(state_root(checkout))
+
+    def trash():
+        roots = [env.deps.settings.work_dir, os.path.dirname(state_root(checkout))]
+        return [n for root in roots for n in os.listdir(root) if n.startswith(".trash-")]
+
+    with pytest.MonkeyPatch.context() as block:
+        block.setattr(worker, "_drop_detached", lambda paths: None)  # the worker dies before the delete
+        assert worker.run_task(t, env.deps).status == "done"
+    assert len(trash()) >= 2
+    worker.upkeep(env.deps)
+    assert trash() == []
