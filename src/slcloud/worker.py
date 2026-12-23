@@ -217,10 +217,10 @@ def _gate(task, deps: Deps, cache, sb, branch: str, who: dict | None = None,
             files._git(cache, ["update-ref", files.artifact_ref(task.id, sha), sha])
         except Exception:  # noqa: BLE001 - publishing the gate must not depend on extra refs
             _log.warning("Unable to retain gate artifact ref for task %s", task.id, exc_info=True)
-    plans = [p for p in names_ if _is_plan(p)]
-    with _writing(deps, task, box) as ours:
-        if ours:
-            filestore.set_gate_sha(deps.engine.store, task.id, sha, plans)
+        plans = [p for p in names_ if _is_plan(p)]
+        with _writing(deps, task, box) as ours:  # still under the cache lock: ref and row agree there
+            if ours:
+                filestore.set_gate_sha(deps.engine.store, task.id, sha, plans)
     deps.engine.add_live_event(task.id, "plan", {"plans": plans})
 
 
@@ -232,6 +232,21 @@ def _check_repo(deps: Deps, task) -> None:
         if repos.has_https_userinfo(task.repo):
             raise Rejected(repos.CREDENTIALS_MSG) from None
         raise Rejected("repo url is not valid: it must be https://... or git@host:path") from None
+
+
+def _set_gate_if_same(store, tid: str, was: str | None, branch: str, sha: str, pushed: bool,
+                      plans: list[str], bundle: str) -> None:
+    """Record a publish, unless the gate row is no longer the one that was pushed."""
+    with store._lock:
+        store._db.execute("BEGIN IMMEDIATE")
+        try:
+            row = filestore.get(store, tid)
+            if row is not None and row["sha"] == was:
+                filestore.set_gate(store, tid, branch, sha, pushed, plans, bundle)
+            store._db.commit()
+        except BaseException:
+            store._db.rollback()
+            raise
 
 
 def publish_pending(deps: Deps) -> bool:
@@ -259,13 +274,17 @@ def publish_pending(deps: Deps) -> bool:
                 filestore.mark_gated(eng.store, tid)
                 eng.add_live_event(tid, "notice", {"text": f"not published: {e}"})
                 continue
-            row = filestore.get(eng.store, tid) or {}
-            branch = "superlite/sessions/" + names.slug(task.name)
             gref, bundle = files.gate_ref(tid), ""
             with cache.try_lock() as held:
                 if not held:  # a run is cloning or handing back in this repo: the next pass publishes
                     continue
                 filestore.require_waiting(eng.store, tid)
+                # Read only now: the run may have resumed and paused again since. While the cache is
+                # ours no attempt can move the gate ref or clear the row.
+                task, row = eng._load(tid), filestore.get(eng.store, tid)
+                if row is None or row["state"] != "pending":  # nobody asked for this gate
+                    continue
+                branch = "superlite/sessions/" + names.slug(task.name)
                 sha = row.get("sha") or cache.fetch_from(
                     os.path.join(st.work_dir, tid), branch, into=gref)
                 pushed = cache.push(gref, branch, expect=_published(cache, tid))
@@ -274,7 +293,7 @@ def publish_pending(deps: Deps) -> bool:
                                    capture_output=True, timeout=60, check=True)
                 if not pushed:
                     bundle = cache.bundle(gref, os.path.join(st.data_dir, "bundles", f"{tid}.gate.bundle"))
-                filestore.set_gate(eng.store, tid, branch, sha, pushed, row.get("plans") or [], bundle)
+                _set_gate_if_same(eng.store, tid, row["sha"], branch, sha, pushed, row["plans"], bundle)
             eng.add_live_event(tid, "published", {"branch": branch, "sha": sha, "pushed": pushed})
             done = True
         except Exception:  # noqa: BLE001 - one bad request must not stop the loop
@@ -623,7 +642,10 @@ def run_task(task, deps: Deps):
                 deps.attempts[task.id] = entry
     try:
         if late:  # claimed as the worker stopped: nothing may start
-            return _fail(task, deps, STOPPED, box=box)
+            got = _fail(task, deps, STOPPED, box=box)
+            if got.status == "failed":  # not in stop_attempts' list, and no finalizer will run
+                _record_metrics(task, deps, got.status, box)
+            return got
         return _run_attempt(task, deps, box)
     except Superseded:
         return _gone(task, deps)
@@ -1256,25 +1278,79 @@ def _remove_git_locks(run_dir: str) -> None:
             _log.warning("could not remove %s", path, exc_info=True)
 
 
-# Exit 0 only when nothing of an agent's is in the checkout: a clean tree and a HEAD that only cloning
-# ever moved. Any doubt (git fails) exits non-zero, and the checkout stays.
-_UNTOUCHED = ('s=$(git status --porcelain) && [ -z "$s" ] && l=$(git log -g --format=%gs HEAD) && '
-              '! printf "%s\\n" "$l" | grep -qvE "^(clone|checkout):"')
+# Exit 0 only when nothing of an agent's is in the checkout: a HEAD that only cloning ever moved, no
+# stash or commit of its own, nothing staged but removals, and every file there (ignored ones too) as
+# in HEAD. Files may be missing, as a clone or checkout cut short leaves them, but then only without a
+# superlite branch: an agent removed them otherwise. Compared through a fresh index, so the checkout's
+# own may be missing. Any doubt (git fails) exits non-zero, and the checkout stays.
+_UNTOUCHED = ('l=$(git log -g --format=%gs HEAD) && ! printf "%s\\n" "$l" | grep -qvE "^(clone|checkout):" && '
+              '! git rev-parse -q --verify refs/stash >/dev/null && '
+              'c=$(git rev-list --branches --not --remotes) && [ -z "$c" ] && '
+              '{ [ ! -e .git/index ] || { a=$(git diff --cached --name-only --diff-filter=d HEAD) && '
+              '[ -z "$a" ]; }; } && '
+              'd=$(mktemp -d) && GIT_INDEX_FILE="$d/index" git read-tree HEAD && '
+              'w=$(GIT_INDEX_FILE="$d/index" git status --porcelain --ignored --untracked-files=all) && '
+              '! printf "%s" "$w" | grep -qv "^ D " && '
+              '{ [ -z "$w" ] || { b=$(git for-each-ref refs/heads/superlite) && [ -z "$b" ]; }; }')
+
+
+def _branch_state(run_dir: str, name: str) -> int:
+    """0 when the checkout has the session branch of `name`, 1 when it has not, else git could not say."""
+    ref = f"refs/heads/superlite/sessions/{names.slug(name)}"
+    return subprocess.run(["git", "-C", run_dir, "rev-parse", "--verify", "-q", ref],
+                          capture_output=True, timeout=60).returncode
 
 
 def _half_made(sb, run_dir: str, name: str) -> bool:
     """True for a checkout cut short before `session create` by a version that left no `cloning`
     marker: no session branch, and nothing done in it. git status runs in the sandbox, since the
     checkout's own git config is the agent's to write."""
-    ref = f"refs/heads/superlite/sessions/{names.slug(name)}"
-    if subprocess.run(["git", "-C", run_dir, "rev-parse", "--verify", "-q", ref],
-                      capture_output=True, timeout=60).returncode != 1:  # there, or git could not say
+    if _branch_state(run_dir, name) != 1:
         return False
     try:
         sb.sh(["sh", "-c", _UNTOUCHED])
     except RuntimeError:
         return False
     return True
+
+
+# The run's name before a rename at hand back, kept from before the database changes until the
+# checkout's branch agrees with it, so that a resume finishes a rename a stop or crash cut in two.
+def _renaming_path(deps: Deps, task_id: str) -> str:
+    return os.path.join(deps.settings.data_dir, "gitstate", task_id, "renaming")
+
+
+def _record_renaming(deps: Deps, task_id: str, old: str) -> None:
+    path = _renaming_path(deps, task_id)
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = f"{path}.{uuid.uuid4().hex}"
+    with open(tmp, "w") as f:
+        f.write(old)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def _drop_renaming(deps: Deps, task_id: str) -> None:
+    try:
+        os.remove(_renaming_path(deps, task_id))
+    except FileNotFoundError:
+        pass
+
+
+def _finish_rename(task, deps: Deps, sb, run_dir: str) -> None:
+    """Rename the kept checkout's session branch when the database got the new name and it did not."""
+    try:
+        with open(_renaming_path(deps, task.id)) as f:
+            old = f.read().strip()
+    except FileNotFoundError:
+        return
+    has = _branch_state(run_dir, task.name)
+    if has not in (0, 1):  # git could not say: keep the record
+        return
+    if has == 1 and old != task.name and _branch_state(run_dir, old) == 0:
+        sb.sh([*deps.cli, "session", "rename", "--slug", names.slug(old), "--to", names.slug(task.name)])
+    _drop_renaming(deps, task.id)
 
 
 # The session branch's tip on origin before the task's first attempt started, kept for every attempt
@@ -1384,6 +1460,7 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
                 and os.path.isdir(os.path.join(run_dir, ".git"))):  # a kept checkout
             _require(deps, task, box)
             _remove_git_locks(run_dir)
+            _finish_rename(task, deps, sb, run_dir)
             half = _half_made(sb, run_dir, task.name)
         kept = not half and getattr(task, "reopens", 0) > 0 and os.path.isdir(os.path.join(run_dir, ".git"))
         resuming = not half and bool((task.session or kept) and task.answer) and os.path.isdir(run_dir)
@@ -1430,6 +1507,7 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
             _require(deps, task, box)  # the old dir may be a newer attempt's checkout
             _mark_cloning(deps, task.id)  # before the old dir goes; a run that cannot write it fails
             shutil.rmtree(run_dir, ignore_errors=True)
+            _drop_renaming(deps, task.id)  # no branch of the old checkout is left to rename
             remove_state(run_dir)
             os.makedirs(os.path.dirname(run_dir), exist_ok=True)
             with cache.lock():
@@ -1622,8 +1700,10 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
 
         def rename(old: str, new: str) -> str:
             _require(deps, task, box)
+            _record_renaming(deps, task.id, old)  # before the database: a resume finishes what is cut short
             new = eng.rename(task.id, new).name  # reserved against other live runs; may differ
             sb.sh([*deps.cli, "session", "rename", "--slug", names.slug(old), "--to", names.slug(new)])
+            _drop_renaming(deps, task.id)
             state["name"] = new
             eng.add_live_event(task.id, "rename", {"from": old, "to": new, "why": "branch taken on origin"})
             return new

@@ -6,6 +6,7 @@ import collections
 import copy
 import logging
 import signal
+import sqlite3
 import threading
 import time
 
@@ -17,31 +18,60 @@ RECOVER_EVERY = 60.0
 # Deadlines of the four stop steps; together they stay within 28 s of the 30 the container gets to stop.
 STOP_WAIT, REMOVE_WAIT, DRAIN_WAIT, NOTIFY_WAIT = 10.5, 10.5, 3.5, 3.0
 _SLICE = 0.05  # how long a wait can go on before it sees a signal
+OUTBOX_MAX = 1000  # notifications that may wait to be sent; beyond that the oldest is dropped
+CLAIM_WAIT = 0.25  # how long one claim waits for each database lock, so a stop is seen in between
+STARTUP_ASK = 1.0  # how long a startup step may take before stop() is asked, and how often after that
 _log = logging.getLogger(__name__)
 
 
 def _say(line: str) -> None:
-    print(line, flush=True)
+    try:
+        print(line, flush=True)
+    except OSError:  # a hung up terminal: the line is lost, the stop goes on
+        pass
 
 
 class _Outbox:
-    """Send notifications from one background thread, in order, so a slow receiver holds up nothing."""
+    """Send notifications from one background thread, in order, so a slow receiver holds up nothing.
+    At most OUTBOX_MAX wait; a newer one then pushes out the oldest."""
 
     def __init__(self, send):
         self._send = send
-        self._queue: collections.deque = collections.deque()  # a task stays in it until it is sent
+        self._queue: collections.deque = collections.deque()  # waiting, oldest first
+        self._sending = False
+        self._dropped = 0  # since the queue was last empty
         self._cv = threading.Condition()
+        self._reporting = threading.Lock()  # held while the dropped total is logged
         self._closed = False
         threading.Thread(target=self._loop, name="notify", daemon=True).start()
 
     def put(self, task) -> None:
         snapshot = copy.deepcopy(task)  # the caller may change its task afterwards
+        first = None
         with self._cv:
             if self._closed:
                 _log.warning("notification for %s not sent: the worker is stopping", snapshot.id)
                 return
+            if len(self._queue) >= OUTBOX_MAX:
+                oldest = self._queue.popleft()
+                if not self._dropped:
+                    first = oldest
+                self._dropped += 1
             self._queue.append(snapshot)
             self._cv.notify_all()
+        if first is not None:
+            _log.warning("notifications are behind: dropping the oldest, starting with %s", first.id)
+
+    def _report(self) -> None:
+        """Once caught up, log how many were dropped, once. close() comes here too, so it cannot
+        return, and let the process exit, while the other thread still has the line to write."""
+        with self._reporting:
+            with self._cv:
+                dropped = 0
+                if not self._queue:
+                    dropped, self._dropped = self._dropped, 0
+            if dropped:
+                _log.warning("dropped %d notifications that could not be sent in time", dropped)
 
     def _loop(self) -> None:
         while True:
@@ -49,24 +79,26 @@ class _Outbox:
                 self._cv.wait_for(lambda: self._queue or self._closed)
                 if not self._queue:
                     return
-                task = self._queue[0]
+                task = self._queue.popleft()
+                self._sending = True
             try:
                 self._send(task)
             except Exception:  # noqa: BLE001 - the next one still goes out
                 _log.warning("notify failed for %s", task.id, exc_info=True)
             with self._cv:
-                if self._queue:  # close() may have given up on it
-                    self._queue.popleft()
+                self._sending = False
                 self._cv.notify_all()
+            self._report()
 
     def close(self, timeout: float) -> None:
         """Wait at most `timeout` for the queue to empty, then give up on the rest."""
         with self._cv:
-            if not self._cv.wait_for(lambda: not self._queue, timeout):
-                _log.warning("%d notifications not sent", len(self._queue))
+            if not self._cv.wait_for(lambda: not self._queue and not self._sending, timeout):
+                _log.warning("%d notifications not sent", len(self._queue) + self._sending)
                 self._queue.clear()
             self._closed = True
             self._cv.notify_all()
+        self._report()
 
 
 def _recover(deps) -> None:
@@ -75,7 +107,8 @@ def _recover(deps) -> None:
 
 
 def _bounded(label: str, fn, seconds: float, give_up=lambda: False) -> dict:
-    """Run `fn` in its own thread and wait at most `seconds`, or until `give_up()`."""
+    """Run `fn` in its own thread and wait at most `seconds`, or until `give_up()`, which the result
+    then records as "gave_up"."""
     out: dict = {}
 
     def call():
@@ -88,7 +121,10 @@ def _bounded(label: str, fn, seconds: float, give_up=lambda: False) -> dict:
     thread = threading.Thread(target=call, daemon=True)
     thread.start()
     end = time.monotonic() + seconds
-    while thread.is_alive() and not give_up():
+    while thread.is_alive():
+        if give_up():
+            out["gave_up"] = True
+            break
         left = end - time.monotonic()
         if left <= 0:
             _log.warning("%s did not finish in %.1f s", label, seconds)
@@ -101,6 +137,23 @@ def _pause(seconds: float, signals: list) -> None:
     end = time.monotonic() + seconds
     while not signals and (left := end - time.monotonic()) > 0:
         time.sleep(min(left, _SLICE))
+
+
+def _stop_asked(stop, signals: list):
+    """When to give up on a startup step: on a signal at once; on stop() only once the step has taken
+    STARTUP_ASK, so a quick start asks it no more often than before."""
+    due = time.monotonic() + STARTUP_ASK
+
+    def give_up() -> bool:
+        nonlocal due
+        if signals:
+            return True
+        if time.monotonic() < due:
+            return False
+        due = time.monotonic() + STARTUP_ASK
+        return bool(stop())
+
+    return give_up
 
 
 def _every(label: str, seconds: float, fn, halt: threading.Event, first: float = 0) -> None:
@@ -152,7 +205,12 @@ def _retry_stranded(deps, stranded: list) -> None:
             stranded.remove(task)
 
 
+def _busy(e: Exception) -> bool:
+    return isinstance(e, sqlite3.OperationalError) and ("locked" in str(e) or "busy" in str(e))
+
+
 def _claim_loop(deps, runs, size: int, poll: float, stop, signals: list, stranded: list) -> None:
+    waiting = False  # the last claim found the database busy, and that was logged
     while not signals and not stop():
         end = time.monotonic() + poll
         free = False
@@ -164,11 +222,19 @@ def _claim_loop(deps, runs, size: int, poll: float, stop, signals: list, strande
         if signals or not free:
             continue
         try:
-            task = deps.engine.claim()
-        except Exception as e:  # noqa: BLE001 - e.g. a busy database; live runs carry on
-            _log.warning("claim failed: %s", e, exc_info=True)
-            _pause(poll, signals)
+            with deps.engine.store.briefly(CLAIM_WAIT):  # a long wait here would hold up a stop
+                task = deps.engine.claim()
+        except Exception as e:  # noqa: BLE001 - live runs carry on
+            if _busy(e):
+                if not waiting:
+                    _log.warning("claim put off: %s", e)
+                waiting = True
+                _pause(max(end - time.monotonic(), _SLICE), signals)
+            else:
+                _log.warning("claim failed: %s", e, exc_info=True)
+                _pause(poll, signals)
             continue
+        waiting = False
         if task is None:
             _pause(end - time.monotonic(), signals)
             continue
@@ -199,8 +265,8 @@ def _shut_down(deps, runs) -> None:
 
 def _serve(deps, size: int, poll: float, stop, signals: list) -> None:
     while True:  # nothing is claimed until the runs of dead workers have been dealt with
-        first = _bounded("recover", lambda: _recover(deps), float("inf"), lambda: bool(signals))
-        if signals:
+        first = _bounded("recover", lambda: _recover(deps), float("inf"), _stop_asked(stop, signals))
+        if signals or "gave_up" in first:
             return
         if "error" not in first:
             break
@@ -228,19 +294,22 @@ def _serve(deps, size: int, poll: float, stop, signals: list) -> None:
 
 
 def serve(deps, poll: float, stop) -> None:
-    """Run queued tasks until `stop()` is true or SIGTERM or SIGINT arrives."""
+    """Run queued tasks until `stop()` is true or SIGTERM, SIGINT or SIGHUP arrives."""
     signals: list = []  # a flag, not an Event: setting an Event from a handler can deadlock its waiter
     old = {}
     try:
         # First of all: as PID 1 in a container, a signal with no handler is simply ignored.
         if threading.current_thread() is threading.main_thread():
-            for sig in (signal.SIGTERM, signal.SIGINT):
+            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                if sig == signal.SIGHUP and signal.getsignal(sig) == signal.SIG_IGN:  # nohup
+                    continue
                 old[sig] = signal.signal(sig, lambda signum, _frame: signals.append(signum))
             deps.signalled = lambda: bool(signals)  # reading the list takes no lock
         probe = getattr(deps.runner, "machine", None)
-        machine = _bounded("reading the machine size", probe, float("inf"),
-                           lambda: bool(signals)).get("value") if probe else None
-        if signals:
+        probed = _bounded("reading the machine size", probe, float("inf"),
+                          _stop_asked(stop, signals)) if probe else {}
+        machine = probed.get("value")
+        if signals or "gave_up" in probed:
             return
         size, reason = capacity.limit(getattr(deps.settings, "max_runs", None), machine)
         deps.worker_id = deps.engine.worker_id = ownership.hold(deps.settings.data_dir)

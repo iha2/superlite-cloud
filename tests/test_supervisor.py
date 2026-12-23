@@ -3,6 +3,7 @@
 The other tasks' modules are faked; SUPERLITE_REAL=1 runs the same tests against the real ones."""
 import os
 import signal
+import sqlite3
 import threading
 import time
 from types import SimpleNamespace
@@ -557,6 +558,117 @@ def test_stop_delivers_the_stopped_notifications(rig):
     assert [s for s in sent if s[1] == "failed"] == [(t, "failed") for t in ids]
 
 
+def test_slow_receiver_drops_the_oldest_waiting_notification(monkeypatch, caplog):
+    monkeypatch.setattr(supervisor, "OUTBOX_MAX", 3, raising=False)
+    started, release, sent = threading.Event(), threading.Event(), []
+
+    def send(task):
+        started.set()
+        release.wait(30)
+        sent.append(task.id)
+
+    box = supervisor._Outbox(send)
+    box.put(SimpleNamespace(id=0))
+    assert started.wait(30)  # in flight, so not one of the waiting ones
+    for i in range(1, 10):
+        box.put(SimpleNamespace(id=i))
+    release.set()
+    box.close(30)
+    assert sent == [0, 7, 8, 9]
+    said, deadline = [], time.monotonic() + 30
+    while len(said) < 2 and time.monotonic() < deadline:
+        said = [r.getMessage() for r in caplog.records if "dropp" in r.getMessage()]
+        time.sleep(0.01)
+    assert len(said) == 2 and "6 notifications" in said[1]  # the start of the burst, then its size
+
+
+def test_close_returns_only_once_the_dropped_total_is_logged(monkeypatch):
+    monkeypatch.setattr(supervisor, "OUTBOX_MAX", 1)
+    started, release, said = threading.Event(), threading.Event(), []
+
+    def warning(message, *args, **kw):
+        if message.startswith("dropped"):
+            time.sleep(0.3)  # the process may exit as soon as close() is back
+        said.append(message % args)
+
+    monkeypatch.setattr(supervisor._log, "warning", warning)
+    box = supervisor._Outbox(lambda task: (started.set(), release.wait(30)))
+    box.put(SimpleNamespace(id=0))
+    assert started.wait(30)
+    box.put(SimpleNamespace(id=1))
+    box.put(SimpleNamespace(id=2))
+    release.set()
+    box.close(30)
+    assert [m for m in said if m.startswith("dropped ")] == [
+        "dropped 1 notifications that could not be sent in time"]
+
+
+@pytest.mark.parametrize("holder", ["another process", "another thread"])
+def test_a_held_write_lock_does_not_hold_up_a_stop(rig, caplog, holder):
+    rig.submit()
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        if holder == "another process":
+            db = sqlite3.connect(rig.engine.store.path)
+            db.execute("BEGIN IMMEDIATE")
+            held.set()
+            release.wait(8)
+            db.close()
+        else:  # e.g. a write that itself waits for the database, under the store's lock
+            with rig.engine.store._lock:
+                held.set()
+                release.wait(8)
+
+    thread = threading.Thread(target=hold, daemon=True)
+    thread.start()
+    assert held.wait(30)
+    started = time.monotonic()
+    rig.finish_when(lambda: time.monotonic() - started > 1.5)  # long enough for several tries
+    try:
+        rig.serve()
+        assert time.monotonic() - started < 4 and rig.ran == []
+    finally:
+        release.set()
+        thread.join(30)
+    busy = [r for r in caplog.records if "claim" in r.getMessage()]
+    assert len(busy) == 1 and not busy[0].exc_info
+
+
+def test_claiming_resumes_after_a_busy_database(rig):
+    tid, = rig.submit()
+    other = sqlite3.connect(rig.engine.store.path, check_same_thread=False)
+    other.execute("BEGIN IMMEDIATE")
+    claim = rig.engine.claim
+
+    def claim_then_let_go():
+        try:
+            return claim()
+        finally:
+            other.rollback()
+
+    rig.engine.claim = claim_then_let_go
+    rig.finish_when(lambda: rig.ran)
+    rig.serve()
+    other.close()
+    assert rig.ran == [rig.row(tid)["name"]]
+    assert rig.engine.store.query("PRAGMA busy_timeout")[0]["timeout"] == 30000
+
+
+@pytest.mark.parametrize("step", ["recovery", "probe"])
+def test_stop_callable_ends_a_hung_startup(rig, monkeypatch, step):
+    monkeypatch.setattr(supervisor, "STARTUP_ASK", 0.05, raising=False)
+    if step == "recovery":
+        rig.fake(recovery, "recover", lambda d: rig.hang.wait(8))
+    else:
+        rig.deps.runner.machine = lambda: rig.hang.wait(8)
+    rig.submit()
+    rig.done.set()
+    started = time.monotonic()
+    rig.serve()
+    assert time.monotonic() - started < 4 and "claim" not in rig.calls
+
+
 def test_run_claimed_again_while_being_failed_is_left_alone(rig):
     rig.deps.worker_id = rig.engine.worker_id = "me"
     rig.submit()
@@ -585,3 +697,33 @@ def test_broken_run_keeps_its_checkout_with_retention_off(rig, signalled, error)
     task = rig.engine.claim()
     assert supervisor._fail_run(rig.deps, task) is True
     assert rig.row(task.id)["error"] == error and rig.row(task.id)["retain_until"]
+
+
+def test_ignored_sighup_stays_ignored(rig):
+    before = signal.signal(signal.SIGHUP, signal.SIG_IGN)  # what nohup leaves
+    try:
+        seen = []
+
+        def run_task(task, deps):
+            seen.append(signal.getsignal(signal.SIGHUP))
+            signal.raise_signal(signal.SIGHUP)
+            rig.ran.append(task.name)
+
+        rig.fake(worker, "run_task", run_task)
+        rig.submit()
+        rig.finish_when(lambda: rig.ran)
+        rig.serve()
+        assert seen == [signal.SIG_IGN] and signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGHUP, before)
+
+
+def test_a_closed_terminal_does_not_cut_the_stop_short(rig, monkeypatch):
+    def gone(*a, **kw):
+        raise OSError(5, "Input/output error")  # what writing to a hung up terminal gives
+
+    monkeypatch.setattr(supervisor, "print", gone, raising=False)
+    rig.submit()
+    rig.finish_when(lambda: rig.ran)
+    rig.serve()
+    assert rig.calls[-2:] == ["stop_attempts", "remove_own"]

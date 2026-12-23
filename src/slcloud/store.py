@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import sqlite3
 import threading
@@ -53,6 +54,23 @@ class Store:
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks'").fetchone())
                 self._db.executescript(SCHEMA)
                 self._db.commit()
+
+    @contextlib.contextmanager
+    def briefly(self, seconds: float):
+        """For a caller that must not be kept waiting: inside the block, wait at most `seconds` for this
+        process's lock and then for the database's write lock, raising sqlite3.OperationalError
+        ("database is locked"). The usual timeout is back before the lock is free for other threads."""
+        if not self._lock.acquire(timeout=seconds):
+            raise sqlite3.OperationalError("database is locked: another thread is using the store")
+        try:
+            usual = self._db.execute("PRAGMA busy_timeout").fetchone()[0]
+            self._db.execute(f"PRAGMA busy_timeout={int(seconds * 1000)}")
+            try:
+                yield
+            finally:
+                self._db.execute(f"PRAGMA busy_timeout={int(usual)}")
+        finally:
+            self._lock.release()
 
     def query(self, sql: str, params: tuple = ()) -> list[dict]:
         with self._lock:

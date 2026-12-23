@@ -1,4 +1,5 @@
 """Housekeeping and publishing run beside the runs; a clone cut short is never reused."""
+import contextlib
 import os
 import shutil
 import subprocess
@@ -8,7 +9,7 @@ import time
 import pytest
 
 from repo_helpers import register_repo, serve_remote
-from slcloud import filestore, previews, repocache, worker
+from slcloud import files, filestore, previews, repocache, worker
 from test_worker import branches, env, git, submit  # noqa: F401 - the fixture and helpers of the worker tests
 from test_worker_files import cache_of, gated, penv  # noqa: F401
 
@@ -441,3 +442,120 @@ def test_first_clone_cut_short_by_a_crash_is_still_a_first_start(env, left):
         os.makedirs(os.path.join(run_dir(env, t.id), ".git"))
     assert env.eng.recover(t.id, None, None) == "queued"
     assert_first_start(env, t, worker.run_task(env.eng.claim(), env.deps))
+
+
+def stopped_in_light_clone(env, state):
+    """A checkout the old worker was killed in between `clone --no-checkout` and the end of `checkout`."""
+    env.deps.settings.retain_hours = 12
+    t = submit(env, "Fix the login redirect", name="red")
+    cache = cache_of(env, t)
+    cache.fetch()
+    d = run_dir(env, t.id)
+    git("clone", "-q", "--shared", "--no-checkout", cache.path, d)
+    if state in ("partial", "during"):
+        with open(os.path.join(d, "a.txt"), "w") as f:
+            f.write("a\n")
+    if state == "during":
+        open(os.path.join(d, ".git", "index.lock"), "w").close()
+    if state == "index":  # written, and a file is missing all the same
+        git("checkout", "-q", "main", cwd=d)
+        os.remove(os.path.join(d, "a.txt"))
+    assert env.eng.recover(t.id, None, None) == "queued"
+    open(os.path.join(d, ".git", "kept"), "w").close()
+    return t, d
+
+
+@pytest.mark.parametrize("state", ["between", "partial", "during", "index"])
+def test_checkout_cut_short_in_the_clone_is_rebuilt(env, state):
+    t, d = stopped_in_light_clone(env, state)
+    r = worker.run_task(env.eng.claim(), env.deps)
+    assert r.status == "done", r.error
+    assert r.result["pushed"] and not os.path.exists(os.path.join(d, ".git", "kept"))
+    assert git_show(env, "superlite/sessions/red", "a.txt") == "a\n"
+
+
+def put(d, name, text):
+    with open(os.path.join(d, name), "w") as f:
+        f.write(text)
+
+
+@pytest.mark.parametrize("work", ["changed", "untracked", "ignored", "staged", "stash", "commit",
+                                  "other branch"])
+def test_partial_checkout_that_holds_work_is_kept(env, work):
+    t, d = stopped_in_light_clone(env, "between")
+    if work in ("staged", "stash", "commit", "other branch"):
+        git("checkout", "-q", "main", cwd=d)
+    if work == "changed":
+        put(d, "a.txt", "mine\n")
+    if work == "untracked":
+        put(d, "wip.txt", "mine\n")
+    if work == "ignored":
+        put(d, os.path.join(".git", "info", "exclude"), "wip.txt\n")
+        put(d, "wip.txt", "mine\n")
+    if work == "staged":
+        put(d, "wip.txt", "mine\n")
+        git("add", "wip.txt", cwd=d)
+        os.remove(os.path.join(d, "wip.txt"))
+    if work == "stash":
+        put(d, "a.txt", "mine\n")
+        git("stash", cwd=d)
+        os.remove(os.path.join(d, "a.txt"))
+    if work == "commit":
+        git("commit", "-q", "--allow-empty", "-m", "work", cwd=d)
+        os.remove(os.path.join(d, "a.txt"))
+    if work == "other branch":  # no trace in the reflog but checkouts
+        git("checkout", "-q", "-b", "superlite/sessions/mine", cwd=d)
+        os.remove(os.path.join(d, "a.txt"))
+    worker.run_task(env.eng.claim(), env.deps)
+    assert os.path.exists(os.path.join(d, ".git", "kept"))
+
+
+def test_files_deleted_on_purpose_stay_deleted(env):
+    t, d = stopped_in_light_clone(env, "between")
+    git("checkout", "-q", "main", cwd=d)
+    git("checkout", "-q", "-b", "superlite/sessions/red", cwd=d)
+    os.remove(os.path.join(d, "a.txt"))
+    r = worker.run_task(env.eng.claim(), env.deps)
+    assert r.status == "done", r.error
+    assert os.path.exists(os.path.join(d, ".git", "kept"))
+    with pytest.raises(subprocess.CalledProcessError):
+        git_show(env, "superlite/sessions/red", "a.txt")
+
+
+@pytest.mark.parametrize("asked_again", [True, False])
+def test_publish_of_a_run_that_paused_again_meanwhile(penv, monkeypatch, asked_again):
+    t = gated(penv, "red")
+    old = filestore.get(penv.store, t.id)["sha"]
+    filestore.request_publish(penv.store, t.id)
+    real, resumed = repocache.RepoCache.try_lock, []
+
+    @contextlib.contextmanager
+    def try_lock(self):
+        if not resumed:  # the run resumes and pauses again just before the publisher has the cache
+            resumed.append(True)
+            penv.eng.respond("w1", t.id, "plan more")
+            r = worker.run_task(penv.eng.claim(), penv.deps)
+            assert r.status == "waiting", r.error
+            if asked_again:
+                filestore.request_publish(penv.store, t.id)
+        with real(self) as held:
+            yield held
+
+    monkeypatch.setattr(repocache.RepoCache, "try_lock", try_lock)
+    assert worker.publish_pending(penv.deps) is asked_again
+    cache, row = cache_of(penv, t), filestore.get(penv.store, t.id)
+    new = sha_of(cache.path, files.gate_ref(t.id))
+    assert new != old and row["sha"] == new
+    if asked_again:
+        assert row["pushed"] is True and sha_of(penv.origin, "superlite/sessions/red") == new
+    else:  # nobody asked for this gate
+        assert row["state"] == "gated" and "superlite/sessions/red" not in branches(penv.origin)
+    filestore.request_publish(penv.store, t.id)  # the next publish still passes its lease
+    worker.publish_pending(penv.deps)
+    assert filestore.get(penv.store, t.id)["pushed"] is True
+    assert sha_of(penv.origin, "superlite/sessions/red") == new
+
+
+def sha_of(repo, ref):
+    return subprocess.run(["git", "-C", repo, "rev-parse", ref], check=True,
+                          capture_output=True, text=True).stdout.strip()

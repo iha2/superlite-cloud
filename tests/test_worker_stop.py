@@ -5,10 +5,10 @@ import time
 
 import pytest
 
-from slcloud import files, filestore, gitops, repocache, sandbox, worker
+from slcloud import files, filestore, gitops, metrics, repocache, sandbox, worker
 from slcloud.drivers import claude
 from slcloud.engine import Engine
-from test_worker import branches, env, submit  # noqa: F401 - the fixture and helpers of the worker tests
+from test_worker import branches, env, git, submit  # noqa: F401 - the fixture and helpers of the worker tests
 
 
 def wait_for(pred, secs=30):
@@ -543,3 +543,81 @@ def test_a_failure_after_a_stop_signal_is_the_stops_to_record(env, monkeypatch, 
     assert worker.stop_attempts(env.deps) == ["red"]
     join(th)
     assert (row(env, t.id)["status"], row(env, t.id)["error"]) == ("failed", worker.STOPPED)
+
+
+def taken_on_origin(env):
+    """Someone else's branch of the run's name, so that its hand back renames."""
+    seed = env.tmp / "seed"
+    (seed / "theirs.txt").write_text("theirs\n")
+    git("add", "-A", cwd=seed)
+    git("commit", "-q", "-m", "theirs", cwd=seed)
+    git("push", "-q", env.origin, "HEAD:refs/heads/superlite/sessions/red", cwd=seed)
+
+
+def assert_handed_back_renamed(env, t, r):
+    assert (r.name, r.result["branch"], r.result["pushed"]) == ("red_2", "superlite/sessions/red-2", True)
+    assert "superlite/sessions/red-2" in branches(env.origin)
+    assert not os.path.exists(os.path.join(env.deps.settings.data_dir, "gitstate", t.id, "renaming"))
+
+
+def test_stop_during_the_branch_rename_is_finished_by_the_nudge(env, runs):
+    taken_on_origin(env)
+    with pytest.MonkeyPatch.context() as block:  # not `monkeypatch`: undoing that drops env's fakes
+        renaming, release, real = threading.Event(), threading.Event(), worker._Sandbox.sh
+
+        def sh(self, command, extra=None):
+            if "rename" in command:
+                renaming.set()
+                assert release.wait(30)
+            return real(self, command, extra)
+
+        block.setattr(worker._Sandbox, "sh", sh)
+        t, th = runs("Fix it", "red")
+        assert renaming.wait(30)
+        worker.stop_attempts(env.deps)
+        release.set()
+        join(th)
+    assert row(env, t.id)["name"] == "red_2"  # the database is ahead of the checkout
+    assert_handed_back_renamed(env, t, nudge_and_run(env, t))
+
+
+class Killed(BaseException):
+    """The worker dies here: nothing of the attempt runs any more."""
+
+
+@pytest.mark.parametrize("at", ["before the database", "before the branch", "before the record goes"])
+def test_crash_during_the_branch_rename_is_recovered(env, at):
+    env.deps.settings.retain_hours = 12
+    taken_on_origin(env)
+    t = submit(env, "Fix it", name="red")
+    with pytest.MonkeyPatch.context() as block:
+        def die(*a, **kw):
+            env.deps.closed.set()  # a dead worker's finalizer writes nothing
+            raise Killed
+
+        real = worker._Sandbox.sh
+        if at == "before the database":
+            block.setattr(Engine, "rename", die)
+        elif at == "before the branch":
+            block.setattr(worker._Sandbox, "sh",
+                          lambda self, c, e=None: die() if "rename" in c else real(self, c, e))
+        else:
+            block.setattr(worker, "_drop_renaming", die, raising=False)
+        with pytest.raises(Killed):
+            worker.run_task(t, env.deps)
+    env.deps.closed.clear()
+    assert env.eng.recover(t.id, None, None) == "queued"
+    r = worker.run_task(env.eng.claim(), env.deps)
+    assert r.status == "done", r.error
+    assert_handed_back_renamed(env, t, r)
+
+
+def test_run_claimed_after_stop_has_one_metrics_row(env):
+    assert worker.stop_attempts(env.deps) == []
+    t = submit(env, "Fix it")
+    recorded, real = [], metrics.record_run
+    with pytest.MonkeyPatch.context() as spy:
+        spy.setattr(metrics, "record_run", lambda store, tid, *a: recorded.append(tid) or real(store, tid, *a))
+        worker.run_task(t, env.deps)
+    assert recorded == [t.id]
+    assert len(env.store.query("SELECT * FROM run_metrics WHERE task=?", (t.id,))) == 1

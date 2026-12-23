@@ -229,3 +229,16 @@ def test_upgrade_adds_columns(tmp_path):
     assert migrate.has_column(st, "tasks", "worker") and migrate.has_column(st, "tasks", "recoveries")
     r = st.query("SELECT worker, recoveries FROM tasks")[0]
     assert r["worker"] is None and r["recoveries"] == 0
+
+
+def test_claim_gives_up_on_a_busy_database_only_when_asked(eng):
+    t = sub(eng)
+    other = sqlite3.connect(eng.store.path, check_same_thread=False)
+    other.execute("BEGIN IMMEDIATE")
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        with eng.store.briefly(0.05):
+            eng.claim()
+    assert eng.store.query("PRAGMA busy_timeout")[0]["timeout"] == 30000
+    threading.Timer(0.3, other.rollback).start()
+    assert eng.claim().id == t.id  # on its own it still waits for the lock
+    other.close()

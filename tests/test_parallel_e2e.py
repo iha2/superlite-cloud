@@ -504,3 +504,22 @@ SCENARIOS["test_ctrl_c_records_every_run_as_stopped"] = ctrl_c_records_every_run
 
 def test_ctrl_c_records_every_run_as_stopped(outcomes, request):
     outcomes[request.node.name].result()
+
+
+def closed_terminal_records_every_run_as_stopped(w):
+    w.__class__ = OwnGroupWorld
+    w.up(SLCLOUD_MAX_RUNS="2")
+    runs = [w.send("red", 1000), w.send("blue", 1000)]
+    until(lambda: all(len(w.work(t)) >= 2 for t in runs), "both working")
+    os.killpg(w.proc.pid, signal.SIGHUP)
+    assert w.proc.wait(28) == 0, w.log.read_text()
+    got = {w.row(t)["name"]: (w.row(t)["status"], w.row(t)["error"]) for t in runs}
+    assert got == {n: ("failed", worker.STOPPED) for n in ("red", "blue")}, w.log.read_text()
+    assert not w.live(*runs)
+
+
+SCENARIOS["test_closed_terminal_records_every_run_as_stopped"] = closed_terminal_records_every_run_as_stopped
+
+
+def test_closed_terminal_records_every_run_as_stopped(outcomes, request):
+    outcomes[request.node.name].result()
