@@ -671,3 +671,30 @@ def test_password_change_closes_other_sessions_streams(tmp_path, monkeypatch):
         assert login(c, "bob").status_code == 200
         assert change(c).status_code == 200
         assert not seen["ws"]() and not seen["run"]()  # the other browser's streams now close
+
+
+def test_audit_row_is_part_of_the_change(env, monkeypatch):
+    """adversary F2: a failed audit write must not leave a changed password and no session to show for it."""
+    c, store, ws, admin, bob = env
+    as_user(env, "bob")
+    rows = lambda: store.query("SELECT workspace, target FROM audit WHERE action='member.password'")
+    real = store._db
+
+    class Boom:
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+        def execute(self, sql, *a):
+            if sql.startswith("INSERT INTO audit"):
+                raise RuntimeError("audit table full")
+            return real.execute(sql, *a)
+
+    monkeypatch.setattr(store, "_db", Boom())
+    with pytest.raises(RuntimeError):
+        change(c)
+    monkeypatch.setattr(store, "_db", real)
+    assert rows() == []
+    assert accounts.verify(PW, store.query("SELECT password FROM members WHERE id=?", (bob,))[0]["password"])
+    assert c.get("/web/api/me").status_code == 200  # nothing changed: still signed in on the same session
+    assert change(c).status_code == 200
+    assert rows() == [{"workspace": ws, "target": bob}]

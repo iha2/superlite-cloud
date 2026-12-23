@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import os
 import secrets
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
@@ -157,7 +158,7 @@ def _finish_sign_in(store: Store, handle: str, m: dict | None, good: bool, now: 
 
 
 def change_password(store: Store, member_id: str, current: str, new: str, sid: str,
-                    now: float) -> tuple[str, str | None]:
+                    now: float, workspace: str | None = None) -> tuple[str, str | None]:
     """Change a signed-in member's password. Returns (outcome, sid).
 
     outcome is "ok" (sid is the caller's new session id), "wrong" (current password wrong, counted),
@@ -168,6 +169,8 @@ def change_password(store: Store, member_id: str, current: str, new: str, sid: s
     deleted (which also ends preview access bound to them and closes their cookie event streams) and one new
     session is made for the caller, so the browser stays signed in but a copy of its old cookie stops working.
     The member's unused invites are deleted too: redeeming one would set a password without the current one.
+    The `member.password` audit row (target the member, never a password) is written in the same
+    transaction, so the change and its record land together or not at all.
     ValueError when `new` is too short, before anything is checked or counted.
     """
     if len(new) < MIN_PW:
@@ -214,6 +217,9 @@ def change_password(store: Store, member_id: str, current: str, new: str, sid: s
             db.execute("INSERT INTO web_sessions(sid_hash, member, expires) VALUES(?,?,?)",
                        (_sha(sid), member_id, now + SESSION_TTL))
             db.execute("DELETE FROM sign_in_misses WHERE handle=?", (handle,))
+            db.execute("INSERT INTO audit(at,actor,workspace,action,target,detail) VALUES(?,?,?,?,?,?)",
+                       (datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        member_id, workspace, "member.password", member_id, ""))
             db.commit()
         except BaseException:
             db.rollback()
