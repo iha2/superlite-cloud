@@ -79,6 +79,16 @@ def session_who(request: Request) -> Principal | None:
     return Principal(workspace=r["workspace"], role=r["role"], member=member, handle=r["handle"])
 
 
+def session_check(store, settings, request: Request, who: Principal) -> Callable[[], bool]:
+    """For a cookie event stream: a check that stays True while the web session it was opened with exists,
+    is unexpired and belongs to `who`. Signing out, a password change or expiry deletes the session, and
+    the stream's alive() then closes it."""
+    sid, _ = request_sid(store, settings, request)
+    if not sid:
+        return lambda: False
+    return lambda: accounts.session_member(store, sid, time.time()) == who.member
+
+
 def need_session(request: Request) -> Principal:
     who = session_who(request)
     if who is None:

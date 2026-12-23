@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import functools
-import time
 from urllib.parse import quote
 
 from fastapi import APIRouter, Request
@@ -10,12 +9,11 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
-from slcloud import accounts, bundles, files, filestore, members, repocache, runs, runviews, stream
-from slcloud.webauth import request_sid
+from slcloud import bundles, files, filestore, members, repocache, runs, runviews, stream
 from slcloud.bundles import make_bundle as _make_bundle
 from slcloud.errors import BadTransition, Forbidden, NotFound, Rejected
 
-from .common import ApiError, deps_of, need_session
+from .common import ApiError, deps_of, need_session, session_check
 
 router = APIRouter()
 _ENDED = ("done", "failed", "cancelled")
@@ -88,13 +86,8 @@ async def run_create(request: Request):
 
 
 def _session_check(request: Request, who):
-    """For a cookie stream: True while the web session it was opened with still exists and is this member's.
-    Signing out, a password change or expiry deletes it, and the stream closes (stream.run_stream)."""
     d = deps_of(request)
-    sid, _ = request_sid(d["store"], d.get("settings"), request)
-    if not sid:
-        return lambda: False
-    return lambda: accounts.session_member(d["store"], sid, time.time()) == who.member
+    return session_check(d["store"], d.get("settings"), request, who)
 
 
 @router.get("/events")
