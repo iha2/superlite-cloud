@@ -3,6 +3,7 @@ import os
 import subprocess
 import tempfile
 
+from slcloud import repocache
 from slcloud.errors import NotFound
 
 _IDENT = {"GIT_AUTHOR_NAME": "superlite", "GIT_AUTHOR_EMAIL": "superlite@localhost",
@@ -53,8 +54,8 @@ def _git(cache, args, env=None, inp=None, check=True):
     e = dict(os.environ, GIT_TERMINAL_PROMPT="0", **_IDENT)
     if env:
         e.update(env)
-    p = subprocess.run(["git", "-C", cache.path, *args], env=e, input=inp,
-                       capture_output=True, text=True, timeout=120)
+    p = repocache.run(["git", "-C", cache.path, *args], env=e, input=inp,
+                      capture_output=True, text=True, timeout=120)
     if check and p.returncode != 0:
         raise RuntimeError(f"git {args[0]} failed: {p.stderr.strip()[:300]}")
     return p

@@ -289,7 +289,9 @@ def _move_caches(data_dir: str, moves: list[tuple[str, str, str]]) -> list[tuple
                     if os.path.isdir(old.path):
                         if not os.path.exists(new.path):
                             os.rename(old.path, new.path)
-                            repocache._git(["-C", new.path, "remote", "set-url", "origin", canon], check=False)
+                            with repocache.late():  # finishes the move, even as the worker stops
+                                repocache._git(["-C", new.path, "remote", "set-url", "origin", canon],
+                                               check=False)
                         else:
                             repocache._git(["-C", new.path, "fetch", "-q", "--no-tags", old.path,
                                             *(f"+refs/{ns}/*:refs/{ns}/*"

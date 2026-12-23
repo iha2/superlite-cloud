@@ -13,7 +13,6 @@ import logging
 import os
 import re
 import shutil
-import subprocess
 import threading
 import time
 import uuid
@@ -190,14 +189,14 @@ def _pub_ref(task_id: str) -> str:
 
 def _published(cache, task_id: str) -> str:
     """The sha an earlier publish pushed for this task (survives the row clear on resume)."""
-    p = subprocess.run(["git", "-C", cache.path, "rev-parse", "--verify", "-q", _pub_ref(task_id)],
+    p = repocache.run(["git", "-C", cache.path, "rev-parse", "--verify", "-q", _pub_ref(task_id)],
                        capture_output=True, text=True, timeout=60)
     return p.stdout.strip() if p.returncode == 0 else ""
 
 
 def _has_run_refs(cache, task_id: str) -> bool:
-    p = subprocess.run(["git", "-C", cache.path, "for-each-ref", "--count=1",
-                        f"refs/runs/{task_id}/"], capture_output=True, text=True, timeout=60)
+    p = repocache.run(["git", "-C", cache.path, "for-each-ref", "--count=1",
+                       f"refs/runs/{task_id}/"], capture_output=True, text=True, timeout=60)
     return p.returncode == 0 and bool(p.stdout.strip())
 
 
@@ -261,7 +260,9 @@ def publish_pending(deps: Deps) -> bool:
     done = False
     for tid in filestore.pending(eng.store):
         try:
+            asked = filestore.get(eng.store, tid)  # the gate first, so a newer one shows as a change
             task = eng._load(tid)
+            judged = (task.status, task.waiting_on, asked and asked["sha"])
             cache = repocache.cache_for(st.data_dir, task.ws, task.repo)
             if task.status != "waiting" or task.waiting_on == "question":
                 # Never push a stale gate or publish a question wait.
@@ -273,14 +274,14 @@ def publish_pending(deps: Deps) -> bool:
                             files.drop_refs(cache, tid)
                             _clear_ended_gate(eng.store, tid)
                 else:
-                    filestore.mark_gated(eng.store, tid)
+                    filestore.mark_gated(eng.store, tid, judged)
                 continue
             try:
                 _check_repo(deps, task)
             except Rejected as e:
                 # Never push a gate to an invalid repo URL; the waiting run fails on resume.
-                filestore.mark_gated(eng.store, tid)
-                eng.add_live_event(tid, "notice", {"text": f"not published: {e}"})
+                if filestore.mark_gated(eng.store, tid, judged):
+                    eng.add_live_event(tid, "notice", {"text": f"not published: {e}"})
                 continue
             gref, bundle = files.gate_ref(tid), ""
             with cache.try_lock() as held:
@@ -297,8 +298,9 @@ def publish_pending(deps: Deps) -> bool:
                     os.path.join(st.work_dir, tid), branch, into=gref)
                 pushed = cache.push(gref, branch, expect=_published(cache, tid))
                 if pushed:
-                    subprocess.run(["git", "-C", cache.path, "update-ref", _pub_ref(tid), sha],
-                                   capture_output=True, timeout=60, check=True)
+                    with repocache.late():  # it was pushed: recorded even as the worker stops
+                        repocache.run(["git", "-C", cache.path, "update-ref", _pub_ref(tid), sha],
+                                      capture_output=True, timeout=60, check=True)
                 if not pushed:
                     bundle = cache.bundle(gref, os.path.join(st.data_dir, "bundles", f"{tid}.gate.bundle"))
                 _set_gate_if_same(eng.store, tid, row["sha"], branch, sha, pushed, row["plans"], bundle)
@@ -471,11 +473,11 @@ def _keep_final(task, deps: Deps, cache, hb, box: dict) -> None:
     """Keep the handed-back commit reachable and record it, so Files, Diff, Bundle and the plan
     documents of a finished run do not depend on the temporary gate row that resuming deletes."""
     try:
-        with cache.lock():
+        with cache.lock(), repocache.late():  # the record of work handed back, even as the worker stops
             if not _current(deps, task, box):  # it can have ended while this waited for the cache
                 return
-            subprocess.run(["git", "-C", cache.path, "update-ref", files.final_ref(task.id), hb.sha],
-                           capture_output=True, timeout=60, check=True)
+            repocache.run(["git", "-C", cache.path, "update-ref", files.final_ref(task.id), hb.sha],
+                          capture_output=True, timeout=60, check=True)
             base = files.artifact_merge_base(cache, task.id, task.base, hb.sha)
             names_ = files.changed(cache, base, hb.sha) if base else None
         if names_ is not None:
@@ -954,6 +956,11 @@ class _PushGuard:
         self._check()
         return self._cache.push(*args, **kwargs)
 
+    def drop_ref(self, ref: str) -> None:
+        # The hand back's last step: a stop arriving after the push must not lose what was pushed.
+        with repocache.late():
+            self._cache.drop_ref(ref)
+
 
 def _handle(deps: Deps, member: str) -> str:
     try:
@@ -1335,8 +1342,8 @@ _UNTOUCHED = ('l=$(git log -g --format=%gs HEAD) && ! printf "%s\\n" "$l" | grep
 def _branch_state(run_dir: str, name: str) -> int:
     """0 when the checkout has the session branch of `name`, 1 when it has not, else git could not say."""
     ref = f"refs/heads/superlite/sessions/{names.slug(name)}"
-    return subprocess.run(["git", "-C", run_dir, "rev-parse", "--verify", "-q", ref],
-                          capture_output=True, timeout=60).returncode
+    return repocache.run(["git", "-C", run_dir, "rev-parse", "--verify", "-q", ref],
+                         capture_output=True, timeout=60).returncode
 
 
 def _half_made(sb, run_dir: str, name: str) -> bool:
@@ -1463,8 +1470,8 @@ def _drop_branch_before(deps: Deps, task_id: str) -> None:
 
 
 def _is_ancestor(repo: str, a: str, b: str) -> bool:
-    return subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", a, b],
-                          capture_output=True, timeout=60).returncode == 0
+    return repocache.run(["git", "-C", repo, "merge-base", "--is-ancestor", a, b],
+                         capture_output=True, timeout=60).returncode == 0
 
 
 def _owns_pushed_branch(cache, run_dir: str, branch: str, before: str | None, base: str) -> bool:
@@ -1611,7 +1618,7 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
                     eng.add_live_event(task.id, "notice",
                                        {"text": "rebuilt from the base; the final commit was gone"})
                 if not pinned and not sha:  # never pin the base to a final commit
-                    base_sha = subprocess.run(
+                    base_sha = repocache.run(
                         ["git", "-C", run_dir, "rev-parse", "--verify", "HEAD^{commit}"],
                         capture_output=True, text=True, timeout=60, check=True).stdout.strip()
                     files._git(cache, ["update-ref", base_ref, base_sha])
@@ -1813,9 +1820,9 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
         def abandon():
             """Over after the hand back: no gate row, no pull request."""
             if hb.pushed:  # still this run's branch: a nudge advances it instead of taking another name
-                with cache.lock():
-                    subprocess.run(["git", "-C", cache.path, "update-ref", _pub_ref(task.id), hb.sha],
-                                   capture_output=True, timeout=60, check=True)
+                with cache.lock(), repocache.late():
+                    repocache.run(["git", "-C", cache.path, "update-ref", _pub_ref(task.id), hb.sha],
+                                  capture_output=True, timeout=60, check=True)
             return _gone(task, deps)
 
         if not _current(deps, task, box):

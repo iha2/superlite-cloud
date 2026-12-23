@@ -10,7 +10,7 @@ import sqlite3
 import threading
 import time
 
-from . import capacity, ownership, pool, recovery, worker
+from . import capacity, ownership, pool, recovery, repocache, worker
 from .errors import BadTransition, NotFound
 
 FAILED = "the worker could not finish this run; nudge it to continue"
@@ -209,7 +209,8 @@ def _busy(e: Exception) -> bool:
     return isinstance(e, sqlite3.OperationalError) and ("locked" in str(e) or "busy" in str(e))
 
 
-def _claim_loop(deps, runs, size: int, poll: float, stop, signals: list, stranded: list) -> None:
+def _claim_loop(deps, runs, size: int, poll: float, stop, signals: list, stranded: list,
+                attempt=_attempt) -> None:
     waiting = False  # the last claim found the database busy, and that was logged
     while not signals and not stop():
         end = time.monotonic() + poll
@@ -246,7 +247,7 @@ def _claim_loop(deps, runs, size: int, poll: float, stop, signals: list, strande
             return
         count = len(runs) + 1  # before run: a short run may be gone right after
         try:
-            runs.run(task, lambda t: _attempt(t, deps, stranded))
+            runs.run(task, lambda t: attempt(t, deps, stranded))
         except Exception as e:  # noqa: BLE001 - e.g. no more threads
             _log.warning("could not start %s: %s", task.name, e, exc_info=True)
             if not _fail_run(deps, task):
@@ -255,12 +256,20 @@ def _claim_loop(deps, runs, size: int, poll: float, stop, signals: list, strande
         _say(f"start {task.name} ({count} of {size})")
 
 
-def _shut_down(deps, runs) -> None:
+def _shut_down(deps, runs, gits) -> None:
     out = _bounded("stopping runs", lambda: worker.stop_attempts(deps), STOP_WAIT)
     names = (", ".join(out["value"]) or "no live runs") if "value" in out else "live runs not confirmed"
     _say(f"stopping: {names}")
+    deps.closed.set()  # also when stopping the runs failed or hung
+    # Host git after the runs are recorded, so that ending one changes no run; beside the next two
+    # steps, so that it adds nothing to the stop's budget.
+    ender = threading.Thread(target=gits.end, daemon=True)
+    ender.start()
     _bounded("removing sandboxes", lambda: recovery.remove_own(deps, 10), REMOVE_WAIT)
     _bounded("waiting for runs", lambda: runs.drain(3), DRAIN_WAIT)
+    ender.join()  # it limits itself to a couple of seconds
+    if not gits.end():  # at once unless one was started late, while the runs drained
+        _log.warning("a git process did not end")
 
 
 def _serve(deps, size: int, poll: float, stop, signals: list) -> None:
@@ -278,19 +287,27 @@ def _serve(deps, size: int, poll: float, stop, signals: list) -> None:
     runs = pool.Pool(size)
     halt = threading.Event()
     stranded: list = []  # runs that broke and could not be marked failed yet
+    gits = repocache.Gits(deps.closed)
+
+    def tracked(fn):
+        def call(*args):
+            with repocache.tracking(gits):
+                return fn(*args)
+
+        return call
 
     def recover_again():
         _retry_stranded(deps, stranded)
         _recover(deps)
 
     try:
-        _every("publish", poll, lambda: worker.publish_pending(deps), halt)
-        _every("upkeep", poll, lambda: worker.upkeep(deps), halt)
-        _every("recover", RECOVER_EVERY, recover_again, halt, first=RECOVER_EVERY)
-        _claim_loop(deps, runs, size, poll, stop, signals, stranded)
+        _every("publish", poll, tracked(lambda: worker.publish_pending(deps)), halt)
+        _every("upkeep", poll, tracked(lambda: worker.upkeep(deps)), halt)
+        _every("recover", RECOVER_EVERY, tracked(recover_again), halt, first=RECOVER_EVERY)
+        _claim_loop(deps, runs, size, poll, stop, signals, stranded, tracked(_attempt))
     finally:
         halt.set()
-        _shut_down(deps, runs)
+        _shut_down(deps, runs, gits)
 
 
 def serve(deps, poll: float, stop) -> None:

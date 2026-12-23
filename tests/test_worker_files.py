@@ -289,3 +289,40 @@ def test_marker_survives_row_not_pushed(penv, monkeypatch):
     r = worker.run_task(penv.eng.claim(), penv.deps)
     assert r.status == "done", r.error
     assert seen["owned"] == {t.name}
+
+
+@pytest.mark.parametrize("why", ["resumed", "bad-repo"])
+def test_a_request_for_a_newer_gate_is_not_marked_gated(penv, monkeypatch, why):
+    """publish_pending judges a request it cannot serve; before it takes it off the list the run pauses
+    at a new gate and a client asks to publish that one."""
+    t = gated(penv)
+    filestore.request_publish(penv.store, t.id)
+    set_status = lambda s, w: penv.store.exec(  # noqa: E731
+        "UPDATE tasks SET status=?, waiting_on=? WHERE id=?", (s, w, t.id))
+    if why == "resumed":
+        set_status("running", None)
+    else:
+        penv.store.exec("UPDATE tasks SET repo='not a repo' WHERE id=?", (t.id,))
+    real, raced = filestore.mark_gated, []
+
+    def mark_gated(*a, **kw):
+        if not raced:
+            raced.append(True)
+            filestore.clear(penv.store, t.id)
+            filestore.set_gate_sha(penv.store, t.id, "f" * 40, [PLAN])
+            set_status("waiting", "plan")
+            assert filestore.request_publish(penv.store, t.id) == "pending"
+        return real(*a, **kw)
+
+    monkeypatch.setattr(filestore, "mark_gated", mark_gated)
+    worker.publish_pending(penv.deps)
+    assert raced and filestore.get(penv.store, t.id)["state"] == "pending"
+    assert not [e for e in penv.eng.events(t.id) if e["kind"] == "notice" and "published" in str(e["data"])]
+
+
+def test_a_stale_request_is_still_marked_gated(penv):
+    t = gated(penv)
+    filestore.request_publish(penv.store, t.id)
+    penv.store.exec("UPDATE tasks SET status='running', waiting_on=NULL WHERE id=?", (t.id,))
+    assert worker.publish_pending(penv.deps) is False
+    assert filestore.get(penv.store, t.id)["state"] == "gated"

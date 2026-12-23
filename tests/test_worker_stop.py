@@ -1,12 +1,14 @@
 """Stopping the worker: record every live run as failed, then kill its agent; start nothing new."""
 import os
+import shutil
+import signal
 import sqlite3
 import threading
 import time
 
 import pytest
 
-from slcloud import files, filestore, gitops, metrics, previews, repocache, sandbox, worker
+from slcloud import files, filestore, gitops, metrics, previews, repocache, sandbox, supervisor, worker
 from slcloud.drivers import claude
 from slcloud.engine import Engine
 from test_worker import branches, env, git, submit  # noqa: F401 - the fixture and helpers of the worker tests
@@ -843,3 +845,107 @@ def test_a_busy_database_does_not_hold_the_start_gate(env, runs, monkeypatch):
         other.rollback()
     agent_running(env, t)
     wait_for(lambda: [r["container"] for r in sandbox_rows(env)] == ["slcloud-test"])  # recorded late
+
+
+FAKE_GIT = """#!/bin/sh
+# Slow for the armed subcommand only: it leaves a child, as git does, and waits.
+if [ -f "{arm}" ]; then
+  case " $* " in
+    *" $(cat "{arm}") "*)
+      for last; do :; done
+      case " $* " in *" clone "*) mkdir -p "$last/.git";; esac
+      sleep 300 &
+      echo "$$ $!" > "{pids}.tmp"
+      mv "{pids}.tmp" "{pids}"
+      wait
+      exit 1;;
+  esac
+fi
+exec "{git}" "$@"
+"""
+
+
+@pytest.fixture
+def slow_git(env):
+    """A git on PATH that hangs, with a child, in the subcommand written to `arm`."""
+    arm, pids = env.tmp / "arm", env.tmp / "pids"
+    fake = env.tmp / "bin" / "git"
+    fake.write_text(FAKE_GIT.format(arm=arm, pids=pids, git=shutil.which("git")))
+    fake.chmod(0o755)
+
+    class Slow:
+        def arm(self, sub):
+            arm.write_text(sub)
+
+        def disarm(self):
+            arm.unlink()
+
+        def hanging(self):
+            return pids.exists()
+
+        def pids(self):
+            return [int(p) for p in pids.read_text().split()]
+
+    yield Slow()
+    if pids.exists():  # only what this test started, and only if the stop left it
+        for pid in [int(p) for p in pids.read_text().split()]:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+def dead(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+def serve_until_git_hangs(env, slow_git):
+    end = time.monotonic() + 60
+
+    def stop():
+        assert time.monotonic() < end, "git never hung"
+        return slow_git.hanging()
+
+    supervisor.serve(env.deps, 0.05, stop)
+
+
+def test_stop_ends_the_host_git_of_a_run(env, slow_git):
+    env.deps.settings.retain_hours = 12
+    slow_git.arm("clone")
+    env.eng.submit("w1", env.remote, "Fix it", "claude", "main", owner=env.chris, name="red")
+    tid = env.store.query("SELECT id FROM tasks")[0]["id"]
+    serve_until_git_hangs(env, slow_git)
+    assert [dead(p) for p in slow_git.pids()] == [True, True]
+    assert (row(env, tid)["status"], row(env, tid)["error"]) == ("failed", worker.STOPPED)
+    assert os.path.exists(worker._cloning_path(env.deps, tid))  # the half clone is known as one
+    slow_git.disarm()
+    env.deps.closed = threading.Event()  # the next worker
+    env.eng.reopen(tid, env.chris, "go on")
+    r = worker.run_task(env.eng.claim(), env.deps)
+    assert r.status == "done", r.error
+
+
+@pytest.mark.parametrize("sub", ["fetch", "push"])
+def test_stop_ends_the_host_git_of_publishing(env, slow_git, sub):
+    env.deps.settings.retain_hours = 12
+    t = submit(env, "plan it", name="red")
+    env.store.exec("UPDATE tasks SET status='waiting', waiting_on='plan' WHERE id=?", (t.id,))
+    cache = cache_of(env, t)
+    cache.fetch()
+    run_dir = os.path.join(env.deps.settings.work_dir, t.id)
+    git("clone", "-q", env.origin, run_dir)
+    git("checkout", "-q", "-b", "superlite/sessions/red", cwd=run_dir)
+    sha = cache.fetch_from(run_dir, "superlite/sessions/red", into=files.gate_ref(t.id))
+    filestore.set_gate_sha(env.store, t.id, sha, [])
+    if sub == "fetch":  # no sha recorded: publishing fetches it from the checkout
+        env.store.exec("UPDATE task_files SET sha=NULL WHERE task_id=?", (t.id,))
+    assert filestore.request_publish(env.store, t.id) == "pending"
+    slow_git.arm(sub)
+    serve_until_git_hangs(env, slow_git)
+    assert [dead(p) for p in slow_git.pids()] == [True, True]
+    got = filestore.get(env.store, t.id)
+    assert (got["state"], got["bundle"]) == ("pending", "")  # left for the next worker, no fallback
