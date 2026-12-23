@@ -825,3 +825,21 @@ def test_https_legacy_sid_is_not_reissued_on_a_stale_change(tmp_path, monkeypatc
                    headers={"Origin": "https://testserver"})
         assert r.status_code == 409
         assert not [h for h in r.headers.get_list("set-cookie") if legacy in h]
+
+
+def test_lockout_landing_during_a_right_try_wins(env, monkeypatch):
+    """adversary audit: a right password whose request was in flight when the 5th wrong try locked the
+    handle gets 429 and changes nothing (the lockout re-check at commit)."""
+    import time as _t
+    c, store, ws, admin, bob = env
+    other = _other_browser(c, "bob")
+    as_user(env, "bob")
+    _during_verify(monkeypatch, lambda: store.exec(
+        "INSERT INTO sign_in_misses(handle, count, until) VALUES('bob', ?, ?) "
+        "ON CONFLICT(handle) DO UPDATE SET count=excluded.count, until=excluded.until",
+        (accounts.MAX_MISSES, _t.time() + accounts.WAIT)))
+    r = change(c)
+    assert r.status_code == 429 and "set-cookie" not in r.headers
+    assert accounts.verify(PW, store.query("SELECT password FROM members WHERE id=?", (bob,))[0]["password"])
+    assert other.get("/web/api/me").status_code == 200  # other sessions untouched
+    assert store.query("SELECT count FROM sign_in_misses WHERE handle='bob'") == [{"count": accounts.MAX_MISSES}]
