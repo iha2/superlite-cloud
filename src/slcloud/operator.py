@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import hashlib
 import os
 from datetime import datetime, timedelta, timezone
 
 from .errors import Conflict, Forbidden, NotFound
+from .store import purged_as
 
 GRACE_DAYS = 30
 _FMT = "%Y-%m-%dT%H:%M:%SZ"
@@ -204,7 +204,7 @@ def _purge_rows(store, w: str, cleaned: set) -> tuple[str | None, bool]:
                 db.rollback()
                 return None, more
             name = ws["name"]
-            anon = "ws_" + hashlib.sha256(w.encode()).hexdigest()[:8]
+            anon = purged_as(w)
             mem = "(SELECT id FROM members WHERE workspace=?)"
             tsk = "(SELECT id FROM tasks WHERE workspace=?)"
             db.execute("UPDATE run_metrics SET workspace=?, started_by=NULL, owner=NULL, repo=NULL WHERE workspace=?",

@@ -285,11 +285,16 @@ def _shut_down(deps, runs, gits) -> None:
 
 
 def _serve(deps, size: int, poll: float, stop, signals: list) -> None:
-    while True:  # nothing is claimed until the runs of dead workers have been dealt with
-        first = _bounded("recover", lambda: _recover(deps), float("inf"), _stop_asked(stop, signals))
+    def recover_first() -> set:
+        _recover(deps)
+        return recovery.gitting(deps)  # still writing where publish and upkeep would
+
+    # Nothing is claimed, published or tidied until dead workers' runs and host git have been dealt with.
+    while True:
+        first = _bounded("recover", recover_first, float("inf"), _stop_asked(stop, signals))
         if signals or "gave_up" in first:
             return
-        if "error" not in first:
+        if "error" not in first and not first["value"]:
             break
         if stop():
             return

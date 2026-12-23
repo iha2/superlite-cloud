@@ -106,6 +106,14 @@ def _gitting(deps, worker) -> bool:
     return busy
 
 
+def gitting(deps) -> set:
+    """The dead workers whose host git may still write, a proven one being ended meanwhile. Found by the
+    git records, not by their runs: a publish or housekeeping leaves no run `running`."""
+    data_dir = deps.settings.data_dir
+    return {w for w in ownership.git_owners(data_dir)
+            if not ownership.alive(data_dir, w) and _gitting(deps, w)}
+
+
 def _sweep(deps, dead) -> set:
     """Remove the sandboxes of dead workers and ended runs; the runs with one that would not go."""
     store = deps.engine.store
@@ -135,8 +143,8 @@ def _sweep(deps, dead) -> set:
 
 def recover(deps: object) -> list:
     """(name, status) of each run moved off a dead worker. A run stays `running` while one of its
-    sandboxes remains, or a launch of its worker may still make one. RuntimeError from the runner
-    passes through."""
+    sandboxes remains, a launch of its worker may still make one, or its worker's host git may still
+    write (gitting). RuntimeError from the runner passes through."""
     store, data_dir = deps.engine.store, deps.settings.data_dir
 
     def dead(worker) -> bool:
@@ -152,11 +160,12 @@ def recover(deps: object) -> list:
         # and may create its container late. Read before listing: once its launch lock is free, the
         # listing holds every sandbox there will be. Removing a running one ends its client.
         # Likewise its host git, which would write into what the next attempt rebuilds.
-        late = {w for w in {r["worker"] for r in orphans} if _launching(deps, w) | _gitting(deps, w)}
+        writing = gitting(deps)
+        late = writing | {w for w in {r["worker"] for r in orphans} if _launching(deps, w)}
         kept = _sweep(deps, dead)
         out += _move_on(deps, [r for r in orphans if r["worker"] not in late and r["id"] not in kept])
         orphans = [r for r in orphans if r["worker"] in late]
-        if not orphans or time.monotonic() >= end:
+        if not (orphans or writing) or time.monotonic() >= end:
             return out
         time.sleep(0.2)
 

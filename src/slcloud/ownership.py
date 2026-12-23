@@ -126,6 +126,15 @@ def _group_lives(pgid: int) -> bool:
     return True
 
 
+def git_owners(data_dir: str) -> set[str]:
+    """The workers, dead or alive, that have a host git record."""
+    try:
+        names = os.listdir(_dir(data_dir))
+    except FileNotFoundError:
+        return set()
+    return {n.split(_GIT)[0] for n in names if _GIT in n and not n.startswith(".")}
+
+
 def gits(data_dir: str, worker: str | None) -> list[tuple[str, int | None]]:
     """(record, process group) of each host git of `worker` that may still run. The group is given only
     when it is proven to be that git: its lock is held and the process with its pid started when it did.

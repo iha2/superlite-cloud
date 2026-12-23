@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from . import names, repos
 from .adapters import get_adapter
 from .errors import BadTransition, Conflict, NotFound
-from .store import Store
+from .store import Store, unpurged
 
 ALLOWED = {
     "queued": {"running", "cancelled"},
@@ -101,9 +101,9 @@ class Engine:
         self.store = store
         self.notify = notify
 
-    def _event(self, task_id: str, status: str) -> None:
-        self.store.exec("INSERT INTO events(task,kind,data,at) VALUES(?,?,?,?)",
-                        (task_id, "status", json.dumps({"to": status}), _now()))
+    def _event(self, task_id: str, status: str, db) -> None:
+        db.execute("INSERT INTO events(task,kind,data,at) VALUES(?,?,?,?)",
+                   (task_id, "status", json.dumps({"to": status}), _now()))
 
     @contextlib.contextmanager
     def _write(self):
@@ -155,22 +155,24 @@ class Engine:
         name = names.check_name(name) if name is not None else names.make_name(prompt)
         tid = "t_" + secrets.token_hex(6)
         now = _now()
-        with self.store._lock:
-            if self.store.query("SELECT 1 FROM workspaces WHERE id=? AND purging IS NOT NULL", (ws,)):
+        # One write transaction: a purge in another process comes wholly before it or finds all of it.
+        with self._write() as db:
+            open_, params = unpurged(ws)
+            if not db.execute(f"SELECT 1 WHERE {open_}", params).fetchone():
                 raise NotFound("workspace not found")
             listed = next((r["url"] for r in self.store.query(
                 "SELECT url FROM repos WHERE workspace=?", (ws,))
                 if repos._key(r["url"]) == repos._key(repo)), None)
             if listed is None:  # not an allow-list: a run's first use of a repo puts it on the list
-                repos.list_repo(self.store, ws, repo, owner)
+                repos.list_repo(self.store, ws, repo, owner, db=db)
             else:
                 repo = repos.canonical(listed)
             name = names.free_name(name, self._live_names_of(ws, repo))
-            self.store.exec(
+            db.execute(
                 "INSERT INTO tasks(id,workspace,repo,prompt,agent,base,status,created,updated,owner,name,orchestrator,started_by)"
                 " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (tid, ws, repo, prompt, agent, base, "queued", now, now, owner, name, orchestrator, owner))
-            self._event(tid, "queued")
+            self._event(tid, "queued", db)
         task = self._load(tid)
         self._fire(task)
         return task

@@ -140,11 +140,12 @@ def _finish_sign_in(store: Store, handle: str, m: dict | None, good: bool, now: 
     if miss:
         store.exec("DELETE FROM sign_in_misses WHERE handle=?", (handle,))
     sid = secrets.token_urlsafe(32)
-    store.exec(
-        "INSERT INTO web_sessions(sid_hash, member, expires) VALUES(?,?,?)",
-        (_sha(sid), m["id"], now + SESSION_TTL),
+    added = store.exec(  # a purge in another process may have taken the member since the check
+        "INSERT INTO web_sessions(sid_hash, member, expires) SELECT ?,?,? "
+        "WHERE EXISTS (SELECT 1 FROM members WHERE id=?)",
+        (_sha(sid), m["id"], now + SESSION_TTL, m["id"]),
     )
-    return sid
+    return sid if added else None
 
 
 def session_member(store: Store, sid: str, now: float) -> str | None:

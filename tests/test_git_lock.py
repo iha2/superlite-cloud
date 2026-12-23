@@ -7,13 +7,14 @@ import stat
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 import types
 from pathlib import Path
 
 import pytest
 
-from slcloud import ownership, recovery
+from slcloud import capacity, ownership, recovery, supervisor, worker
 from slcloud.engine import Engine
 from slcloud.store import Store
 
@@ -103,21 +104,29 @@ def host(tmp_path):
                    "owner,worker) VALUES('t1','w','r','p','claude','main','running','t1','t1','red','m',?)",
                    (worker,))
 
+    def workers():
+        return {n for n in os.listdir(data / "workers") if len(n) == 32} if (data / "workers").exists() else set()
+
     def start(mode="slow"):
+        others = workers()
         h.child = subprocess.Popen([sys.executable, "-c", WORKER, SRC, str(data), str(git), mode],
                                    stdout=subprocess.PIPE, text=True)
         until(lambda: (state / "git.pid").exists())
         h.git = int((state / "git.pid").read_text())
         h.kill.append(h.git)
-        (h.worker,) = [n for n in os.listdir(data / "workers") if len(n) == 32]
+        (h.worker,) = workers() - others
 
-    def crash():
+    def kill_worker():
         os.kill(h.child.pid, signal.SIGKILL)
         h.child.wait(timeout=30)
         h.child.stdout.close()
+
+    def crash():
+        kill_worker()
         orphan(h.worker)
 
     h.orphan, h.start, h.crash, h.child = orphan, start, crash, None
+    h.kill_worker = kill_worker
     h.records = lambda: [n for n in os.listdir(data / "workers") if ".git-" in n]
     h.status = lambda: store.query("SELECT status FROM tasks")[0]["status"]
     yield h
@@ -178,3 +187,90 @@ def test_an_unproven_git_is_never_signalled_only_waited_for(host, monkeypatch, c
         held.close()
         other.kill()
         other.wait(timeout=30)
+
+
+class NextWorker:
+    """The next worker, its real loop in a thread. `seen` holds, per claim, publish and upkeep, whether
+    the old git was still writing then."""
+
+    def __init__(self, host, monkeypatch):
+        self.host, self.seen, self.stopped = host, [], threading.Event()
+        monkeypatch.setattr(capacity, "limit", lambda n, m: (1, "test"))
+        monkeypatch.setattr(recovery, "remove_own", lambda deps, t: True)
+        monkeypatch.setattr(worker, "publish_pending", lambda deps: self.note("publish"))
+        monkeypatch.setattr(worker, "upkeep", lambda deps: self.note("upkeep"))
+        engine = Engine(host.store)
+        monkeypatch.setattr(engine, "claim", lambda: self.note("claim"))
+        runner = types.SimpleNamespace(machine=lambda: None, labelled=lambda: [], remove=lambda name: True)
+        deps = worker.Deps(engine, None, runner,
+                           types.SimpleNamespace(data_dir=host.data, max_runs=1, retain_hours=12))
+        self.thread = threading.Thread(target=supervisor.serve, args=(deps, 0.05, self.stopped.is_set),
+                                       daemon=True)
+
+    def writing(self):
+        path = self.host.state / "writes"
+        before = path.stat().st_size if path.exists() else 0
+        time.sleep(0.2)
+        return (path.stat().st_size if path.exists() else 0) != before
+
+    def note(self, what):
+        self.seen.append((what, self.writing()))
+
+    def steps(self):
+        return {what for what, _ in self.seen}
+
+    def stop(self):
+        self.stopped.set()
+        self.thread.join(20)
+        assert not self.thread.is_alive()
+
+
+def test_the_next_worker_ends_a_git_no_running_run_shows(host, monkeypatch):
+    host.start()  # publishing: no run is `running`
+    host.kill_worker()
+    assert running(host.git)
+    following = NextWorker(host, monkeypatch)
+    following.thread.start()
+    until(lambda: following.steps() == {"claim", "publish", "upkeep"})
+    following.stop()
+    assert not any(still for _, still in following.seen), following.seen
+    until(lambda: not running(host.git), 2)
+
+
+def test_a_worker_that_dies_later_has_its_git_ended_too(host, monkeypatch):
+    monkeypatch.setattr(supervisor, "RECOVER_EVERY", 0.2)
+    following = NextWorker(host, monkeypatch)
+    following.thread.start()
+    until(lambda: "claim" in following.steps())
+    host.start()
+    assert running(host.git)  # its worker lives
+    host.kill_worker()
+    until(lambda: not running(host.git), 10)
+    following.stop()
+
+
+def test_nothing_starts_while_an_unproven_git_holds_and_a_stop_ends_the_wait(host, monkeypatch):
+    workers = Path(host.data) / "workers"
+    workers.mkdir()
+    (workers / "dead.git-1").write_text("")
+    held = open(workers / "dead.git-1")
+    fcntl.flock(held, fcntl.LOCK_EX)
+    monkeypatch.setattr(recovery, "_LAUNCH_WAIT", 0.3)
+    try:
+        following = NextWorker(host, monkeypatch)
+        following.thread.start()
+        time.sleep(1.5)
+        assert following.seen == [] and (workers / "dead.git-1").exists()  # nor swept by `hold`
+        started = time.monotonic()
+        following.stop()
+        assert time.monotonic() - started < 2 and following.seen == []
+
+        following = NextWorker(host, monkeypatch)
+        following.thread.start()
+        time.sleep(0.5)
+        assert following.seen == []
+        fcntl.flock(held, fcntl.LOCK_UN)
+        until(lambda: following.steps() == {"claim", "publish", "upkeep"}, 10)
+        following.stop()
+    finally:
+        held.close()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import os
 import sqlite3
 import threading
@@ -36,6 +37,21 @@ def _version() -> str:
             return version("slcloud")
         except Exception:
             return "0.0.0"
+
+
+def purged_as(workspace: str) -> str:
+    """The name a purge records a workspace under in the audit, which outlives its row and is not its id."""
+    return "ws_" + hashlib.sha256(workspace.encode()).hexdigest()[:8]
+
+
+def unpurged(workspace: str) -> tuple[str, tuple]:
+    """(SQL condition, its parameters): false once a purge of `workspace` has begun, in any process. Put it
+    in the statement or transaction that adds a row, so no purge comes between. A workspace with no row
+    passes unless a purge of it is on record."""
+    return ("NOT EXISTS (SELECT 1 FROM workspaces WHERE id=? AND purging IS NOT NULL) AND "
+            "(EXISTS (SELECT 1 FROM workspaces WHERE id=?) OR NOT EXISTS "
+            "(SELECT 1 FROM audit WHERE action='workspace.purge' AND workspace=?))",
+            (workspace, workspace, purged_as(workspace)))
 
 
 class Store:
