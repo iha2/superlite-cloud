@@ -186,7 +186,9 @@ def change_password(store: Store, member_id: str, current: str, new: str, sid: s
     if _misses(store, handle, now)[1]:
         return "wait", None  # no scrypt while waiting: the answer must not depend on the password
     ok = verify(current, m["password"])
-    hashed = hash_password(new) if ok else None  # slow scrypt, unlocked, only when it will be used
+    # Hash on every try, right or wrong: work done only for a right password would let the timing of an
+    # uncounted answer (a "wait" from a request in flight at the lockout, or "stale") reveal the guess.
+    hashed = hash_password(new)
     with store._lock:  # the slow work above ran unlocked; the checks and the change are one transaction
         db = store._db
         try:
@@ -215,9 +217,6 @@ def change_password(store: Store, member_id: str, current: str, new: str, sid: s
                     (handle, count, now + WAIT if count >= MAX_MISSES else 0.0))
                 db.commit()
                 return "wrong", None
-            if hashed is None:
-                db.rollback()
-                return "stale", None
             sid = secrets.token_urlsafe(32)
             db.execute("UPDATE members SET password=? WHERE id=?", (hashed, member_id))
             db.execute("DELETE FROM web_sessions WHERE member=?", (member_id,))

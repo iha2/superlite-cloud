@@ -767,3 +767,18 @@ def test_fresh_signin_during_change_keeps_its_cookie(env, monkeypatch):
     r = change(c)
     assert r.status_code == 409 and "set-cookie" not in r.headers
     assert accounts.session_member(store, fresh["sid"], __import__("time").time()) == admin
+
+
+def test_change_password_work_does_not_depend_on_the_guess(env, monkeypatch):
+    """adversary F1: a right and a wrong current password do the same scrypt work, so the timing of an
+    uncounted answer (429 in flight, 409) cannot tell a right guess from a wrong one."""
+    c, store, ws, admin, bob = env
+    as_user(env, "bob")
+    calls = []
+    real_verify, real_hash = accounts.verify, accounts.hash_password
+    monkeypatch.setattr(accounts, "verify", lambda pw, stored: (calls.append("verify"), real_verify(pw, stored))[1])
+    monkeypatch.setattr(accounts, "hash_password", lambda pw: (calls.append("hash"), real_hash(pw))[1])
+    assert change(c, current="not my password!").status_code == 403
+    wrong, calls[:] = list(calls), []
+    assert change(c).status_code == 200
+    assert wrong == calls == ["verify", "hash"]
