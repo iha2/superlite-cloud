@@ -55,6 +55,7 @@ The CLI also needs to find its daemon. The worker passes five client settings th
 
 ## Good to know
 
+- Sandboxes start with `--init`, so Podman needs its init helper (`catatonit`) on the host.
 - The sandbox image is still `slcloud-worker:0.1.0`, set by `SLCLOUD_WORKER_IMAGE`.
 - `SLCLOUD_DOCKER_BIN` is read by the sandbox code from the worker's environment. Compose supplies it through `env_file: .env`.
 

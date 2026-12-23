@@ -20,6 +20,7 @@ class Spy(ProcessRunner):
     """Records each job; `on_agent` runs when the agent (claude) job starts."""
 
     def __init__(self):
+        super().__init__()
         self.jobs, self.on_agent, self.seen = [], None, {}
 
     def start(self, job, **kw):

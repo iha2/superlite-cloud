@@ -202,3 +202,17 @@ def test_push_owned_branch_with_expected_tip(cache, tmp_path, origin):
     assert tip and cache.tip("nope") == ""
     assert cache.push("refs/runs/t_1", "feature", "0" * 40) is False
     assert cache.push("refs/runs/t_1", "feature", tip) is True
+
+
+def test_only_a_workers_thread_is_refused_git_once_it_stops():
+    closed = threading.Event()
+    gits = repocache.Gits(closed)
+    with repocache.tracking(gits):
+        assert repocache._git(["--version"]).stdout.startswith("git version")
+        closed.set()
+        assert gits.end()
+        with pytest.raises(repocache.GitStopped):
+            repocache._git(["--version"])
+        with repocache.late():  # what the stop itself needs
+            assert repocache._git(["--version"]).returncode == 0
+    assert repocache._git(["--version"]).returncode == 0  # the server, or anyone else

@@ -14,7 +14,7 @@ from . import learning, members, runs, runviews, stream
 from .config import Settings
 from .files_api import make_files_router
 from .errors import BadTransition, Forbidden, HandleTaken, NotFound, Rejected
-from .store import Store
+from .store import Store, unpurged
 from .stream import make_router
 
 
@@ -230,10 +230,10 @@ def create_app(settings: Settings, store: Store, engine, whoami) -> FastAPI:
         if not secret:
             raise Rejected("missing field: secret")
         hid = "wh_" + secrets.token_hex(6)
-        store.exec(
-            "INSERT INTO webhooks(id,workspace,url,secret) VALUES(?,?,?,?)",
-            (hid, p.workspace, url, secret),
-        )
+        open_, params = unpurged(p.workspace)
+        if not store.exec(f"INSERT INTO webhooks(id,workspace,url,secret) SELECT ?,?,?,? WHERE {open_}",
+                          (hid, p.workspace, url, secret, *params)):
+            raise NotFound("workspace not found")
         return {"id": hid, "url": url}
 
     # last: the specific /api/runs/{ref}/... routes above and in the routers match first

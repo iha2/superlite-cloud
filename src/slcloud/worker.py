@@ -3,6 +3,8 @@ and hands the branch back through the shared repo cache."""
 
 from __future__ import annotations
 
+import contextlib
+import copy
 import dataclasses
 import errno
 import fcntl
@@ -11,7 +13,6 @@ import logging
 import os
 import re
 import shutil
-import subprocess
 import threading
 import time
 import uuid
@@ -21,14 +22,15 @@ from typing import Any, Callable
 
 from urllib.parse import urlsplit
 
-from slcloud import files, filestore, gitops, names, previews, repocache, repos
+from slcloud import files, filestore, gitops, names, previews, recovery, repocache, repos
 from slcloud import rebuild as rebuild_mod
 from slcloud import reopen
 from slcloud.adapters import PLAN_MARKER, get_adapter, is_question, redact
 from slcloud.capture import Capture
 from slcloud.drivers import get_driver
 from slcloud.drivers.base import usage_of
-from slcloud.errors import Rejected
+from slcloud.engine import CONTINUE, Superseded, owns
+from slcloud.errors import BadTransition, Rejected
 from slcloud.sandbox import Job, Mount, remove_state, state_root
 from slcloud.vault import mask
 
@@ -36,6 +38,15 @@ PLAN_MARK = PLAN_MARKER
 _log = logging.getLogger(__name__)
 _TERMINAL = ("done", "failed", "cancelled")
 _RUN_DIR = re.compile(r"t_[0-9a-f]{12}")
+STOPPED = "the worker was stopped; nudge this run to continue"
+_KILL_WAIT = 10.0  # seconds stop_attempts waits, in total, for the agents to die
+_SIGNAL_SETTLE = 0.2  # seconds a failure waits for the handler of a signal that may have caused it
+_CLOSE_WAIT = 30.0  # seconds a failure waits, after that signal, for the gate to close
+_LEFTOVER_WAIT = 60.0  # seconds an attempt tries to remove an earlier attempt's sandboxes
+_LEFTOVER_PAUSE = 0.5  # the first pause between those tries; it doubles each time
+_LEFTOVER = ("this run's previous sandbox could not be removed, so nothing was started; "
+             "nudge it to try again")
+_PREFIX = "superlite/sessions/"
 
 
 def _safe_remove(work_dir: str, tid) -> None:
@@ -75,13 +86,7 @@ def _remove_if(deps, tid, check_sql: str, params: tuple, update_sql: str | None 
                 return False
             if update_sql:
                 db.execute(update_sql, (tid,))
-            tag = f"{_TRASH}{tid}-{uuid.uuid4().hex[:8]}"
-            run_dir = os.path.join(work_dir, tid)
-            for src, dst in ((run_dir, os.path.join(work_dir, tag)),
-                             (state_root(run_dir), os.path.join(os.path.dirname(state_root(run_dir)), tag))):
-                if os.path.lexists(src):
-                    os.rename(src, dst)
-                    moved.append(dst)
+            _detach(work_dir, tid, moved)
             db.commit()
         except BaseException:
             db.rollback()
@@ -93,6 +98,19 @@ def _remove_if(deps, tid, check_sql: str, params: tuple, update_sql: str | None 
             raise
     _drop_detached(moved)
     return True
+
+
+def _detach(work_dir: str, tid: str, moved: list[str]) -> None:
+    """Rename a run's dir and agent state aside, adding the new paths to `moved`; the sweep removes
+    any that are never deleted (_stale_trash). Only inside the write transaction that has just checked
+    the run may lose them."""
+    tag = f"{_TRASH}{tid}-{uuid.uuid4().hex[:8]}"
+    run_dir = os.path.join(work_dir, tid)
+    for src, dst in ((run_dir, os.path.join(work_dir, tag)),
+                     (state_root(run_dir), os.path.join(os.path.dirname(state_root(run_dir)), tag))):
+        if os.path.lexists(src):
+            os.rename(src, dst)
+            moved.append(dst)
 
 
 def _stale_trash(deps) -> list[str]:
@@ -154,6 +172,12 @@ class Deps:
     last_sandbox_sweep: float | None = None
     cli: list[str] = field(default_factory=lambda: [
         "bash", "/opt/superlite/skills/swarm/scripts/superlite-cli"])
+    worker_id: str = ""
+    # The start gate: every sandbox launch holds `gate` and is refused once `closed` is set.
+    gate: Any = field(default_factory=threading.Lock)
+    closed: threading.Event = field(default_factory=threading.Event)
+    attempts: dict = field(default_factory=dict)  # task id -> (task, box) of every live run_task
+    signalled: Callable[[], bool] | None = None  # set by serve: has a stop signal arrived?
 
 
 def answer_for(answer: str, edited: list[str]) -> str:
@@ -173,21 +197,102 @@ def _pub_ref(task_id: str) -> str:
 
 def _published(cache, task_id: str) -> str:
     """The sha an earlier publish pushed for this task (survives the row clear on resume)."""
-    p = subprocess.run(["git", "-C", cache.path, "rev-parse", "--verify", "-q", _pub_ref(task_id)],
+    p = repocache.run(["git", "-C", cache.path, "rev-parse", "--verify", "-q", _pub_ref(task_id)],
                        capture_output=True, text=True, timeout=60)
     return p.stdout.strip() if p.returncode == 0 else ""
 
 
+# Every sha an attempt or a publish was about to push to the run's branch, written before the push: a
+# stop can end git after origin took it, and origin standing there is then still this run's work.
+def _pushed_path(deps, task_id: str) -> str:
+    return os.path.join(deps.settings.data_dir, "gitstate", task_id, "pushed")
+
+
+def _pushed(deps, task_id: str, branch: str) -> list[str]:
+    """The shas recorded for `branch`, the latest last."""
+    try:
+        with open(_pushed_path(deps, task_id)) as f:
+            rows = [line.split() for line in f]
+    except FileNotFoundError:
+        return []
+    return [r[0] for r in rows if len(r) == 2 and r[1] == branch]
+
+
+def _nothing_new(cache, task_id: str, commit: str) -> bool:
+    """True when `commit` holds nothing of the run's: it is the run's pinned base or behind it."""
+    base = files.artifact_base_ref(task_id)
+    return files._has(cache, base) and _is_ancestor(cache.path, commit, base)
+
+
+def _record_push(deps, cache, task_id: str, ref: str, branch: str) -> None:
+    """Record what `ref` holds as about to go to `branch`, if only this run can have put it there: not
+    its base, and nothing a branch of origin already holds, where another run's branch may stand too.
+    The caller holds the cache lock, as every writer of this record does."""
+    sha = files._git(cache, ["rev-parse", "--verify", ref]).stdout.strip()
+    if (_nothing_new(cache, task_id, sha)
+            or not files._git(cache, ["rev-list", "-n1", sha, "--not", "--branches"]).stdout.strip()):
+        return
+    try:
+        with open(_pushed_path(deps, task_id)) as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        lines = []
+    line = f"{sha} {branch}"
+    _replace_file(_pushed_path(deps, task_id), "".join(f"{x}\n" for x in [*(x for x in lines if x != line), line]))
+
+
+def _drop_pushed(deps, task_id: str) -> None:
+    try:
+        os.remove(_pushed_path(deps, task_id))
+    except OSError:
+        pass
+
+
+def _push_over_own(deps, cache, task_id: str, ref: str, branch: str) -> bool:
+    """After a refused publish: push again, leased on origin's tip, only if origin stands exactly at a
+    sha this run recorded before pushing it (accepted, then cut before it was marked published)."""
+    try:
+        cache.fetch()
+    except RuntimeError:  # origin unreachable: the bundle
+        return False
+    tip = cache.tip(branch)
+    return (bool(tip) and tip in _pushed(deps, task_id, branch) and not _nothing_new(cache, task_id, tip)
+            and cache.push(ref, branch, expect=tip))
+
+
+def _anothers_branch(cache, task, ref: str, branch: str) -> bool:
+    """With nothing of the run's to push, a branch already on origin that it neither published nor handed
+    back is someone else's: git would call that push up to date, lease or not, and publishing would take
+    the branch."""
+    if not _nothing_new(cache, task.id, ref):
+        return False
+    try:
+        cache.fetch()
+    except RuntimeError:  # origin unreachable: the push fails by itself
+        return False
+    tip = cache.tip(branch)
+    if not tip or tip == _published(cache, task.id):
+        return False
+    # A hand back records its push in the run's result only; a reopen leaves that there.
+    last = task.result if isinstance(task.result, dict) else {}
+    return not (last.get("pushed") and last.get("branch") == branch and last.get("sha") == tip)
+
+
 def _has_run_refs(cache, task_id: str) -> bool:
-    p = subprocess.run(["git", "-C", cache.path, "for-each-ref", "--count=1",
-                        f"refs/runs/{task_id}/"], capture_output=True, text=True, timeout=60)
+    p = repocache.run(["git", "-C", cache.path, "for-each-ref", "--count=1",
+                       f"refs/runs/{task_id}/"], capture_output=True, text=True, timeout=60)
     return p.returncode == 0 and bool(p.stdout.strip())
 
 
-def _gate(task, deps: Deps, cache, sb, branch: str, who: dict | None = None) -> None:
+def _gate(task, deps: Deps, cache, sb, branch: str, who: dict | None = None,
+          box: dict | None = None) -> None:
     """Commit the checkout, copy it into the cache as the gate ref and record the plans."""
+    box = box if box is not None else {}
+    _require(deps, task, box)
     sb.sh(["sh", "-c", _COMMIT], {**(who or _GIT_ENV), "SL_MSG": "superlite: plan gate"})
     with cache.lock():
+        _require(deps, task, box)
+        cache.drop_ref(f"refs/runs/{task.id}")  # left by a hand back cut before its cleanup
         sha = cache.fetch_from(sb.run_dir, branch, into=files.gate_ref(task.id))
         base = files.artifact_merge_base(cache, task.id, task.base, sha)
         names_ = files.changed(cache, base, sha) if base else []
@@ -196,8 +301,10 @@ def _gate(task, deps: Deps, cache, sb, branch: str, who: dict | None = None) -> 
             files._git(cache, ["update-ref", files.artifact_ref(task.id, sha), sha])
         except Exception:  # noqa: BLE001 - publishing the gate must not depend on extra refs
             _log.warning("Unable to retain gate artifact ref for task %s", task.id, exc_info=True)
-    plans = [p for p in names_ if _is_plan(p)]
-    filestore.set_gate_sha(deps.engine.store, task.id, sha, plans)
+        plans = [p for p in names_ if _is_plan(p)]
+        with _writing(deps, task, box) as ours:  # still under the cache lock: ref and row agree there
+            if ours:
+                filestore.set_gate_sha(deps.engine.store, task.id, sha, plans)
     deps.engine.add_live_event(task.id, "plan", {"plans": plans})
 
 
@@ -211,44 +318,89 @@ def _check_repo(deps: Deps, task) -> None:
         raise Rejected("repo url is not valid: it must be https://... or git@host:path") from None
 
 
+def _set_gate_if_same(store, tid: str, was: str | None, branch: str, sha: str, pushed: bool,
+                      plans: list[str], bundle: str) -> None:
+    """Record a publish, unless the gate row is no longer the one that was pushed."""
+    with store._lock:
+        store._db.execute("BEGIN IMMEDIATE")
+        try:
+            row = filestore.get(store, tid)
+            if row is not None and row["sha"] == was:
+                filestore.set_gate(store, tid, branch, sha, pushed, plans, bundle)
+            store._db.commit()
+        except BaseException:
+            store._db.rollback()
+            raise
+
+
+def _clear_ended_gate(store, tid: str) -> None:
+    """Delete the run's gate row, only while the run is still ended."""
+    store.exec("DELETE FROM task_files WHERE task_id=? AND EXISTS(SELECT 1 FROM tasks WHERE id=? "
+               f"AND status IN {_TERMINAL!r})", (tid, tid))
+
+
 def publish_pending(deps: Deps) -> bool:
     """Serve publish requests: push each gate to origin, else keep a bundle."""
     eng, st = deps.engine, deps.settings
     done = False
     for tid in filestore.pending(eng.store):
         try:
+            asked = filestore.get(eng.store, tid)  # the gate first, so a newer one shows as a change
             task = eng._load(tid)
+            judged = (task.status, task.waiting_on, asked and asked["sha"])
             cache = repocache.cache_for(st.data_dir, task.ws, task.repo)
             if task.status != "waiting" or task.waiting_on == "question":
                 # Never push a stale gate or publish a question wait.
                 if task.status in _TERMINAL:
-                    with cache.lock():
-                        files.drop_refs(cache, tid)
-                        filestore.clear(eng.store, tid)
+                    with cache.try_lock() as held:
+                        # A busy cache leaves the request for the next pass. Read again: the run may
+                        # have been nudged and paused since, and then these are its new gate's.
+                        status = eng._load(tid).status if held else None
+                        if status in _TERMINAL:
+                            row = filestore.get(eng.store, tid)
+                            if status != "cancelled" and row and row["edits"]:
+                                # No attempt has applied them, and a nudge still will: only the request
+                                # goes. The nudge, a delete or a purge removes them.
+                                filestore.mark_gated(eng.store, tid, judged)
+                            else:
+                                files.drop_refs(cache, tid)
+                                _clear_ended_gate(eng.store, tid)
                 else:
-                    filestore.mark_gated(eng.store, tid)
+                    filestore.mark_gated(eng.store, tid, judged)
                 continue
             try:
                 _check_repo(deps, task)
             except Rejected as e:
                 # Never push a gate to an invalid repo URL; the waiting run fails on resume.
-                filestore.mark_gated(eng.store, tid)
-                eng.add_live_event(tid, "notice", {"text": f"not published: {e}"})
+                if filestore.mark_gated(eng.store, tid, judged):
+                    eng.add_live_event(tid, "notice", {"text": f"not published: {e}"})
                 continue
-            row = filestore.get(eng.store, tid) or {}
-            branch = "superlite/sessions/" + names.slug(task.name)
             gref, bundle = files.gate_ref(tid), ""
-            with cache.lock():
+            with cache.try_lock() as held:
+                if not held:  # a run is cloning or handing back in this repo: the next pass publishes
+                    continue
                 filestore.require_waiting(eng.store, tid)
-                sha = row.get("sha") or cache.fetch_from(
-                    os.path.join(st.work_dir, tid), branch, into=gref)
-                pushed = cache.push(gref, branch, expect=_published(cache, tid))
+                # Read only now: the run may have resumed and paused again since. While the cache is
+                # ours no attempt can move the gate ref or clear the row.
+                task, row = eng._load(tid), filestore.get(eng.store, tid)
+                if row is None or row["state"] != "pending":  # nobody asked for this gate
+                    continue
+                branch = _PREFIX + names.slug(task.name)
+                sha = row.get("sha")
+                if not sha:
+                    cache.drop_ref(f"refs/runs/{tid}")  # as in _gate
+                    sha = cache.fetch_from(os.path.join(st.work_dir, tid), branch, into=gref)
+                _record_push(deps, cache, tid, gref, branch)
+                pushed = (not _anothers_branch(cache, task, gref, branch)
+                          and (cache.push(gref, branch, expect=_published(cache, tid))
+                               or _push_over_own(deps, cache, tid, gref, branch)))
                 if pushed:
-                    subprocess.run(["git", "-C", cache.path, "update-ref", _pub_ref(tid), sha],
-                                   capture_output=True, timeout=60, check=True)
+                    with repocache.late():  # it was pushed: recorded even as the worker stops
+                        repocache.run(["git", "-C", cache.path, "update-ref", _pub_ref(tid), sha],
+                                      capture_output=True, timeout=60, check=True)
                 if not pushed:
                     bundle = cache.bundle(gref, os.path.join(st.data_dir, "bundles", f"{tid}.gate.bundle"))
-                filestore.set_gate(eng.store, tid, branch, sha, pushed, row.get("plans") or [], bundle)
+                _set_gate_if_same(eng.store, tid, row["sha"], branch, sha, pushed, row["plans"], bundle)
             eng.add_live_event(tid, "published", {"branch": branch, "sha": sha, "pushed": pushed})
             done = True
         except Exception:  # noqa: BLE001 - one bad request must not stop the loop
@@ -268,11 +420,80 @@ def _gone(task, deps: Deps):
     return deps.engine._load(task.id)
 
 
+def _current(deps: Deps, task, box: dict) -> bool:
+    """True while this attempt may still write and hand off: its run is running, claimed by this
+    worker, in its reopen generation. Once False, or once the attempt ended or paused the run itself,
+    it stays False. A box without an identity is not an attempt's and is not checked."""
+    if box.get("over"):
+        return False
+    attempt = box.get("attempt")
+    if attempt is None or owns(deps.engine.store, task.id, attempt):
+        return True
+    box["over"] = True
+    return False
+
+
+def _require(deps: Deps, task, box: dict) -> None:
+    if not _current(deps, task, box):
+        raise Superseded(f"run {task.id} moved on")
+
+
+@contextlib.contextmanager
+def _writing(deps: Deps, task, box: dict):
+    """Yield whether this attempt still owns its run, holding the database's write lock so the answer
+    holds for the one write made inside. Never around a container or git call."""
+    store = deps.engine.store
+    with store._lock:
+        store._db.execute("BEGIN IMMEDIATE")
+        try:
+            yield _current(deps, task, box)
+            store._db.commit()
+        except BaseException:
+            store._db.rollback()
+            raise
+
+
+def _move(task, deps: Deps, status: str, box: dict, fields: dict, save):
+    """This attempt's own status change, refused once it is over; after it, the attempt is over."""
+    with deps.engine.store._lock:  # no claim in this process lands between the write and the mark
+        if box.get("over"):
+            raise Superseded(f"run {task.id} moved on")
+        got, _ = deps.engine._move(task.id, status, fields, before=save, attempt=box.get("attempt"))
+        box["over"] = True
+    return got
+
+
+def stop_arrived(deps: Deps) -> bool:
+    """True once the worker is stopping. A terminal's Ctrl-C also kills the host git and container
+    CLIs, and an attempt can see that before the main thread ran the handler: wait a moment for it."""
+    if deps.signalled is not None and not deps.signalled():
+        deps.closed.wait(_SIGNAL_SETTLE)
+    return deps.closed.is_set() or bool(deps.signalled and deps.signalled())
+
+
 def _fail(task, deps: Deps, message: str, secrets: list[str] | None = None, box: dict | None = None):
     if _cancelled(task, deps):
         return _gone(task, deps)
+    # Once the worker is stopping the STOPPED record is stop_attempts' to write: a run's own failure
+    # (its agent or git killed, its next launch refused) changes nothing. This attempt stays listed
+    # until the gate closes, so that the stop finds it.
+    if message != STOPPED and stop_arrived(deps):
+        deps.closed.wait(_CLOSE_WAIT)
+        return _gone(task, deps)
     text = mask(message, secrets or [])
     return _end(task, deps, "failed", box, error=text[-2000:])
+
+
+def _accepted(box: dict) -> bool:
+    """True once the attempt's agent has its prompt: the driver saw it taken, or a turn finished.
+    An agent that only started (box["started"]) may still be waiting to read it."""
+    return bool(box.get("accepted") or getattr(box.get("driver"), "accepted", False))
+
+
+def _delivered(db, task, box: dict) -> None:
+    """In the attempt's own write: its agent has the prompt, so a reopen must not send it again."""
+    if _accepted(box):
+        db.execute("UPDATE tasks SET undelivered=0, unprompted=0 WHERE id=?", (task.id,))
 
 
 def _end(task, deps: Deps, status: str, box: dict | None, **fields):
@@ -281,15 +502,20 @@ def _end(task, deps: Deps, status: str, box: dict | None, **fields):
     eng, box = deps.engine, box if box is not None else {}
     driver = box.get("driver")
     if driver is not None:  # an agent that never started has no real session (see _forget_unstarted)
-        fields["session"] = (getattr(driver, "session", None) or task.session) if box.get("started") else None
+        if box.get("started"):
+            fields["session"] = getattr(driver, "session", None) or task.session
+        elif fields.get("error") != STOPPED:  # a stop is no launch failure: the row's session stays
+            fields["session"] = None
     hours = getattr(deps.settings, "retain_hours", 12)
-    if hours and hours > 0:
-        fields["retain_until"] = (datetime.fromtimestamp(deps.clock(), timezone.utc)
-                                  + timedelta(hours=hours)).isoformat()
+    # A stopped run and one blocked by a leftover sandbox were promised a nudge: kept even with
+    # retention off.
+    if (hours and hours > 0) or fields.get("error") in (STOPPED, _LEFTOVER) or box.get("keep"):
+        fields["retain_until"] = recovery.nudge_until(deps)
     saved = False
 
     def save(db):
         nonlocal saved
+        _delivered(db, task, box)
         if box.get("usage_saved"):
             return
         try:
@@ -302,7 +528,7 @@ def _end(task, deps: Deps, status: str, box: dict | None, **fields):
         except Exception:  # noqa: BLE001 - bookkeeping must not fail the run
             pass
 
-    done, _ = eng._move(task.id, status, fields, before=save)
+    done = _move(task, deps, status, box, fields, save)
     if saved:
         box["usage_saved"] = True
     eng._fire(done)
@@ -327,6 +553,7 @@ def _pause(task, deps: Deps, box: dict, **fields):
 
     def save(db):
         nonlocal saved
+        _delivered(db, task, box)
         try:
             from slcloud import metrics
             usage, total = usage_of(box.get("driver")), getattr(box.get("driver"), "process_cost", None)
@@ -337,7 +564,7 @@ def _pause(task, deps: Deps, box: dict, **fields):
         except Exception:  # noqa: BLE001 - bookkeeping must not fail the run
             pass
 
-    paused, _ = eng._move(task.id, "waiting", fields, before=save)
+    paused = _move(task, deps, "waiting", box, fields, save)
     box["usage_saved"] = saved
     eng._fire(paused)
     return paused
@@ -357,15 +584,20 @@ def _keep_final(task, deps: Deps, cache, hb, box: dict) -> None:
     """Keep the handed-back commit reachable and record it, so Files, Diff, Bundle and the plan
     documents of a finished run do not depend on the temporary gate row that resuming deletes."""
     try:
-        with cache.lock():
-            subprocess.run(["git", "-C", cache.path, "update-ref", files.final_ref(task.id), hb.sha],
-                           capture_output=True, timeout=60, check=True)
+        with cache.lock(), repocache.late():  # the record of work handed back, even as the worker stops
+            if not _current(deps, task, box):  # it can have ended while this waited for the cache
+                return
+            repocache.run(["git", "-C", cache.path, "update-ref", files.final_ref(task.id), hb.sha],
+                          capture_output=True, timeout=60, check=True)
             base = files.artifact_merge_base(cache, task.id, task.base, hb.sha)
             names_ = files.changed(cache, base, hb.sha) if base else None
         if names_ is not None:
             box["changed"] = len(names_)
         plans = [p for p in names_ or [] if _is_plan(p)]
-        filestore.set_gate(deps.engine.store, task.id, hb.branch, hb.sha, hb.pushed, plans, hb.bundle or "")
+        with _writing(deps, task, box) as ours:
+            if ours:
+                filestore.set_gate(deps.engine.store, task.id, hb.branch, hb.sha, hb.pushed, plans,
+                                   hb.bundle or "")
     except Exception:  # noqa: BLE001 - the run is handed back; this is bookkeeping
         pass
 
@@ -449,13 +681,166 @@ def _exit_reason(r, text: str | None = None) -> str:
     return redact(f"{head}: {detail}" if detail else head)
 
 
+def _stopped(deps: Deps, task_id: str) -> bool:
+    """True once the worker is stopping and this run's row says so: nothing more may change."""
+    if not deps.closed.is_set():
+        return False
+    rows = deps.engine.store.query("SELECT status, error FROM tasks WHERE id=?", (task_id,))
+    return bool(rows) and rows[0]["status"] == "failed" and rows[0]["error"] == STOPPED
+
+
+class _AttemptEngine:
+    """The engine as a run's own threads see it: once the attempt is over (the run ended, was stopped,
+    reopened or claimed elsewhere), their writes are dropped. Each check and write is one transaction."""
+
+    def __init__(self, deps: Deps, task, box: dict):
+        self._deps, self._engine, self._task, self._box = deps, deps.engine, task, box
+
+    def __getattr__(self, name):
+        return getattr(self._engine, name)
+
+    def add_live_event(self, task_id: str, kind: str, data: dict) -> bool:
+        with _writing(self._deps, self._task, self._box) as ours:
+            return ours and self._engine.add_live_event(task_id, kind, data)
+
+    def mark_nudge(self, nudge_id: int, status: str, *, unacked: bool = False) -> None:
+        with _writing(self._deps, self._task, self._box) as ours:
+            # A stopping worker's dead drivers refuse nudges; only what an agent was handed is recorded.
+            if ours and (status == "delivered" or not self._deps.closed.is_set()):
+                self._engine.mark_nudge(nudge_id, status, unacked=unacked)
+
+    def ack_nudges(self, task_id: str, ids: list[int]) -> None:
+        with _writing(self._deps, self._task, self._box) as ours:
+            if ours:
+                self._engine.ack_nudges(task_id, ids)
+
+    def rename(self, task_id: str, name: str):
+        with _writing(self._deps, self._task, self._box) as ours:
+            return self._engine.rename(task_id, name) if ours else self._engine._load(task_id)
+
+
+def stop_attempts(deps: Deps) -> list:
+    """Close the start gate, record every live run as failed with STOPPED, then kill their agents.
+    Returns the names of the runs recorded."""
+    with deps.gate:
+        deps.closed.set()
+        live = list(deps.attempts.values())
+    names_, doomed = [], []
+    for task, box in live:
+        try:
+            got = _fail(task, deps, STOPPED, box=box)
+        except BadTransition:  # it ended or paused by itself, or another attempt has it now
+            continue
+        except Exception:  # noqa: BLE001 - one run's error must not keep the others from stopping
+            _log.warning("Unable to record stopped run %s", task.id, exc_info=True)
+            continue
+        doomed.append(box)
+        if got.status == "failed":
+            names_.append(got.name)
+            _record_metrics(task, deps, got.status, box)
+    killers = [threading.Thread(target=_kill_box, args=(box,), daemon=True) for box in doomed]
+    for t in killers:
+        t.start()
+    end = time.monotonic() + _KILL_WAIT
+    for t in killers:
+        t.join(max(0.0, end - time.monotonic()))
+    return names_
+
+
+def _kill_box(box: dict) -> None:
+    """Kill an attempt's agent jobs and whatever command its sandbox is running."""
+    for kill in (box.get("kill"), getattr(box.get("sandbox"), "kill", None)):
+        if kill is not None:
+            try:
+                kill()
+            except Exception:  # noqa: BLE001 - the run is already recorded
+                _log.warning("Unable to kill a stopped run's agent", exc_info=True)
+
+
 def run_task(task, deps: Deps):
-    run_dir = os.path.join(deps.settings.work_dir, task.id)
-    keep, box, status = False, {}, None
+    with deps.gate:
+        late = deps.closed.is_set()
+        box: dict = {"attempt": (getattr(deps.engine, "worker_id", None), getattr(task, "reopens", 0) or 0)}
+        entry = (task, box)
+        if not late:
+            # The same run reopened and claimed again while this thread ran late: the newer entry stays.
+            held = deps.attempts.get(task.id)
+            if held is None or (getattr(held[0], "reopens", 0) or 0) <= (getattr(task, "reopens", 0) or 0):
+                deps.attempts[task.id] = entry
     try:
-        res = _run_task(task, deps, run_dir, box)
+        if late:  # claimed as the worker stopped: nothing may start
+            got = _fail(task, deps, STOPPED, box=box)
+            if got.status == "failed":  # not in stop_attempts' list, and no finalizer will run
+                _record_metrics(task, deps, got.status, box)
+            return got
+        return _run_attempt(task, deps, box)
+    except Superseded:
+        return _gone(task, deps)
+    finally:
+        with deps.gate:  # only this attempt's own entry: a newer one must stay visible to a stop
+            if deps.attempts.get(task.id) is entry:
+                del deps.attempts[task.id]
+
+
+def _superseded(task, deps: Deps) -> bool:
+    """True once the run was reopened after this attempt was claimed."""
+    rows = deps.engine.store.query("SELECT COALESCE(reopens,0) AS n FROM tasks WHERE id=?", (task.id,))
+    return bool(rows) and rows[0]["n"] != (getattr(task, "reopens", 0) or 0)
+
+
+def _clear_leftovers(task, deps: Deps, box: dict):
+    """Remove the sandboxes an earlier attempt left of this run before this one touches the checkout
+    they share; only this attempt launches sandboxes for a running run. None once none is left, else
+    the run as this attempt leaves it: failed, or untouched on a cancel, a stop or a newer attempt."""
+    listing = getattr(deps.runner, "labelled", None)
+    if listing is None:
+        return None
+    end, pause = time.monotonic() + _LEFTOVER_WAIT, _LEFTOVER_PAUSE
+
+    def halted() -> bool:
+        return deps.closed.is_set() or _cancelled(task, deps) or _superseded(task, deps)
+
+    while not halted():
+        try:
+            mine = [name for name, tid, _ in listing() if tid == task.id]
+        except RuntimeError:
+            _log.warning("could not list sandboxes before run %s", task.id, exc_info=True)
+        else:
+            if mine and halted():  # the listing can be slow: a newer attempt's sandbox is not ours
+                break
+            if not mine or all([recovery._remove(deps, name, task.id) for name in mine]):  # try every one
+                if halted():  # a stop, cancel or newer attempt came while the runtime answered
+                    break
+                return None
+        left = end - time.monotonic()
+        if left <= 0:
+            return _fail(task, deps, _LEFTOVER, box=box)
+        wake = time.monotonic() + min(pause, left)
+        pause *= 2
+        while (rest := wake - time.monotonic()) > 0 and not _cancelled(task, deps):
+            if deps.closed.wait(min(rest, deps.poll)):
+                break
+    return _gone(task, deps)
+
+
+def _run_attempt(task, deps: Deps, box: dict):
+    run_dir = os.path.join(deps.settings.work_dir, task.id)
+    keep, status, ran, blocked = False, None, False, False
+    adeps = copy.copy(deps)
+    adeps.engine = _AttemptEngine(deps, task, box)
+    try:
+        try:
+            res = _clear_leftovers(task, adeps, box)
+            blocked = res is not None
+            if not blocked:
+                ran = True
+                res = _run_task(task, adeps, run_dir, box)
+        except Superseded:  # the run moved on: this attempt changes nothing more
+            res = _gone(task, deps)
         status = getattr(res, "status", None)
-        keep = status == "waiting"
+        # A blocked attempt never had the checkout, and one that could not rename its branch promised to
+        # keep it: it stays for the nudge, even with retention off.
+        keep = status == "waiting" or ((blocked or box.get("keep", False)) and status == "failed")
         return res
     finally:
         if status is None:  # an exception got out: use whatever status the row holds
@@ -465,22 +850,35 @@ def run_task(task, deps: Deps):
                 status = None
         if box.get("sandbox") is not None:
             box["sandbox"].clear()
-        # This attempt's reopen generation: a reopen claimed since (by any worker) bumped it, and the
-        # newer attempt's session, usage and dir are then not this finalizer's to touch.
-        gen = getattr(task, "reopens", 0) or 0
-        with deps.engine.store._lock:  # in-process writers wait; the check and the writes stay together
-            if _same_gen(deps, task.id, gen):
-                _record_metrics(task, deps, status, box)
-                _save_attempt(task, deps, status, box)
-        _forget_unstarted(task, deps, status, box, gen)
-        if not keep and not _retain(task, deps, status, box, gen):
-            # Detached only while the row is still ended and still this attempt's.
-            try:
-                _remove_if(deps, task.id, "SELECT 1 FROM tasks WHERE id=? AND status NOT IN "
-                                          "('queued','running','waiting') AND COALESCE(reopens,0)=?",
-                           (task.id, gen))
-            except Exception:  # noqa: BLE001 - housekeeping: the sweep removes it later as an orphan or expiry
-                _log.warning("Unable to remove run dir %s", task.id, exc_info=True)
+        # `_run_task` drops a cancelled run's pre-run branch record; an attempt that never got there does here.
+        if not ran and status == "cancelled":
+            _drop_pushed(deps, task.id)
+            _drop_branch_before(deps, task.id)
+        # A stopping worker's run is stop_attempts' to record: its row, session and dir stay as they are.
+        left = deps.closed.is_set() and (deps.engine._load(task.id).status == "running"
+                                         or _stopped(deps, task.id))
+        if not left:
+            _finish(task, deps, run_dir, status, keep, box)
+
+
+def _finish(task, deps: Deps, run_dir: str, status: str | None, keep: bool, box: dict) -> None:
+    # This attempt's reopen generation: a reopen claimed since (by any worker) bumped it, and the
+    # newer attempt's session, usage and dir are then not this finalizer's to touch.
+    gen = getattr(task, "reopens", 0) or 0
+    with deps.engine.store._lock:  # in-process writers wait; the check and the writes stay together
+        if _same_gen(deps, task.id, gen):
+            _record_metrics(task, deps, status, box)
+            _save_attempt(task, deps, status, box)
+    _forget_unstarted(task, deps, status, box, gen)
+    if not keep and not _retain(task, deps, status, box, gen):
+        # Detached only while the row is still ended and still this attempt's.
+        try:
+            # A stop can record the run after _retain read it as running: retain_until then says to keep it.
+            _remove_if(deps, task.id, "SELECT 1 FROM tasks WHERE id=? AND status NOT IN "
+                                      "('queued','running','waiting') AND COALESCE(reopens,0)=? "
+                                      "AND retain_until IS NULL", (task.id, gen))
+        except Exception:  # noqa: BLE001 - housekeeping: the sweep removes it later as an orphan or expiry
+            _log.warning("Unable to remove run dir %s", task.id, exc_info=True)
 
 
 def _num(v) -> float:
@@ -567,6 +965,9 @@ class _Sandbox:
     def __init__(self, task, deps: Deps, run_dir: str, cache, env: dict[str, str]):
         self.deps, self.run_dir, self.env = deps, run_dir, env
         self.task_id, self.containers = getattr(task, "id", None), []
+        self.attempt = (getattr(deps.engine, "worker_id", None), getattr(task, "reopens", 0) or 0)
+        self.procs: list = []  # the sh commands still running, for stop_attempts
+        self.agents: list = []  # the agent jobs started, for stop_attempts
         self.mounts = [Mount(cache.path, cache.path, True)]
 
     @property
@@ -576,21 +977,63 @@ class _Sandbox:
         return for_(self.run_dir) if for_ else "/work"
 
     def job(self, command: list[str], env: dict[str, str] | None = None) -> Job:
+        labels = {"slcloud.run": self.task_id}
+        if self.deps.worker_id:
+            labels["slcloud.worker"] = self.deps.worker_id
         return Job(self.deps.settings.worker_image, command, {**self.env, **(env or {})},
-                   self.run_dir, mounts=list(self.mounts))
+                   self.run_dir, mounts=list(self.mounts), labels=labels)
+
+    def _launch(self, start: Callable[[], Any]):
+        """Every launch goes through the start gate, held only while the process is started: never
+        for the database, a container or git, which a stop waiting for the gate cannot afford."""
+        with self.deps.gate:
+            if self.deps.closed.is_set():
+                raise RuntimeError(STOPPED)
+            return start()
 
     def start(self, command: list[str]):
         """The long-lived agent process: no wall-clock timeout on the job (_Watchdog enforces the run
         limits); its container is registered so previews can reach it."""
         job = self.job(command)
         job.timeout_s = 0
-        if _accepts_on_name(self.deps.runner):
-            return self.deps.runner.start(job, on_name=self._named)
-        return self.deps.runner.start(job)
+        late: list[str] = []  # not recorded under the gate: the database was busy
+        naming = ({"on_name": lambda name: self._named(name, late)}
+                  if _accepts_on_name(self.deps.runner) else {})
 
-    def _named(self, name: str) -> None:
+        def start():
+            p = self.deps.runner.start(job, **naming)
+            self.agents.append(p)  # listed before the gate is free: a stop that takes it next kills it
+            return p
+
+        p = self._launch(start)
+        for name in late:
+            self._register(name)
+        return p
+
+    def kill(self) -> None:
+        for p in [*self.procs, *self.agents]:
+            p.kill()
+
+    def _record(self, name: str) -> None:
+        """Record the sandbox for previews; no row is written for a run that is over."""
+        previews.record_sandbox(self.deps.engine.store, self.task_id, name, attempt=self.attempt)
+
+    def _named(self, name: str, late: list[str]) -> None:
+        """Called under the start gate, so it records only if that takes no waiting at all."""
         self.containers.append(name)
-        previews.record_sandbox(self.deps.engine.store, self.task_id, name)
+        try:
+            with self.deps.engine.store.briefly(0):
+                self._record(name)
+        except Exception:  # noqa: BLE001 - busy: recorded once the gate is free
+            late.append(name)
+
+    def _register(self, name: str) -> None:
+        """Record after the gate, waiting for the database. A failure costs only the previews; recovery
+        and a stop find the sandbox by its labels."""
+        try:
+            self._record(name)
+        except Exception:  # noqa: BLE001 - the agent is running; the run does not depend on the row
+            _log.warning("could not register sandbox %s of %s", name, self.task_id, exc_info=True)
 
     def clear(self) -> None:
         for name in self.containers:
@@ -601,13 +1044,52 @@ class _Sandbox:
         self.containers.clear()
 
     def sh(self, command: list[str], env: dict[str, str] | None = None) -> None:
-        p = self.deps.runner.start(self.job(command, env))
-        p.close_stdin()
-        for _ in p.lines():
-            pass
-        r = p.wait()
+        job = self.job(command, env)
+
+        def start():
+            p = self.deps.runner.start(job)
+            self.procs.append(p)  # listed before the gate is free: a stop that takes it next kills it
+            return p
+
+        p = self._launch(start)
+        try:
+            p.close_stdin()
+            for _ in p.lines():
+                pass
+            r = p.wait()
+        finally:
+            self.procs.remove(p)
         if r.timed_out or r.code != 0:
             raise RuntimeError((r.stderr or f"exit {r.code}").strip()[-500:])
+
+
+class _PushGuard:
+    """The repo cache as safe_hand_back sees it: `check`, then `record`, run right before every push, and
+    `fetched` after every fetch of origin."""
+
+    def __init__(self, cache, check: Callable[[], None],
+                 record: Callable[[str, str], None] = lambda ref, branch: None,
+                 fetched: Callable[[], None] = lambda: None):
+        self._cache, self._check, self._record, self._fetched = cache, check, record, fetched
+
+    def __getattr__(self, name):
+        return getattr(self._cache, name)
+
+    def fetch(self) -> set[str]:
+        branches = self._cache.fetch()
+        self._fetched()
+        return branches
+
+    def push(self, ref: str, branch: str, *args, **kwargs) -> bool:
+        self._check()
+        self._record(ref, branch)
+        return self._cache.push(ref, branch, *args, **kwargs)
+
+    def drop_ref(self, ref: str) -> None:
+        # The hand back's last step, after it let the cache lock go: a newer attempt imports this same
+        # ref, and uses it only while it holds the lock. Still run once a stop has closed the gate.
+        with self._cache.lock(), repocache.late():
+            self._cache.drop_ref(ref)
 
 
 def _handle(deps: Deps, member: str) -> str:
@@ -852,12 +1334,30 @@ def _pump_nudges(task, deps: Deps, driver, stop: threading.Event, secrets: list[
     # must not hand it over again (F-R8-5).
     lock, accepted, handed = threading.Lock(), [], set()
 
+    # The ids the driver took, in order, and those its ack has named; an ack can arrive before or while
+    # its nudge is marked, so both happen under one lock.
+    sent, taken, marking = [], set(), threading.Lock()
+
+    def delivered(nudge_id: int) -> None:
+        with marking:
+            eng.mark_nudge(nudge_id, "delivered",
+                           unacked=getattr(driver, "acks", False) and nudge_id not in taken)
+
+    def acked(lo: int, hi: int) -> None:
+        try:
+            with marking:
+                ids = sent[lo:hi]
+                taken.update(ids)
+                eng.ack_nudges(task.id, ids)
+        except Exception:  # noqa: BLE001 - left unacked: a later attempt sends it again
+            pass
+
     def resumed(count: int) -> None:
         with lock:
             batch, accepted[:] = accepted[:count], accepted[count:]
         for n in batch:
             try:
-                eng.mark_nudge(n["id"], "delivered")
+                delivered(n["id"])
                 eng.add_live_event(task.id, "nudge", {"by": _handle(deps, n["sender"]),
                                                       "text": redact(mask(n["text"], secrets))})
             except Exception:  # noqa: BLE001 - bookkeeping must not break the turn
@@ -871,6 +1371,8 @@ def _pump_nudges(task, deps: Deps, driver, stop: threading.Event, secrets: list[
 
     if hasattr(driver, "on_resume"):
         driver.on_resume = resumed
+    if hasattr(driver, "on_ack"):
+        driver.on_ack = acked
     if hasattr(driver, "on_notice"):
         driver.on_notice = notice
     while not stop.is_set():
@@ -880,19 +1382,23 @@ def _pump_nudges(task, deps: Deps, driver, stop: threading.Event, secrets: list[
                 _kill(driver)
                 return
             for n in eng.pending_nudges(task.id):
-                if off:
-                    eng.mark_nudge(n["id"], "unsupported")
-                    continue
                 with lock:
                     if n["id"] in handed:
                         continue  # queued in the driver or already delivered: stale snapshot
                     # Registered before the hand-over, so resumed() finds it however soon the agent
                     # reads it; the lock is not held during driver.nudge(), which may block on a full
                     # stdin pipe while the output reader (which calls resumed()) must keep draining.
-                    handed.add(n["id"])
-                    accepted.append(n)
+                    if not off:
+                        handed.add(n["id"])
+                        accepted.append(n)
+                        sent.append(n["id"])  # before the hand-over: its ack may beat the return
+                if off:
+                    eng.mark_nudge(n["id"], "unsupported")
+                    continue
                 try:
                     res = driver.nudge(n["text"])
+                except (OSError, ValueError):  # the pipe to the agent is gone
+                    res = "failed"
                 except Exception:  # noqa: BLE001 - a broken driver means watch-only
                     res = "unsupported"
                 if res == "queued":
@@ -901,14 +1407,20 @@ def _pump_nudges(task, deps: Deps, driver, stop: threading.Event, secrets: list[
                     if n in accepted:
                         accepted.remove(n)
                     if res != "delivered":
-                        handed.discard(n["id"])
+                        sent.pop()  # the driver did not take it, and counts only those it took
                 if res == "delivered":
-                    eng.mark_nudge(n["id"], "delivered")
+                    delivered(n["id"])
                     eng.add_live_event(task.id, "nudge",
                                        {"by": _handle(deps, n["sender"]),
                                         "text": redact(mask(n["text"], secrets))})
+                elif stop.is_set() or getattr(driver, "stopped", False):
+                    continue  # the run is ending: still queued, for the next attempt
+                elif res == "failed":  # not offered again in this attempt (it stays in `handed`)
+                    notice("a nudge could not be sent; it is kept for the next attempt")
                 else:
                     off = True
+                    with lock:
+                        handed.discard(n["id"])  # a write that fails here is made again next poll
                     eng.mark_nudge(n["id"], "unsupported")
                     eng.add_live_event(task.id, "notice", {"text": "nudges are off"})
             if hasattr(driver, "tick"):
@@ -933,10 +1445,265 @@ def _run_task(task, deps: Deps, run_dir: str, box: dict | None = None):
     finally:
         if tokdir:
             _remove_attempt(tokdir, fd)
-        # Waiting, done and failed runs can run again (an answer, a reopen) and must still know which
-        # branch they pushed; the sweep drops the record once the run is deleted.
-        if getattr(out, "status", None) not in ("waiting", "done", "failed"):
+        # Every other run can run again (an answer, a reopen, also after an exception left it for the
+        # supervisor to fail) and must still know which branch it pushed; the sweep drops the records
+        # once the run is deleted.
+        if not deps.closed.is_set() and _over_for_good(deps, task.id):
+            _drop_pushed(deps, task.id)
             _drop_branch_before(deps, task.id)
+
+
+def _over_for_good(deps: Deps, task_id: str) -> bool:
+    """True once the run is cancelled or deleted: neither is undone."""
+    try:
+        rows = deps.engine.store.query("SELECT status FROM tasks WHERE id=?", (task_id,))
+    except Exception:  # noqa: BLE001 - on any doubt, keep the records
+        return False
+    return not rows or rows[0]["status"] == "cancelled"
+
+
+# Present from before a run's clone until its `session create` succeeded: while it is there the checkout
+# is half made and never reused.
+def _cloning_path(deps: Deps, task_id: str) -> str:
+    return os.path.join(deps.settings.data_dir, "gitstate", task_id, "cloning")
+
+
+def _mark_cloning(deps: Deps, task_id: str) -> None:
+    path = _cloning_path(deps, task_id)
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    with open(path, "w"):
+        pass
+
+
+def _git_locks(run_dir: str) -> list[str]:
+    """The lock files in the checkout's own .git. The agent wrote that tree: no link is followed, so
+    nothing outside it is named."""
+    git_dir = os.path.join(run_dir, ".git")
+    if os.path.islink(git_dir) or not os.path.isdir(git_dir):
+        return []
+    found = [os.path.join(git_dir, n) for n in os.listdir(git_dir) if n.endswith(".lock")]
+    refs = os.path.join(git_dir, "refs")
+    if not os.path.islink(refs):
+        for root, _, names_ in os.walk(refs):  # does not descend into linked directories
+            found += [os.path.join(root, n) for n in names_ if n.endswith(".lock")]
+    return found
+
+
+def _remove_git_locks(run_dir: str, found: list[str] | None = None) -> None:
+    """Remove the lock files a killed git left; only with no sandbox of the run left."""
+    for path in _git_locks(run_dir) if found is None else found:
+        try:
+            os.remove(path)  # of a link: the link itself, never its target
+        except OSError:
+            _log.warning("could not remove %s", path, exc_info=True)
+
+
+# Exit 0 only when nothing of an agent's is in the checkout: a HEAD that only cloning ever moved, no
+# stash or commit of its own, nothing staged but removals, and every file there (ignored ones too) as
+# in HEAD. Files may be missing, as a clone or checkout cut short leaves them, but then only without a
+# superlite branch: an agent removed them otherwise. Compared through a fresh index, so the checkout's
+# own may be missing. Any doubt (git fails) exits non-zero, and the checkout stays.
+_UNTOUCHED = ('l=$(git log -g --format=%gs HEAD) && ! printf "%s\\n" "$l" | grep -qvE "^(clone|checkout):" && '
+              '! git rev-parse -q --verify refs/stash >/dev/null && '
+              'c=$(git rev-list --branches --not --remotes) && [ -z "$c" ] && '
+              '{ [ ! -e .git/index ] || { a=$(git diff --cached --name-only --diff-filter=d HEAD) && '
+              '[ -z "$a" ]; }; } && '
+              'd=$(mktemp -d) && GIT_INDEX_FILE="$d/index" git read-tree HEAD && '
+              'w=$(GIT_INDEX_FILE="$d/index" git status --porcelain --ignored --untracked-files=all) && '
+              '! printf "%s" "$w" | grep -qv "^ D " && '
+              '{ [ -z "$w" ] || { b=$(git for-each-ref refs/heads/superlite) && [ -z "$b" ]; }; }')
+
+
+def _branch_state(run_dir: str, name: str) -> int:
+    """0 when the checkout has the session branch of `name`, 1 when it has not, else git could not say."""
+    ref = f"refs/heads/superlite/sessions/{names.slug(name)}"
+    return repocache.run(["git", "-C", run_dir, "rev-parse", "--verify", "-q", ref],
+                         capture_output=True, timeout=60).returncode
+
+
+def _half_made(sb, run_dir: str, name: str) -> bool:
+    """True for a checkout cut short before `session create` by a version that left no `cloning`
+    marker: no session branch, and nothing done in it. git status runs in the sandbox, since the
+    checkout's own git config is the agent's to write."""
+    if _branch_state(run_dir, name) != 1:
+        return False
+    try:
+        sb.sh(["sh", "-c", _UNTOUCHED])
+    except RuntimeError:
+        return False
+    return True
+
+
+# Written before the edits are merged into a checkout that holds nothing of its own on any path they
+# change: "<HEAD> <edits>". A retry that finds HEAD still there knows the merge alone wrote those paths.
+def _merging_path(deps: Deps, task_id: str) -> str:
+    return os.path.join(deps.settings.data_dir, "gitstate", task_id, "merging")
+
+
+def _drop_merging(deps: Deps, task_id: str) -> None:
+    try:
+        os.remove(_merging_path(deps, task_id))
+    except FileNotFoundError:
+        pass
+
+
+# Run `$2` in sh with the paths commit `$1` changes against HEAD as its arguments, in the checkout.
+_ON_EDITED = ('d=$(mktemp -d) && git diff --name-only --no-renames -z HEAD "$1" >"$d/paths" && '
+              'xargs -0 sh -c "$2" sh <"$d/paths"')
+# Exit 0 only when no path holds anything a merge or its undoing could lose: a file as HEAD has it in
+# the index and the checkout (as git compares them, filters applied), or nothing at all.
+_PATHS_CLEAN = ('for p; do if [ "$(git cat-file -t "HEAD:$p" 2>/dev/null)" = blob ]; then '
+                'git --literal-pathspecs diff --quiet --cached HEAD -- "$p" && '
+                'git --literal-pathspecs diff --quiet HEAD -- "$p" || exit 1; '
+                'else [ ! -e "$p" ] && [ ! -L "$p" ] && [ -z "$(git --literal-pathspecs ls-files -- "$p")" ] '
+                '|| exit 1; fi; done')
+# Put those paths back as HEAD has them, whole or half written: first drop the added ones, then restore.
+_UNMERGE = ('for p; do git cat-file -e "HEAD:$p" 2>/dev/null && continue; '
+            'git --literal-pathspecs rm -q -f --cached --ignore-unmatch -- "$p" || exit 1; '
+            'if [ -e "$p" ] || [ -L "$p" ]; then rm -f -- "$p" || exit 1; fi; '
+            'd=$(dirname -- "$p"); while [ "$d" != . ] && rmdir -- "$d" 2>/dev/null; do d=$(dirname -- "$d"); '
+            'done; done; '
+            'for p; do git cat-file -e "HEAD:$p" 2>/dev/null || continue; '
+            'git --literal-pathspecs checkout -q HEAD -- "$p" || exit 1; done')
+
+
+def _merge_edits(task, deps: Deps, sb, run_dir: str, sha: str, box: dict) -> None:
+    """Fast-forward the checkout to the user's edits, finishing a merge that was cut after it wrote
+    files and before it moved HEAD. All git that reads the files runs in the sandbox."""
+    head = repocache.run(["git", "-C", run_dir, "rev-parse", "--verify", "HEAD"],
+                         capture_output=True, text=True, timeout=60, check=True).stdout.strip()
+    mark = f"{head} {sha}"
+    try:
+        with open(_merging_path(deps, task.id)) as f:
+            cut = f.read() == mark
+    except FileNotFoundError:
+        cut = False
+    if cut:
+        sb.sh(["sh", "-c", _ON_EDITED, "sh", sha, _UNMERGE])
+    try:
+        sb.sh(["sh", "-c", _ON_EDITED, "sh", sha, _PATHS_CLEAN])
+        clean = True
+    except RuntimeError:
+        if deps.closed.is_set():
+            raise
+        clean = False  # something of the agent's is on a path the merge writes: it is never undone
+    with _writing(deps, task, box) as ours:
+        if not ours:
+            raise Superseded(f"run {task.id} moved on")
+        if clean:
+            _replace_file(_merging_path(deps, task.id), mark)
+        else:
+            _drop_merging(deps, task.id)
+    sb.sh(["git", "merge", "--ff-only", "-q", sha])
+    with _writing(deps, task, box) as ours:
+        if ours:
+            _drop_merging(deps, task.id)
+
+
+# The run's name before a rename at hand back, kept from before the database changes until the
+# checkout's branch agrees with it, so that a resume finishes a rename a stop or crash cut in two.
+def _renaming_path(deps: Deps, task_id: str) -> str:
+    return os.path.join(deps.settings.data_dir, "gitstate", task_id, "renaming")
+
+
+def _replace_file(path: str, value: str) -> None:
+    """Write a gitstate file so that a crash leaves the old content or the new, never a part of it."""
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = f"{path}.{uuid.uuid4().hex}"
+    with open(tmp, "w") as f:
+        f.write(value)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def _record_renaming(deps: Deps, task_id: str, old: str) -> None:
+    _replace_file(_renaming_path(deps, task_id), old)
+
+
+def _drop_renaming(deps: Deps, task_id: str) -> None:
+    try:
+        os.remove(_renaming_path(deps, task_id))
+    except FileNotFoundError:
+        pass
+
+
+class _NameLost(Exception):
+    """The checkout's branch cannot take the name the database holds for the run, so nothing may be
+    handed back. Not a RuntimeError: safe_hand_back keeps the old name on one of those."""
+
+
+def _renamed(task, deps: Deps, box: dict) -> None:
+    """Drop the record of a finished rename, unless a newer attempt's may be there."""
+    with _writing(deps, task, box) as ours:
+        if ours:
+            _drop_renaming(deps, task.id)
+
+
+def _rename_session(task, deps: Deps, sb, run_dir: str, old: str, new: str, box: dict) -> str:
+    """Give the checkout's session branch the name the database got, then drop the record of the
+    rename; return the name both now hold. When the CLI refuses (it takes a stale tracking ref for the
+    name in use, or lost track of the session) git renames the branch itself. When that fails too, the
+    database takes the old name back, so that both agree and no resume repeats what cannot work;
+    RuntimeError then. When another live run has taken the old name meanwhile, the database holds yet
+    another one and the checkout takes that: _NameLost when it cannot."""
+    def ref(name: str) -> str:
+        return _PREFIX + names.slug(name)
+
+    def moved(to: str) -> bool:
+        return _branch_state(run_dir, to) == 0 and _branch_state(run_dir, old) == 1
+
+    try:
+        try:
+            sb.sh([*deps.cli, "session", "rename", "--slug", names.slug(old), "--to", names.slug(new)])
+        except RuntimeError:
+            if not moved(new):
+                sb.sh(["git", "branch", "-m", ref(old), ref(new)])
+    except RuntimeError:
+        if deps.closed.is_set():  # a stopping worker's run keeps the record for the nudge
+            raise
+        back = deps.engine.rename(task.id, old).name
+        _require(deps, task, box)
+        if back != old:
+            try:
+                if not moved(back):
+                    sb.sh(["git", "branch", "-m", ref(old), ref(back)])
+            except RuntimeError:
+                if deps.closed.is_set():
+                    raise
+                raise _NameLost(f"could not rename the session branch from {old} to {back}, the name this "
+                                "run has now; nothing was pushed and the checkout is kept: nudge it to "
+                                "try again") from None
+        _renamed(task, deps, box)
+        deps.engine.add_live_event(task.id, "notice", {
+            "text": f"could not rename the session branch to {new}; it "
+                    + (f"stays {old}" if back == old else f"is {back}")})
+        if back == old:
+            raise
+        return back
+    _renamed(task, deps, box)
+    return new
+
+
+def _finish_rename(task, deps: Deps, sb, run_dir: str, box: dict) -> None:
+    """Rename the kept checkout's session branch when the database got the new name and it did not."""
+    try:
+        with open(_renaming_path(deps, task.id)) as f:
+            old = f.read().strip()
+    except FileNotFoundError:
+        return
+    has = _branch_state(run_dir, task.name)
+    if has not in (0, 1):  # git could not say: keep the record
+        return
+    if has == 1 and old != task.name and _branch_state(run_dir, old) == 0:
+        try:
+            task.name = _rename_session(task, deps, sb, run_dir, old, task.name, box)
+        except RuntimeError:
+            if deps.closed.is_set():
+                raise
+            task.name = old  # the branch kept it: this attempt goes on with it
+        return
+    _renamed(task, deps, box)
 
 
 # The session branch's tip on origin before the task's first attempt started, kept for every attempt
@@ -973,12 +1740,17 @@ def _record_branch_before(deps: Deps, task_id: str, value: str) -> None:
 
 
 def _drop_branch_before(deps: Deps, task_id: str) -> None:
-    shutil.rmtree(os.path.dirname(_branch_before_path(deps, task_id)), ignore_errors=True)
+    path = _branch_before_path(deps, task_id)
+    try:
+        os.remove(path)
+        os.rmdir(os.path.dirname(path))  # stays while the `cloning` marker is in it
+    except OSError:
+        pass
 
 
 def _is_ancestor(repo: str, a: str, b: str) -> bool:
-    return subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", a, b],
-                          capture_output=True, timeout=60).returncode == 0
+    return repocache.run(["git", "-C", repo, "merge-base", "--is-ancestor", a, b],
+                         capture_output=True, timeout=60).returncode == 0
 
 
 def _owns_pushed_branch(cache, run_dir: str, branch: str, before: str | None, base: str) -> bool:
@@ -1033,45 +1805,92 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
         box["sandbox"] = sb
         if not task.base or task.base.startswith("-") or any(c.isspace() or ord(c) < 32 for c in task.base):
             return _fail(task, deps, "invalid base", box=box)  # never let a base act as a git option
-        state = {"name": task.name}
         # A reopened run's kept checkout is reused even when its session was dropped (a launch
         # failure): _session_alive then starts a fresh session there instead of re-cloning.
-        kept = getattr(task, "reopens", 0) > 0 and os.path.isdir(os.path.join(run_dir, ".git"))
-        resuming = bool((task.session or kept) and task.answer) and os.path.isdir(run_dir)
+        half = os.path.exists(_cloning_path(deps, task.id))  # cut short: neither kept nor resumed
+        if (not half and task.answer and (task.session or getattr(task, "reopens", 0) > 0)
+                and os.path.isdir(os.path.join(run_dir, ".git"))):  # a kept checkout
+            locks = _git_locks(run_dir)
+            with _writing(deps, task, box) as ours:  # a newer attempt's git may hold the same paths
+                if not ours:
+                    raise Superseded(f"run {task.id} moved on")
+                _remove_git_locks(run_dir, locks)
+            _finish_rename(task, deps, sb, run_dir, box)
+            half = _half_made(sb, run_dir, task.name)
+        state = {"name": task.name}
+        kept = not half and getattr(task, "reopens", 0) > 0 and os.path.isdir(os.path.join(run_dir, ".git"))
+        resuming = not half and bool((task.session or kept) and task.answer) and os.path.isdir(run_dir)
         pushed_gate = bool(_published(cache, task.id)) if resuming else False
         if resuming and getattr(task, "reopens", 0) > 0 and isinstance(task.result, dict):
             pushed_gate = pushed_gate or bool(task.result.get("pushed"))  # its own branch is its own
         rebuild = getattr(task, "reopens", 0) > 0 and not resuming  # a reopened run whose checkout is gone
+        # A first clone that never finished has nothing to rebuild: it is a first start still.
+        if (rebuild and half and not task.session and task.result is None
+                and not (os.path.isdir(cache.path) and files._has(cache, files.final_ref(task.id)))):
+            rebuild = False
         if resuming:
             prompt, session, plans = task.answer, task.session, []
             with cache.lock():
+                _require(deps, task, box)
                 row = filestore.get(eng.store, task.id)
                 if row:
                     pushed_gate = pushed_gate or bool(row["pushed"])
                     edited: list[str] = []
                     if row["edits"]:
                         sha = row["edits"]["sha"]
-                        sb.sh(["git", "fetch", "-q", cache.path, files.edits_ref(task.id)])
-                        sb.sh(["git", "merge", "--ff-only", "-q", sha])
+                        # An attempt cut short may have applied them already, and dropped the ref. A ref
+                        # gone with them unapplied leaves the commit in the cache, which the checkout reads.
+                        if not _is_ancestor(run_dir, sha, "HEAD"):
+                            if files._has(cache, files.edits_ref(task.id)):
+                                sb.sh(["git", "fetch", "-q", cache.path, files.edits_ref(task.id)])
+                            _merge_edits(task, deps, sb, run_dir, sha, box)
                         edited = list(row["edits"]["files"])
                     prompt = answer_for(task.answer, edited)
                     plans = list(row.get("plans") or [])
+                    _require(deps, task, box)
                     files.drop_refs(cache, task.id)
-                    filestore.clear(eng.store, task.id)
-            if not _session_alive(deps, task, run_dir, session):
+                    with _writing(deps, task, box) as ours:
+                        if ours:
+                            if edited:
+                                # The row goes with the answer naming the files, in one commit (clear's):
+                                # an attempt cut before its agent has the prompt still names them.
+                                eng.store._db.execute("UPDATE tasks SET answer=? WHERE id=?", (prompt, task.id))
+                            filestore.clear(eng.store, task.id)
+            alive = _session_alive(deps, task, run_dir, session)
+            unprompted = eng.store.query("SELECT unprompted FROM tasks WHERE id=?", (task.id,))[0]["unprompted"]
+            # A session that is there but whose agent never took what it was opened with knows nothing
+            # either: both get the brief.
+            if not alive or unprompted:
+                brief = reopen.brief(task, eng.events(task.id), prompt, plans, intro=reopen.INTRO_KEPT)
+                prompt = f"{_PREVIEW_HINT.lstrip()}\n\n{brief}"  # ahead of it: the instruction stays last
+            if not alive:
                 # --resume of a session the agent no longer has exits at once: start a fresh session
                 # in the kept checkout from the brief instead.
                 session = None
-                prompt = reopen.brief(task, eng.events(task.id), prompt, plans, intro=reopen.INTRO_KEPT)
                 eng.add_live_event(task.id, "notice", {
                     "text": "the agent's earlier session was gone, so it starts a fresh one in the kept checkout"})
+                with _writing(deps, task, box) as ours:
+                    if ours:  # a new session again: until its agent has the brief, it has no request
+                        eng.store._db.execute("UPDATE tasks SET unprompted=1 WHERE id=?", (task.id,))
         else:
             prompt, session = task.prompt + _PREVIEW_HINT, None
             plans: list[str] = []
-            shutil.rmtree(run_dir, ignore_errors=True)
-            remove_state(run_dir)
+            added = (task.answer or "").replace(CONTINUE, "").strip()  # a crash note says nothing here
+            if half and added and not rebuild:  # the first clone was cut short: keep the added text
+                prompt += "\n\n" + added
+            old: list[str] = []
+            with _writing(deps, task, box) as ours:  # the marker and old dir may be a newer attempt's
+                if not ours:
+                    raise Superseded(f"run {task.id} moved on")
+                _mark_cloning(deps, task.id)  # before the old dir goes; a run that cannot write it fails
+                eng.store._db.execute("UPDATE tasks SET unprompted=1 WHERE id=?", (task.id,))  # a new session
+                _drop_renaming(deps, task.id)  # no branch of the old checkout is left to rename
+                _drop_merging(deps, task.id)  # nor a merge in it to finish
+                _detach(st.work_dir, task.id, old)
+            _drop_detached(old)
             os.makedirs(os.path.dirname(run_dir), exist_ok=True)
             with cache.lock():
+                _require(deps, task, box)
                 lost = filestore.get(eng.store, task.id)
                 sha, src = "", ""
                 if rebuild:
@@ -1082,8 +1901,10 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
                     sha, src = rebuild_mod.start_point(cache, task)
                 if lost is not None or _has_run_refs(cache, task.id):
                     files.drop_refs(cache, task.id)
-                    filestore.clear(eng.store, task.id)
-                    if lost and lost["edits"] and not rebuild:
+                    with _writing(deps, task, box) as ours:
+                        if ours:
+                            filestore.clear(eng.store, task.id)
+                    if lost and lost["edits"]:
                         eng.add_live_event(task.id, "notice", {
                             "text": "the checkout was gone, so the edits you pushed were not applied"})
                 cache.fetch()
@@ -1094,33 +1915,42 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
                 # never on the branch's current tip: upstream commits would look like the run's own.
                 if pinned and not files._has(cache, pinned) and not cache.fetch_commit(pinned):
                     return _fail(task, deps, f"the checkout was gone and its base commit {pinned[:12]} "
-                                             "is no longer available, so the run cannot restart on it")
+                                             "is no longer available, so the run cannot restart on it",
+                                 box=box)
                 start = sha or pinned or task.base
                 cache.light_clone(start, run_dir)
                 if src == "base":
                     eng.add_live_event(task.id, "notice",
                                        {"text": "rebuilt from the base; the final commit was gone"})
                 if not pinned and not sha:  # never pin the base to a final commit
-                    base_sha = subprocess.run(
+                    base_sha = repocache.run(
                         ["git", "-C", run_dir, "rev-parse", "--verify", "HEAD^{commit}"],
                         capture_output=True, text=True, timeout=60, check=True).stdout.strip()
                     files._git(cache, ["update-ref", base_ref, base_sha])
             sb.sh([*deps.cli, "session", "create", "--slug", names.slug(task.name),
                    "--base", start, "--branch-name", "superlite"])
+            # origin's session branch before the task's first attempt ("" = absent): recorded once per
+            # task, so a resumed attempt sees a branch the agent pushed before the pause as its own.
+            # Recorded while the marker is there: an attempt cut here clones again, and records it then.
+            if _load_branch_before(deps, task.id) is None and cred is not None:
+                try:
+                    with cache.lock():
+                        tip = cache.tip(_PREFIX + names.slug(task.name))
+                    _record_branch_before(deps, task.id, tip)
+                except repocache.GitStopped:
+                    raise
+                except Exception:  # noqa: BLE001 - unknown: the branch is never adopted
+                    pass
+            with _writing(deps, task, box) as ours:
+                if not ours:
+                    raise Superseded(f"run {task.id} moved on")
+                os.remove(_cloning_path(deps, task.id))
             if rebuild:
-                prompt = reopen.brief(task, eng.events(task.id), task.answer or "", plans)
+                brief = reopen.brief(task, eng.events(task.id), task.answer or "", plans)
+                prompt = f"{_PREVIEW_HINT.lstrip()}\n\n{brief}"
 
-        # origin's session branch before the task's first attempt ("" = absent, None = unknown):
-        # recorded once per task, so a resumed attempt sees a branch the agent pushed before the pause
-        # as its own; a resumed attempt with no record stays unknown (never adopted)
+        # None = unknown: a resumed attempt with no record never adopts the branch
         before: str | None = _load_branch_before(deps, task.id)
-        if before is None and not resuming and cred is not None:
-            try:
-                with cache.lock():
-                    before = cache.tip("superlite/sessions/" + names.slug(task.name))
-                _record_branch_before(deps, task.id, before)
-            except Exception:  # noqa: BLE001 - unknown: the branch is never adopted
-                before = None
         if _cancelled(task, deps):
             return _gone(task, deps)
         cap = Capture(task.id, eng.add_live_event, secrets, deps.clock)
@@ -1143,9 +1973,42 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
                     p.kill()
             _kill(driver)
 
+        saved_session = None
+
+        def save_session() -> None:
+            # As soon as the driver reports it, so a run whose worker dies can still resume it.
+            nonlocal saved_session
+            got = getattr(driver, "session", None)
+            if not got or got == saved_session or not box.get("started"):
+                return
+            try:
+                eng.store.exec("UPDATE tasks SET session=? WHERE id=? AND status='running' AND worker IS ? "
+                               "AND COALESCE(reopens,0)=?",
+                               (got, task.id, eng.worker_id, getattr(task, "reopens", 0) or 0))
+                saved_session = got
+            except Exception:  # noqa: BLE001 - saved again at the end of the attempt
+                pass
+
+        delivered = False
+
+        def save_delivered() -> None:
+            # As soon as the agent has the prompt, so a run cut later does not send it twice; a write
+            # that fails here is made again with the attempt's own status change.
+            nonlocal delivered
+            if delivered or not _accepted(box):
+                return
+            try:
+                eng.store.exec("UPDATE tasks SET undelivered=0, unprompted=0 "
+                               "WHERE id=? AND status='running' AND worker IS ? AND COALESCE(reopens,0)=?",
+                               (task.id, eng.worker_id, getattr(task, "reopens", 0) or 0))
+                delivered = True
+            except Exception:  # noqa: BLE001 - saved again at the end of the attempt
+                pass
+
         driver = get_driver(task.agent, start_job, session, slug=names.slug(task.name),
                             workdir=sb.workdir)
         box["driver"] = driver
+        box["kill"] = kill_all
         if session:
             driver.resume_cost = _resume_cost(deps, task)
         driver.orchestrator = getattr(task, "orchestrator", None) or "ai"
@@ -1179,6 +2042,7 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
             raise
         if driver.handshake:
             box["started"] = True
+            save_session()
         pump = threading.Thread(target=_pump_nudges, args=(task, deps, driver, stop, secrets, cancel),
                                 daemon=True)
         pump.start()
@@ -1187,8 +2051,13 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
             try:
                 for line in driver.lines():
                     box["started"] = True  # the agent ran: its session is real
+                    save_delivered()
                     dog.seen()
-                    for ev in driver.events(line):
+                    events = list(driver.events(line))
+                    save_session()
+                    for ev in events:
+                        if _turn_end(ev) == "done":
+                            box["accepted"] = True
                         end = _turn_end(ev) or end
                         if _turn_end(ev) is None:
                             cap.feed(ev)
@@ -1224,7 +2093,7 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
         final = mask(res.text or res.plan or "", secrets)
         if res.plan or PLAN_MARK in (res.text or ""):
             eng.add_live_event(task.id, "result", {"text": final})
-            _gate(task, deps, cache, sb, "superlite/sessions/" + names.slug(state["name"]), who)
+            _gate(task, deps, cache, sb, "superlite/sessions/" + names.slug(state["name"]), who, box)
             return _pause(task, deps, box, session=driver.session or res.session,
                           plan=mask(res.plan or res.text, secrets), waiting_on="plan")
         if driver.orchestrator == "human" and is_question(res.text or ""):
@@ -1235,13 +2104,18 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
             return _pause(task, deps, box, session=driver.session or res.session, waiting_on="question")
 
         def rename(old: str, new: str) -> str:
+            with _writing(deps, task, box) as ours:
+                if not ours:
+                    raise Superseded(f"run {task.id} moved on")
+                _record_renaming(deps, task.id, old)  # before the database: a resume finishes what is cut short
             new = eng.rename(task.id, new).name  # reserved against other live runs; may differ
-            sb.sh([*deps.cli, "session", "rename", "--slug", names.slug(old), "--to", names.slug(new)])
+            new = _rename_session(task, deps, sb, run_dir, old, new, box)
             state["name"] = new
             eng.add_live_event(task.id, "rename", {"from": old, "to": new, "why": "branch taken on origin"})
             return new
 
         def commit() -> None:
+            _require(deps, task, box)
             sb.sh(["sh", "-c", _COMMIT], {**who, "SL_MSG": f"superlite: {state['name']}"})
 
         def log(msg: str) -> None:
@@ -1270,21 +2144,58 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
                 log(f"could not check for an agent-pushed branch: {type(exc).__name__}")
         notes: list[str] = []
         member_failed: list[str] = []  # set when the member push was refused (worker retry followed)
-        hb = gitops.safe_hand_back(cache, run_dir, task.name, task.id, own, rename, commit,
+        kept_own = set(own)
+
+        def adopt() -> None:
+            # Origin standing exactly where this run was pushing it, and the checkout built on that, is
+            # the run's own: an attempt cut after origin took the push. Never any other sha.
+            branch = _PREFIX + names.slug(state["name"])
+            tip = cache.tip(branch)
+            own.clear()
+            own.update(kept_own)
+            if (tip and tip in _pushed(deps, task.id, branch) and not _nothing_new(cache, task.id, tip)
+                    and _is_ancestor(run_dir, tip, "HEAD")):
+                own.add(state["name"])
+
+        seen = _published(cache, task.id)
+        guarded = _PushGuard(cache, lambda: _require(deps, task, box),
+                             lambda ref, branch: _record_push(deps, cache, task.id, ref, branch), adopt)
+        hb = gitops.safe_hand_back(guarded, run_dir, task.name, task.id, own, rename, commit,
                                    lambda m: (notes.append(m), log(m))[1],
                                    os.path.join(st.data_dir, "bundles"),
                                    live=lambda: eng.live_names(task.id), git_env=push_env,
                                    **({"member_push_failed": member_failed.append} if push_env else {}))
+        def abandon():
+            """Over after the hand back: no gate row, no pull request."""
+            if hb.pushed:  # still this run's branch: a nudge advances it instead of taking another name
+                with cache.lock(), repocache.late():
+                    # Never over a newer publish (compare-and-set on what this attempt saw) or push.
+                    later = _pushed(deps, task.id, hb.branch)
+                    if hb.sha not in later or later[-1] == hb.sha:
+                        repocache.run(["git", "-C", cache.path, "update-ref", _pub_ref(task.id), hb.sha, seen],
+                                      capture_output=True, timeout=60)
+            return _gone(task, deps)
+
+        if not _current(deps, task, box):
+            return abandon()
         eng.add_live_event(task.id, "handback", {"text": f"handed back on {hb.branch}"})
         eng.add_live_event(task.id, "result", {"text": final})
         result = {k: mask(v, secrets) if isinstance(v, str) else v
                   for k, v in dataclasses.asdict(hb).items()}
         _keep_final(task, deps, cache, hb, box)
+        if not _current(deps, task, box):  # right before the pull request
+            return abandon()
         for kind, data in _hand_off(task, deps, cred, host, hb, notes, secrets, member_failed):
             eng.add_live_event(task.id, kind, data)
             if kind == "pr" and data.get("url"):
                 result["pr_url"] = data["url"]
-        return _end(task, deps, "done", box, result=result)
+        try:
+            return _end(task, deps, "done", box, result=result)
+        except Superseded:
+            return abandon()
+    except _NameLost as exc:
+        box["keep"] = True  # the work is in the checkout only
+        return _fail(task, deps, str(exc), secrets, box=box)
     except Exception as exc:  # noqa: BLE001 - any failure fails the task, masked
         return _fail(task, deps, f"{type(exc).__name__}: {exc}", secrets, box=box)
 
@@ -1404,7 +2315,8 @@ def _sweep_sandboxes(deps: Deps) -> None:
         _log.warning("Unable to clear stale sandbox rows", exc_info=True)
 
 
-def loop_once(deps: Deps) -> bool:
+def upkeep(deps: Deps) -> None:
+    """The worker's housekeeping, each step on its own timer."""
     if not deps.started:
         _start(deps)
     _sweep_sandboxes(deps)
@@ -1422,6 +2334,10 @@ def loop_once(deps: Deps) -> bool:
         except Exception:  # noqa: BLE001 - housekeeping only
             _log.warning("Unable to expire retained run dirs", exc_info=True)
         _cleanup(deps)
+
+
+def loop_once(deps: Deps) -> bool:
+    upkeep(deps)
     try:
         if publish_pending(deps):
             return True
