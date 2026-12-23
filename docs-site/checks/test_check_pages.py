@@ -58,9 +58,16 @@ def test_superlite_names(tmp_path):
 def test_index_exempt_from_tldr(tmp_path):
     assert cp.check(page(tmp_path, "---\ntitle: T\n---\n\nHello.\n", "index.mdx"), MAIN) == []
 def test_web_api_and_prefixed_routes():
-    routes = cp.real_names(MAIN)["routes"]
-    assert "/api/me/password" in routes and "/api/git-hosts/{}/connect" in routes  # webapi/ under /web/api
-    assert "/api/git-hosts" in routes  # githost_routes.py: APIRouter(prefix="/api/git-hosts")
+    n = cp.real_names(MAIN)
+    assert "/web/api/me/password" in n["web_routes"] and "/web/api/git-hosts/{}/connect" in n["web_routes"]
+    assert "/api/me/password" not in n["routes"]  # cookie routes stay in their own namespace
+    assert "/api/git-hosts" in n["routes"]  # githost_routes.py: APIRouter(prefix="/api/git-hosts")
+def test_cookie_route_is_not_a_bearer_route(tmp_path):
+    """review: Copilot. A Bearer route that exists only under /web/api must be reported."""
+    assert cp.check(page(tmp_path, GOOD + "\n`POST /web/api/me/password`\n"), MAIN) == []
+    out = cp.check(page(tmp_path, GOOD + "\n`POST /api/me/password`\n"), MAIN)
+    assert any("/api/me/password" in p for p in out)
+    assert any("/web/api/nope" in p for p in cp.check(page(tmp_path, GOOD + "\n`/web/api/nope`\n"), MAIN))
 def test_param_segment_matches_literal(tmp_path):
     assert cp.check(page(tmp_path, GOOD + "\n`/web/api/git-hosts/github/connect`\n"), MAIN) == []
     assert any("/api/git-hosts/github/nope" in p

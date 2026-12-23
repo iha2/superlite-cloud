@@ -81,9 +81,10 @@ def real_names(main_dir):
         text = _read(f)
         for prefix in re.findall(r"""APIRouter\(\s*prefix\s*=\s*["'](/api[^"']*)["']""", text):
             routes |= {_norm_route(prefix + r) for r in re.findall(any_re, text)}
-    for f in sorted((src / "webapi").glob("*.py")):  # the cookie API under /web/api: docs name it /web/api/...
-        routes |= {_norm_route("/api" + r) for r in re.findall(any_re, _read(f)) if r.startswith("/")}
-    return {"slcloud": cmds, "settings": settings, "mcp": mcp, "routes": routes,
+    web_routes = set()  # the cookie API, mounted under /web/api (webapi.PREFIX): its own namespace
+    for f in sorted((src / "webapi").glob("*.py")):
+        web_routes |= {_norm_route("/web/api" + r) for r in re.findall(any_re, _read(f)) if r.startswith("/")}
+    return {"slcloud": cmds, "settings": settings, "mcp": mcp, "routes": routes, "web_routes": web_routes,
             "superlite": set(SUPERLITE_COMMANDS), "superlite_cli": set(SUPERLITE_CLI)}
 
 
@@ -261,8 +262,11 @@ def check(docs_dir, main_dir):
         for t in sorted(set(re.findall(r"superlite-cli ([a-z0-9_-]+)", text))):
             if t not in names["superlite_cli"]:
                 problems.append(f"{r}: superlite-cli {t} not a cloud command")
-        for route in sorted({_norm_route(x) for x in re.findall(r"/api/[\w/{}<>:.-]*", text)} - {"/api"}):
-            if not _known_route(route, names["routes"]):
+        # `/web/api/...` is matched whole (so its `/api/...` tail is not also read as a Bearer route)
+        found = {_norm_route(x) for x in re.findall(r"(?:/web)?/api/[\w/{}<>:.-]*", text)} - {"/api", "/web/api"}
+        for route in sorted(found):
+            known = names.get("web_routes", set()) if route.startswith("/web/api/") else names["routes"]
+            if not _known_route(route, known):
                 problems.append(f"{r}: unknown route {route}")
         if r in ("reference/mcp.mdx", "reference/mcp.md"):
             for n in _table_names(body):
