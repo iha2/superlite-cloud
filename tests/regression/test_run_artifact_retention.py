@@ -96,7 +96,7 @@ def test_workspace_events_preserve_cursor(monkeypatch, after, last_event_id, exp
     who = object()
     monkeypatch.setattr(web_runs, "need_session", lambda request: who)
     monkeypatch.setattr(web_runs.stream, "workspace_stream",
-                        lambda engine, store, principal, cursor: seen.append(cursor))
+                        lambda engine, store, principal, cursor, **kw: seen.append(cursor))
 
     asyncio.run(web_runs.events(request, after=after))
 

@@ -52,7 +52,7 @@ def test_workspace_route_distinguishes_omitted_and_explicit_cursors(monkeypatch)
     monkeypatch.setattr(routes, "need_session", lambda request: object())
     monkeypatch.setattr(routes, "deps_of", lambda request: {"engine": object(), "store": object()})
     monkeypatch.setattr(stream, "workspace_stream",
-                        lambda engine, store, who, after: JSONResponse({"after": after}))
+                        lambda engine, store, who, after, **kw: JSONResponse({"after": after}))
     app = FastAPI()
     app.include_router(routes.router)
     with TestClient(app) as client:
