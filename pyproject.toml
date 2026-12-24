@@ -10,7 +10,7 @@ requires-python = ">=3.12"
 dependencies = [
   "fastapi",
   "uvicorn",
-  "mcp>=1.10,<2",
+  "mcp>=1.10,<3",
   "cryptography",
   "httpx",
   "websockets>=14",  # the asyncio client (additional_headers) is the default from 14
