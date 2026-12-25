@@ -212,11 +212,12 @@ def change_password(store: Store, member_id: str, current: str, new: str, sid: s
                 db.rollback()
                 return "wait", None
             cur = store.query(
-                "SELECT m.password, m.locked, m.removed FROM members m WHERE m.id=? AND NOT EXISTS "
+                "SELECT m.password, m.locked, m.removed, m.handle FROM members m WHERE m.id=? AND NOT EXISTS "
                 "(SELECT 1 FROM workspaces w WHERE w.id=m.workspace AND w.deleted_at IS NOT NULL)", (member_id,))
             still = bool(cur and not cur[0]["locked"] and not cur[0]["removed"]
-                         and cur[0]["password"] == m["password"])
-            if not still:  # the password or account changed while scrypt ran: a stale check, never a miss
+                         and cur[0]["password"] == m["password"]
+                         and cur[0]["handle"].strip().lower() == handle)  # a rename: the budget is not this one
+            if not still:  # the password, handle or account changed while scrypt ran: a stale check, never a miss
                 db.rollback()
                 return "stale", None
             if not ok:

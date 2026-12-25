@@ -914,3 +914,13 @@ def test_sign_in_cannot_create_a_session_after_a_password_change_on_another_conn
     assert sid and result["early"] is False and result["r"][0] == "ok"
     assert accounts.session_member(s1, sid, _t.time()) is None  # the change deleted it
     assert len(s1.query("SELECT 1 FROM web_sessions WHERE member=?", (bob,))) == 1  # only the change's own
+
+
+def test_rename_during_wrong_change_charges_no_budget(env, monkeypatch):
+    """review: Copilot. A handle rename while scrypt runs: the old handle's lockout budget is not charged."""
+    c, store, ws, admin, bob = env
+    as_user(env, "bob")
+    _during_verify(monkeypatch, lambda: store.exec("UPDATE members SET handle='robert' WHERE id=?", (bob,)))
+    r = change(c, current="not my password!")
+    assert r.status_code == 409
+    assert store.query("SELECT count FROM sign_in_misses") == []
