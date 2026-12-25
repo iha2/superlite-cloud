@@ -122,11 +122,17 @@ def test_no_session_is_stored_for_a_member_purged_during_sign_in(env, monkeypatc
     st.exec("UPDATE members SET password=? WHERE id=?", (accounts.hash_password("correct horse battery"), mid))
     real = accounts.secrets.token_urlsafe
 
+    import threading
+    started = []
+
     def token_urlsafe(n):  # the last step before the session row
         monkeypatch.setattr(accounts.secrets, "token_urlsafe", real)
-        purge(worker, ws)
+        t = threading.Thread(target=lambda: purge(worker, ws))  # sign-in holds the write transaction:
+        t.start()  # the purge from another connection waits for it, then removes what it made
+        started.append(t)
         return real(n)
 
     monkeypatch.setattr(accounts.secrets, "token_urlsafe", token_urlsafe)
-    assert accounts.sign_in(st, "pat", "correct horse battery", 1000.0) is None
+    accounts.sign_in(st, "pat", "correct horse battery", 1000.0)
+    started[0].join(30)
     assert st.query("SELECT 1 FROM web_sessions") == []

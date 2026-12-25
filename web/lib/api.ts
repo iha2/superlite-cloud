@@ -47,6 +47,9 @@ export const api = {
     const r = await call("PUT", "/me/email", { email });
     return r.ok ? { me: r.json as Me } : errOf(r);
   },
+  /** Change your own password; the server signs out your other web sessions and keeps this one. */
+  changePassword: (current: string, password: string, confirm: string) =>
+    write("POST", "/me/password", { current, password, confirm }),
   invite: async (code: string): Promise<{ handle: string; email: string } | null> => {
     const r = await call("GET", `/invites/${enc(code)}`);
     return r.ok ? (r.json as { handle: string; email: string }) : null;

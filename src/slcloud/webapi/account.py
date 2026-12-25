@@ -157,6 +157,51 @@ async def me_email(request: Request):
     return await me(request)
 
 
+@router.post("/me/password")
+async def me_password(request: Request):
+    """Change your own password (any member). Every other web session ends; this browser stays signed in
+    on a fresh session id, so a copy of its old cookie stops working too.
+
+    Passwords are never logged, audited or echoed: the audit row names only the member.
+    """
+    who = need_session(request)
+    store, settings = deps_of(request)["store"], deps_of(request)["settings"]
+    b = await _body(request)
+    current, new, confirm = _s(b, "current"), _s(b, "password"), _s(b, "confirm")
+    if not current:
+        raise ApiError(400, "enter your current password")
+    if len(new) < accounts.MIN_PW:
+        raise ApiError(400, f"password must be at least {accounts.MIN_PW} characters")
+    if new != confirm:
+        raise ApiError(400, "the new passwords don't match")
+    try:
+        new.encode("utf-8")
+    except UnicodeEncodeError:  # a lone surrogate: scrypt can't take it
+        raise ApiError(400, "the new password has characters that can't be used") from None
+    old_sid, _ = request_sid(store, settings, request)  # the session need_session just accepted
+    if not old_sid:
+        raise ApiError(401, "unauthorized")
+    outcome, sid = await _offload(accounts.change_password, store, who.member, current, new, old_sid,
+                                  None, who.workspace)  # None: the clock starts in the worker, after the queue
+    # Whatever the outcome, the old sid may have been revoked meanwhile (a competing sign-in or change):
+    # never re-issue it as `__Host-sid` over the cookie that request set (common.reissue_host_cookie).
+    request.state.migrate_sid = None
+    if outcome == "wait":
+        raise ApiError(429, f"too many wrong passwords: try again in {accounts.WAIT // 60} minutes")
+    if outcome == "wrong":
+        raise ApiError(403, "current password is wrong")
+    if outcome != "ok" or not sid:
+        raise ApiError(409, "your session or account changed meanwhile: reload and try again")
+    resp = JSONResponse({}, headers={"Cache-Control": "no-store"})
+    url = settings.public_url
+    name = cookie_name(url)
+    resp.set_cookie(name, sid, max_age=MAX_AGE, httponly=True, samesite="strict",
+                    secure=url.lower().startswith("https://"), path="/")
+    if name != COOKIE:  # a leftover pre-migration plain `sid` now names a deleted session
+        resp.delete_cookie(COOKIE, path="/", httponly=True, samesite="strict")
+    return resp
+
+
 @router.get("/tokens")
 async def tokens(request: Request):
     who = need_session(request)

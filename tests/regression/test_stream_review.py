@@ -52,7 +52,7 @@ def test_workspace_route_distinguishes_omitted_and_explicit_cursors(monkeypatch)
     monkeypatch.setattr(routes, "need_session", lambda request: object())
     monkeypatch.setattr(routes, "deps_of", lambda request: {"engine": object(), "store": object()})
     monkeypatch.setattr(stream, "workspace_stream",
-                        lambda engine, store, who, after: JSONResponse({"after": after}))
+                        lambda engine, store, who, after, **kw: JSONResponse({"after": after}))
     app = FastAPI()
     app.include_router(routes.router)
     with TestClient(app) as client:
@@ -130,6 +130,37 @@ def test_idle_streams_release_anyio_worker_threads():
     asyncio.run(check())
 
 
+def _op_request(store, who):
+    import secrets
+    import time
+    from slcloud import accounts
+    sid = secrets.token_urlsafe(16)
+    store.exec("INSERT INTO web_sessions(sid_hash, member, expires) VALUES(?,?,?)",
+               (accounts._sha(sid), who.member, time.time() + 3600))
+    return Request({"type": "http", "method": "GET", "path": "/", "headers": [(b"cookie", f"sid={sid}".encode())]})
+
+
+def test_operator_stream_closes_when_its_session_is_gone(monkeypatch):
+    """adversary F1: a password change (or sign-out) elsewhere closes the operator's cookie stream too."""
+    from slcloud.webapi import operator_routes
+
+    store, engine, who, task = setup_streams()
+    operator.bootstrap(store, who.member)
+    monkeypatch.setattr(operator_routes, "_op_run", lambda request, name: ({"id": who.workspace}, who, who))
+    monkeypatch.setattr(operator_routes, "deps_of", lambda request: {"store": store, "engine": engine})
+    monkeypatch.setattr(stream.time, "sleep", lambda s: None)
+
+    async def check():
+        live = await operator_routes.op_run_events(_op_request(store, who), "ws", task.id, 0)
+        assert await one_frame(live) is not None  # flows while the session lives
+        request = _op_request(store, who)
+        store.exec("DELETE FROM web_sessions WHERE member=?", (who.member,))
+        gone = await operator_routes.op_run_events(request, "ws", task.id, 0)
+        assert await asyncio.wait_for(anext(gone.body_iterator, None), 3) is None
+
+    asyncio.run(check())
+
+
 def test_operator_idle_streams_release_workers_and_close_on_revocation(monkeypatch):
     from slcloud.webapi import operator_routes
     import anyio
@@ -139,7 +170,7 @@ def test_operator_idle_streams_release_workers_and_close_on_revocation(monkeypat
     monkeypatch.setattr(operator_routes, "_op_run",
                         lambda request, name: ({"id": who.workspace}, who, who))
     monkeypatch.setattr(operator_routes, "deps_of", lambda request: {"store": store, "engine": engine})
-    request = Request({"type": "http", "method": "GET", "path": "/", "headers": []})
+    request = _op_request(store, who)  # a cookie stream needs the web session it was opened with
     original_events = engine.events
     polls = []
 

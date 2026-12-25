@@ -20,7 +20,7 @@ from slcloud.auth import Principal
 from slcloud.errors import BadRequest, BadTransition, Conflict, Forbidden, NotFound, Rejected
 
 from .account import invite_email
-from .common import ApiError, deps_of, need_session
+from .common import ApiError, deps_of, need_session, session_check
 
 router = APIRouter()
 
@@ -200,9 +200,10 @@ async def op_run_events(request: Request, wid: str, ref: str = "", after: int = 
         return JSONResponse({"error": "not found"}, status_code=404)
     tid = task.id
     op = _mod("operator")
+    session_ok = session_check(store, d.get("settings"), request, who)
 
-    def alive() -> bool:  # closes when the operator loses the role or can no longer sign in
-        return stream._member_ok(store, who.member) and op.is_operator(store, who.member) and bool(
+    def alive() -> bool:  # closes when the operator loses the role, can no longer sign in, or its session ends
+        return stream._member_ok(store, who.member) and op.is_operator(store, who.member) and session_ok() and bool(
             store.query("SELECT 1 FROM tasks WHERE id=? AND workspace=?", (tid, ws["id"])))
 
     def finished() -> bool:

@@ -138,3 +138,14 @@ def test_nudge_needs_edit(env):
     assert stream.nudge(eng, st, who["chris"], "login_fix", "x") == (
         409, {"error": "login_fix was cancelled; cancelled runs are final"})
     assert stream.nudge(eng, st, who["other"], "chris/login_fix", "x")[0] == 404
+
+
+def test_cookie_streams_close_when_their_session_is_gone(env):
+    """A cookie stream whose web session was deleted (sign-out, password change) sends nothing more."""
+    st, eng, ids, who, run = env
+    st.exec("INSERT INTO events(task,kind,data,at) VALUES(?,?,?,?)",
+            (run.id, "tool", json.dumps({"step": 1, "tool": "Edit", "target": "a.py"}), "x"))
+    assert frames(stream.run_stream(eng, st, who["chris"], "login_fix", 0, session_ok=lambda: False)) == []
+    assert frames(stream.workspace_stream(eng, st, who["chris"], 0, session_ok=lambda: False)) == []
+    live = frames(stream.run_stream(eng, st, who["chris"], "login_fix", 0, session_ok=lambda: True), limit=2)
+    assert any("event: tool" in f for f in live)  # the same stream with a live session still flows
