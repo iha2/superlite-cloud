@@ -11,7 +11,7 @@ from collections.abc import Callable
 
 from slcloud.adapters import CLAUDE_ISOLATION
 from slcloud.drivers.agents import AgentTracker
-from slcloud.drivers.base import Driver, _json
+from slcloud.drivers.base import Driver, _count, _json
 
 _TARGETS = ("file_path", "path", "command", "pattern", "url", "query")
 NO_WORKTREE_TOOLS = ("EnterWorktree", "ExitWorktree")
@@ -94,7 +94,12 @@ class ClaudeDriver(Driver):
         self._turn_owed: set[str] = set()  # what was owed when the current turn started
         self._in_turn = False
         self._background: set[str] = set()  # background task ids still running, however they got there
-        self._unreported: set[str] = set()  # background tasks that ended; no later turn has ended yet
+        # Background tasks that ended, until a turn that started later ends. One that ends during a turn
+        # stays here even if that turn used its result: the stream does not tell, and claude may still
+        # start a turn for it.
+        self._unreported: set[str] = set()
+        self._nested_tools: set[str] = set()  # tool_use ids of subagents' own calls
+        self._nested: set[str] = set()  # their task ids: they report to the subagent, in no turn of ours
         self._reporting: set[str] = set()  # what was unreported when the current turn started
         self._req = 0
         self.on_resume: Callable[[int], None] | None = None  # nudges the agent read, oldest first
@@ -190,6 +195,9 @@ class ClaudeDriver(Driver):
                 for b in blocks:
                     if isinstance(b, dict) and b.get("type") == "tool_use" and isinstance(b.get("id"), str):
                         self._tools[b["id"]] = (str(b.get("name") or "tool"), self._clock())
+            elif kind == "assistant":
+                self._nested_tools.update(b["id"] for b in blocks if isinstance(b, dict)
+                                          and b.get("type") == "tool_use" and isinstance(b.get("id"), str))
             elif kind == "user":
                 text = _replayed_text(e)
                 if text is not None:
@@ -200,6 +208,9 @@ class ClaudeDriver(Driver):
                             self._drop_tool(b.get("tool_use_id"))
             elif kind == "system" and sub == "task_started":
                 tid, tool = e.get("task_id"), e.get("tool_use_id")
+                self._done.discard(tid)  # a resumed task keeps its id
+                if isinstance(tid, str) and (tool in self._nested_tools or _count(e.get("spawn_depth")) > 1):
+                    self._nested.add(tid)
                 # Claude sets the flag for shells and subagents; a monitor or workflow has none.
                 if isinstance(tid, str) and e.get("is_backgrounded") is not False:
                     self._background.add(tid)
@@ -244,6 +255,8 @@ class ClaudeDriver(Driver):
                 origin = e.get("origin") if isinstance(e.get("origin"), dict) else {}
                 if not self._in_turn:  # no turn start seen: the turn covers all that is owed
                     self._turn_owed = set(self._owed)
+                if not self._in_turn and origin.get("kind") == "task-notification":
+                    self._reporting = set(self._unreported)
                 if origin.get("kind") == "task-notification":
                     # The turn claude started to report what had ended by then; anything that ended
                     # during it still gets its own turn.
@@ -273,7 +286,9 @@ class ClaudeDriver(Driver):
         self._tasks.pop(task_id, None)
         if task_id in self._background:
             self._background.discard(task_id)
-            self._unreported.add(task_id)
+            if task_id not in self._nested:
+                self._unreported.add(task_id)
+                self._reporting.discard(task_id)  # it ran again: the current turn reports its first end
         if task_id in self._held:
             self._held.discard(task_id)
             self._owed.add(task_id)

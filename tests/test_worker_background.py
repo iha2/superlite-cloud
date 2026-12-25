@@ -1,7 +1,9 @@
 """claude -p with its stdin closed keeps running while background work (a subagent, Bash, Monitor) is
 going, and starts new turns as it finishes: the worker reads on to EOF, and the last turn counts."""
+import json
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -193,3 +195,68 @@ def test_cancel_while_lingering_stops_at_once(env):
     canceller.join()
     assert time.monotonic() - began < 20
     assert env.store.query("SELECT status FROM tasks WHERE id=?", (t.id,))[0]["status"] == "cancelled"
+
+
+def test_worker_stop_while_lingering_hands_nothing_back(env):
+    up = env.tmp / "up"
+    set_claude(env, FIRST + AUDIT + WAIT + f"open({str(up)!r}, 'w').close()\ntime.sleep(30)\n")
+    t = submit(env, "Fix the login redirect")
+    th = threading.Thread(target=worker.run_task, args=(t, env.deps))
+    th.start()
+    end = time.monotonic() + 20
+    while time.monotonic() < end and not up.exists():
+        time.sleep(0.02)
+    worker.stop_attempts(env.deps)
+    th.join(20)
+    assert not th.is_alive()
+    got = env.store.query("SELECT status, error FROM tasks WHERE id=?", (t.id,))[0]
+    assert (got["status"], got["error"]) == ("failed", worker.STOPPED)
+    assert not {"result", "handback"} & {k for k, _ in texts(env, t.id)}
+
+
+def track(*events):
+    d = ClaudeDriver(lambda argv: None)
+    for e in events:
+        d.observe(e if isinstance(e, str) else json.dumps(e))
+    return d
+
+
+def task(sub, **kw):
+    return {"type": "system", "subtype": sub, "task_id": "a1", **kw}
+
+
+START = task("task_started", tool_use_id="toolu_1", is_backgrounded=True)
+FRONT = task("task_started", tool_use_id="toolu_1", is_backgrounded=False)
+ENDED = task("task_notification", status="completed")
+MOVED = task("task_updated", patch={"is_backgrounded": True})
+TURN = {"type": "system", "subtype": "init"}
+RESULT = {"type": "result", "result": "ok", "is_error": False}
+
+
+@pytest.mark.parametrize("events, unfinished", [
+    ([TURN, START, RESULT], True),
+    ([TURN, START, RESULT, ENDED], True),
+    ([TURN, START, RESULT, ENDED, TURN, RESULT], False),
+    ([TURN, START, RESULT, ENDED, {**RESULT, "origin": {"kind": "task-notification"}}], False),  # no turn start seen
+    ([TURN, FRONT, ENDED, RESULT], False),
+    ([TURN, FRONT, MOVED, RESULT], True),  # moved to the background later
+    ([TURN, task("task_started", tool_use_id="toolu_1", task_type="monitor"), RESULT], True),  # no flag
+    # ended during the turn: claude may still start one to report it, so it stays unfinished
+    ([TURN, START, ENDED, RESULT], True),
+    # resumed under the same id, in front and then moved
+    ([TURN, START, RESULT, ENDED, TURN, FRONT, MOVED, RESULT], True),
+    # resumed and ended again inside the turn that reports its first end
+    ([TURN, START, RESULT, ENDED, TURN, START, ENDED, RESULT], True),
+    # a subagent's own shell: it reports to that subagent, not in a turn of the main session
+    ([TURN, {"type": "assistant", "parent_tool_use_id": "toolu_0", "message": {"content": [
+        {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {}}]}}, START, RESULT], True),
+    ([TURN, {"type": "assistant", "parent_tool_use_id": "toolu_0", "message": {"content": [
+        {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {}}]}}, START, ENDED, RESULT], False),
+])
+def test_what_counts_as_unfinished_background_work(events, unfinished):
+    assert track(*events).unfinished is unfinished
+
+
+def test_nested_subagents_leave_nothing_unfinished():
+    lines = (Path(__file__).parent / "fixtures" / "claude_stream_nested.jsonl").read_text().splitlines()
+    assert track(*lines).unfinished is False
