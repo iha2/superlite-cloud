@@ -49,6 +49,7 @@ class Driver:
     # work finishing): the worker then reads on to EOF, and asks `in_turn` whether a new turn started.
     lingers = False
     in_turn = False
+    unfinished = False  # background work still runs, or ended with no turn to report it yet
     handshake = False  # True when start() returns only after the agent answered (it has started)
     # True once the agent has shown it took the prompt: starting, or opening a session, shows nothing.
     # A driver that cannot tell leaves it False, and the text is sent again (a finished turn counts too).

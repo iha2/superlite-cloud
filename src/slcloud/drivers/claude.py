@@ -93,6 +93,9 @@ class ClaudeDriver(Driver):
         self._done: set[str] = set()  # task ids that ended
         self._turn_owed: set[str] = set()  # what was owed when the current turn started
         self._in_turn = False
+        self._background: set[str] = set()  # background task ids still running, however they got there
+        self._unreported: set[str] = set()  # background tasks that ended; no later turn has ended yet
+        self._reporting: set[str] = set()  # what was unreported when the current turn started
         self._req = 0
         self.on_resume: Callable[[int], None] | None = None  # nudges the agent read, oldest first
         self.on_notice: Callable[[str], None] | None = None
@@ -101,6 +104,11 @@ class ClaudeDriver(Driver):
     def in_turn(self) -> bool:
         """A turn started (claude's init or its own message) and its result has not arrived."""
         return self._in_turn
+
+    @property
+    def unfinished(self) -> bool:
+        with self._lock:
+            return bool(self._background or self._unreported)
 
     def start(self, prompt: str) -> None:
         with self._lock:
@@ -170,6 +178,7 @@ class ClaudeDriver(Driver):
             # can arrive between turns.
             if not self._in_turn and ((kind == "assistant" and top) or (kind == "system" and sub == "init")):
                 self._in_turn, self._turn_owed = True, set(self._owed)  # a turn starts
+                self._reporting = set(self._unreported)
             msg = e.get("message") if isinstance(e.get("message"), dict) else {}
             blocks = msg.get("content") if isinstance(msg.get("content"), list) else []
             # Its own message, or a turn that ended well, shows the prompt was taken even by a claude
@@ -191,6 +200,9 @@ class ClaudeDriver(Driver):
                             self._drop_tool(b.get("tool_use_id"))
             elif kind == "system" and sub == "task_started":
                 tid, tool = e.get("task_id"), e.get("tool_use_id")
+                # Claude sets the flag for shells and subagents; a monitor or workflow has none.
+                if isinstance(tid, str) and e.get("is_backgrounded") is not False:
+                    self._background.add(tid)
                 if isinstance(tid, str) and isinstance(tool, str) and not e.get("is_backgrounded") \
                         and tool in self._tools:
                     self._tasks[tid] = tool
@@ -198,6 +210,8 @@ class ClaudeDriver(Driver):
             elif kind == "system" and sub == "task_updated":
                 patch = e.get("patch") if isinstance(e.get("patch"), dict) else {}
                 tid = e.get("task_id")
+                if patch.get("is_backgrounded") and isinstance(tid, str) and tid not in self._done:
+                    self._background.add(tid)
                 if patch.get("is_backgrounded"):
                     tool = self._tasks.pop(tid, None)
                     if tool is not None and tool in self._asked.values() and tool not in self._refused \
@@ -234,7 +248,8 @@ class ClaudeDriver(Driver):
                     # The turn claude started to report what had ended by then; anything that ended
                     # during it still gets its own turn.
                     self._owed -= self._turn_owed
-                self._in_turn, self._turn_owed = False, set()
+                self._unreported -= self._reporting
+                self._in_turn, self._turn_owed, self._reporting = False, set(), set()
         if resumed and self.on_resume is not None:
             self.on_resume(resumed)
         if notice and self.on_notice is not None:
@@ -256,6 +271,9 @@ class ClaudeDriver(Driver):
     def _ended(self, task_id) -> None:
         self._done.add(task_id)
         self._tasks.pop(task_id, None)
+        if task_id in self._background:
+            self._background.discard(task_id)
+            self._unreported.add(task_id)
         if task_id in self._held:
             self._held.discard(task_id)
             self._owed.add(task_id)

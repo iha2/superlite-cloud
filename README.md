@@ -283,6 +283,8 @@ podman machine set --cpus 6 --memory 8192
 podman machine start
 ```
 
+On Windows with WSL (Podman's default there), set the size in `%UserProfile%\.wslconfig` instead: `memory=8GB` and `processors=6` under `[wsl2]`, then run `wsl --shutdown` and start the machine again. This limit holds for every WSL distribution.
+
 To use Podman only for sandboxes, set `SLCLOUD_DOCKER_BIN=podman` and point `DOCKER_HOST` at the Podman API socket, for example `DOCKER_HOST=unix:///run/user/1000/podman/podman.sock`. `podman info` prints the socket path. Sandboxes start with `--init`, which on Podman needs its init helper (`catatonit`) on the host. `DOCKER_HOST`, `DOCKER_CONTEXT`, `DOCKER_CONFIG`, `DOCKER_CERT_PATH` and `DOCKER_TLS_VERIFY` are passed through to the CLI. Job secrets are never passed to it except as `-e NAME` for the sandbox.
 
 ## Layout

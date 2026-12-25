@@ -2054,7 +2054,7 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
         pump = threading.Thread(target=_pump_nudges, args=(task, deps, driver, stop, secrets, cancel),
                                 daemon=True)
         pump.start()
-        end, stale = None, False  # stale: a later turn started, so the last result is not the outcome
+        end = None
         try:  # the limits hold through teardown too: agent jobs have no timeout of their own
             try:
                 for line in driver.lines():
@@ -2071,11 +2071,14 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
                             cap.feed(ev)
                             _announce(task, deps, ev, secrets)
                     if end and driver.lingers and driver.in_turn:
-                        end, stale = None, True
+                        end = None  # a later turn started: the last result is not the outcome
                     if cancel.is_set() or end == "error" or (end and not driver.lingers):
                         break
                     if end and not driver.stopped:
-                        driver.stop()  # claude exits once its background work is over; read until then
+                        # claude exits once its background work is over; read until then. Its input is
+                        # closed on another thread: a nudge write blocked on a full pipe holds it up.
+                        driver.stopped = True
+                        threading.Thread(target=driver.stop, daemon=True).start()
             finally:
                 stop.set()
                 pump.join(5)
@@ -2098,11 +2101,15 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
         if r is not None and r.timed_out:
             return _fail(task, deps, "timed out", box=box)
         res = driver.result()
-        # Killed from outside between turns while background work ran: the last result was interim.
-        killed = bool(driver.lingers and end == "done" and r is not None and r.code in _KILLED
-                      and not killing.is_set())
-        if end is None or killed:
-            return _fail(task, deps, _exit_reason(r, None if stale or killed else res.text), secrets, box=box)
+        # Died between turns, not by our own kill, with background work cut off: the last result was
+        # an interim one.
+        died = bool(end == "done" and driver.unfinished and r is not None and r.code != 0
+                    and not killing.is_set())
+        if end is None or died:
+            interim = driver.lingers and res.ok  # an earlier turn's answer, not why the agent died
+            return _fail(task, deps, _exit_reason(r, None if interim else res.text), secrets, box=box)
+        if dog.why and driver.unfinished:
+            eng.add_live_event(task.id, "notice", {"text": f"background work was stopped: {dog.why}"})
         if end == "error" or not res.ok:
             return _fail(task, deps, res.text or _exit_reason(r), secrets, box=box)
         final = mask(res.text or res.plan or "", secrets)
