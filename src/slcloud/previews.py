@@ -436,14 +436,21 @@ def verify(key: bytes, token: str, now: float) -> dict | None:
 
 # --- live-sandbox registry -----------------------------------------------
 
-def record_sandbox(store, task_id: str, container: str) -> None:
+def record_sandbox(store, task_id: str, container: str, attempt: tuple | None = None) -> None:
+    """With `attempt` (worker id, reopen count), record only while the run is running as that attempt:
+    one write, so a registration that comes late cannot follow the removal of its sandbox."""
     started = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    store.exec("INSERT OR REPLACE INTO sandboxes(task, container, started) VALUES(?,?,?)",
-               (task_id, container, started))
+    sql = "INSERT OR REPLACE INTO sandboxes(task, container, started) SELECT ?,?,?"
+    params = (task_id, container, started)
+    if attempt is not None:
+        sql += (" WHERE EXISTS(SELECT 1 FROM tasks WHERE id=? AND status='running' AND worker IS ? "
+                "AND COALESCE(reopens,0)=?)")
+        params += (task_id, *attempt)
+    store.exec(sql, params)
 
 
-# A row is recorded (on_name) before `docker run` creates its container, so a fresh row may name a
-# container the runtime does not know yet; rows younger than this are never cleared.
+# A row is recorded as `docker run` is started, so a fresh row may name a container the runtime does
+# not know yet; rows younger than this are never cleared.
 SANDBOX_GRACE_S = 120
 
 

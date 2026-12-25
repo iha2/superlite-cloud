@@ -13,7 +13,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from slcloud import app as slapp
-from slcloud import inventory, webapi
+from slcloud import capacity, inventory, pool, recovery, webapi, worker
 from slcloud.config import Settings
 from slcloud.sandbox import JobResult
 from slcloud.webapi import operator_routes
@@ -37,6 +37,26 @@ class Runner:
         if name in self.empty_versions:
             return JobResult(0, "", "", False)
         return JobResult(0, f"{name} sandbox-version\n", "", False)
+
+
+class _OneSlot:
+    def __init__(self, size):
+        self.thread = None
+
+    def __len__(self):
+        return int(bool(self.thread and self.thread.is_alive()))
+
+    def wait_free(self, timeout):
+        if self.thread:
+            self.thread.join(timeout)
+        return not (self.thread and self.thread.is_alive())
+
+    def run(self, task, fn):
+        self.thread = threading.Thread(target=fn, args=(task,), daemon=True)
+        self.thread.start()
+
+    def drain(self, timeout):
+        return self.wait_free(timeout)
 
 
 def test_sandbox_inventory_and_unavailable_state(tmp_path, monkeypatch):
@@ -113,19 +133,30 @@ def test_inventory_worker_probes_on_startup_and_on_request(tmp_path, monkeypatch
 
 def test_worker_publishes_inventory_while_running_task(tmp_path, monkeypatch):
     settings, runner = _settings(tmp_path), Runner()
-    done = threading.Event()
-    monkeypatch.setattr(slapp, "_parts", lambda settings, runner: (SimpleNamespace(runner=runner),))
+    done, published = threading.Event(), []
+    if os.environ.get("SUPERLITE_REAL") != "1":  # the other tasks' modules
+        monkeypatch.setattr(capacity, "limit", lambda n, m: (2, "test"))
+        monkeypatch.setattr(pool, "Pool", _OneSlot)
+        for mod, name, value in ((worker, "stop_attempts", []), (worker, "upkeep", None),
+                                 (recovery, "recover", []), (recovery, "remove_own", True)):
+            monkeypatch.setattr(mod, name, lambda *a, _v=value: _v, raising=False)
+    else:
+        runner.machine, runner.labelled, runner.remove = lambda: None, lambda: [], lambda name: True
 
-    def busy_task(deps):
-        deadline = time.monotonic() + 5
+    def busy_task(task, deps):
+        deadline = time.monotonic() + 30
         while inventory.read(settings.data_dir) is None and time.monotonic() < deadline:
             time.sleep(0.01)
+        published.append(inventory.read(settings.data_dir))
         done.set()
-        return True
 
-    monkeypatch.setattr(slapp, "loop_once", busy_task)
-    slapp.run_worker(settings, runner=runner, stop=done.is_set)
-    assert inventory.read(settings.data_dir)["cursor"] == "cursor-agent sandbox-version"
+    monkeypatch.setattr(worker, "run_task", busy_task)
+    store, _, engine, _ = slapp._parts(settings, runner)
+    engine.submit("ws", "https://example.com/a/b", "go", "claude", "main", owner="me")
+    deadline = time.monotonic() + 30
+    slapp.run_worker(settings, runner=runner, poll=0.01,
+                     stop=lambda: done.is_set() or time.monotonic() > deadline)
+    assert published[0]["cursor"] == "cursor-agent sandbox-version"
 
 
 def test_tokens_use_worker_report_not_server_commands(tmp_path, monkeypatch):

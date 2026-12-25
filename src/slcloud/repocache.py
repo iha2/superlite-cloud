@@ -6,12 +6,134 @@ import glob
 import hashlib
 import os
 import shutil
+import signal
 import subprocess
 import threading
+import time
 from contextlib import contextmanager
+
+from slcloud.sandbox import _signal_group
 
 _TIMEOUT = 600
 _SAFE = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor="]
+
+
+_END_GRACE = 1.0  # seconds git has to end by itself after SIGTERM, removing its lock files
+_END_KILL = 1.0  # seconds more for SIGKILL to take
+_bound = threading.local()  # .gits: the Gits this thread's host git runs through; .late: see late()
+
+
+class GitStopped(Exception):
+    """Host git was not started, or was ended, because the worker is stopping. Not a RuntimeError:
+    that is a git that failed, which callers take as an unreachable origin and fall back from."""
+
+
+class Gits:
+    """The host git processes of one worker, so that its stop can end them. Each leads its own process
+    group, which takes its helpers (git-remote-https, index-pack) with it."""
+
+    def __init__(self, closed: threading.Event, hold=None):
+        self._closed = closed  # the worker's start gate
+        self._hold = hold  # makes the ownership.GitLock each git inherits, so recovery can find it
+        self._ended = False
+        self._lock = threading.Lock()  # never held while waiting for a process
+        self._live: dict = {}  # process -> started under late()
+
+    def run(self, cmd: list[str], late: bool, *, input=None, timeout=None, check: bool = False,
+            capture_output: bool = False, **kw) -> subprocess.CompletedProcess:
+        """subprocess.run, listed for end()."""
+        if capture_output:
+            kw["stdout"] = kw["stderr"] = subprocess.PIPE
+        if input is not None:
+            kw["stdin"] = subprocess.PIPE
+        with self._lock:  # end() sees every git that was not refused
+            if not late and (self._ended or self._closed.is_set()):
+                raise GitStopped("the worker is stopping: git was not started")
+            held = self._hold() if self._hold else None
+            try:
+                p = subprocess.Popen(cmd, start_new_session=True,
+                                     **({"pass_fds": (held.fd,)} if held else {}), **kw)
+            except BaseException:
+                if held:
+                    held.release()
+                raise
+            self._live[p] = late
+        try:
+            with p:
+                try:
+                    if held:
+                        held.started(p.pid)
+                    out, err = p.communicate(input, timeout=timeout)
+                except BaseException:
+                    _signal_group(p, signal.SIGKILL)
+                    p.wait()
+                    raise
+        finally:
+            with self._lock:
+                self._live.pop(p, None)
+            if held:
+                held.release()
+        if p.returncode != 0 and getattr(p, "stopped", False):
+            raise GitStopped("the worker is stopping: git was ended")
+        if check and p.returncode != 0:
+            raise subprocess.CalledProcessError(p.returncode, cmd, out, err)
+        return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+
+    def end(self) -> bool:
+        """Refuse new gits, end the live ones with their groups and reap them: SIGTERM first (not one
+        started under late(), which the stop needs done), SIGKILL after _END_GRACE. False if one
+        outlived that."""
+        with self._lock:
+            self._ended = True
+        kill_at = time.monotonic() + _END_GRACE
+        seen, told = {}, set()
+        while True:
+            with self._lock:
+                seen.update(self._live)
+            seen = {p: late for p, late in seen.items() if p.poll() is None or _signal_group(p, 0)}
+            if not seen:
+                return True
+            now = time.monotonic()
+            if now >= kill_at + _END_KILL:
+                return False
+            for p, late in seen.items():
+                if now >= kill_at:
+                    p.stopped = True
+                    _signal_group(p, signal.SIGKILL)
+                elif not late and p not in told:
+                    told.add(p)
+                    p.stopped = True
+                    _signal_group(p, signal.SIGTERM)
+            time.sleep(0.01)
+
+
+@contextmanager
+def tracking(gits: Gits):
+    """Run this thread's host git through `gits`."""
+    before, _bound.gits = getattr(_bound, "gits", None), gits
+    try:
+        yield
+    finally:
+        _bound.gits = before
+
+
+@contextmanager
+def late():
+    """Host git that a stop itself needs, such as recording a push already made: it may start after
+    the gate closed, and gets _END_GRACE to finish."""
+    before, _bound.late = getattr(_bound, "late", False), True
+    try:
+        yield
+    finally:
+        _bound.late = before
+
+
+def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
+    """How host git is run: plain subprocess.run, except on a thread of a worker (see tracking)."""
+    gits = getattr(_bound, "gits", None)
+    if gits is None:
+        return subprocess.run(cmd, **kw)
+    return gits.run(cmd, getattr(_bound, "late", False), **kw)
 
 
 def _merge_git_config(base_env: dict, extra: dict) -> dict:
@@ -46,8 +168,7 @@ def _git(args: list[str], cwd: str | None = None, check: bool = True, *,
     if protocols is not None:
         env["GIT_ALLOW_PROTOCOL"] = protocols
     try:
-        p = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, text=True,
-                           timeout=_TIMEOUT)
+        p = run(["git", *args], cwd=cwd, env=env, capture_output=True, text=True, timeout=_TIMEOUT)
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"git {args[0]} timed out") from None
     if check and p.returncode != 0:
@@ -67,8 +188,9 @@ class RepoCache:
         if os.path.isdir(os.path.join(self.path, "objects")):
             return
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
-        _git(["init", "--bare", "-q", self.path])
-        _git(["-C", self.path, "remote", "add", "origin", self.repo])
+        with late():  # a stop between the two would leave a cache without origin for good
+            _git(["init", "--bare", "-q", self.path])
+            _git(["-C", self.path, "remote", "add", "origin", self.repo])
 
     @contextmanager
     def lock(self):

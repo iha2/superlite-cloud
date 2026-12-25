@@ -11,6 +11,7 @@ from fastapi import Request
 from fastapi.responses import Response
 from starlette.concurrency import run_in_threadpool
 
+from ..store import unpurged
 from .common import ApiError, audit, need_admin, need_session
 from .runs import _body, _s, mapped
 
@@ -176,8 +177,10 @@ def register(router, deps: dict) -> None:
                   if e in ("started", "waiting", "done", "failed")]
         hid = "wh_" + secrets.token_hex(6)
         import json
-        store.exec("INSERT INTO webhooks(id,workspace,url,secret,events) VALUES(?,?,?,?,?)",
-                   (hid, who.workspace, url, secret, json.dumps([f"run.{e}" for e in events])))
+        open_, params = unpurged(who.workspace)
+        if not store.exec(f"INSERT INTO webhooks(id,workspace,url,secret,events) SELECT ?,?,?,?,? WHERE {open_}",
+                          (hid, who.workspace, url, secret, json.dumps([f"run.{e}" for e in events]), *params)):
+            raise ApiError(404, "not found")
         return {"id": hid}
 
     @router.post("/webhooks/{hook_id}/test")

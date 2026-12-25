@@ -10,7 +10,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from .store import Store
+from .errors import NotFound
+from .store import Store, unpurged
 
 ROLES = ("admin", "member")
 PUBLIC_PATHS = frozenset({"/api/health", "/setup"})
@@ -47,8 +48,11 @@ def create_token(store: Store, workspace: str, role: str, member: str, name: str
     if role not in ROLES:
         raise ValueError(f"role must be one of {ROLES}")
     token = "slc_" + secrets.token_hex(16)
-    store.exec("INSERT INTO tokens(id,hash,workspace,role,member,name,created) VALUES(?,?,?,?,?,?,?)",
-               ("k_" + secrets.token_hex(4), _hash(token), workspace, role, member, name, _now()))
+    open_, params = unpurged(workspace)
+    if not store.exec("INSERT INTO tokens(id,hash,workspace,role,member,name,created) "
+                      f"SELECT ?,?,?,?,?,?,? WHERE {open_}",
+                      ("k_" + secrets.token_hex(4), _hash(token), workspace, role, member, name, _now(), *params)):
+        raise NotFound("workspace not found")
     return token
 
 

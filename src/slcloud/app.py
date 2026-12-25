@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from fastapi import FastAPI
 from starlette.concurrency import run_in_threadpool
 
-from . import accounts, auth, files, members, operator, preview, previews, setup, webapi, webproxy
+from . import accounts, auth, files, members, operator, preview, previews, setup, supervisor, webapi, webproxy
 from .api import create_app
 from .config import Settings
 from .engine import Engine
@@ -30,7 +30,7 @@ from .vault import Vault
 from .webapi import preview_auth
 from .webauth import CUTOVER_KEY
 from .webhooks import Notifier
-from .worker import Deps, loop_once
+from .worker import Deps
 
 
 def _parts(settings: Settings, runner=None):
@@ -242,9 +242,7 @@ def run_worker(settings: Settings, runner=None, poll: float = 2.0, stop=lambda: 
                                         daemon=True)
     inventory_thread.start()
     try:
-        while not stop():
-            if not loop_once(deps):
-                time.sleep(poll)
+        supervisor.serve(deps, poll, stop)
     except KeyboardInterrupt:
         pass
     finally:

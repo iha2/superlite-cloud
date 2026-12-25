@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import os
 import sqlite3
 import threading
@@ -37,9 +39,25 @@ def _version() -> str:
             return "0.0.0"
 
 
+def purged_as(workspace: str) -> str:
+    """The name a purge records a workspace under in the audit, which outlives its row and is not its id."""
+    return "ws_" + hashlib.sha256(workspace.encode()).hexdigest()[:8]
+
+
+def unpurged(workspace: str) -> tuple[str, tuple]:
+    """(SQL condition, its parameters): false once a purge of `workspace` has begun, in any process. Put it
+    in the statement or transaction that adds a row, so no purge comes between. A workspace with no row
+    passes unless a purge of it is on record."""
+    return ("NOT EXISTS (SELECT 1 FROM workspaces WHERE id=? AND purging IS NOT NULL) AND "
+            "(EXISTS (SELECT 1 FROM workspaces WHERE id=?) OR NOT EXISTS "
+            "(SELECT 1 FROM audit WHERE action='workspace.purge' AND workspace=?))",
+            (workspace, workspace, purged_as(workspace)))
+
+
 class Store:
     def __init__(self, path: str, migrate: bool = True):
         self._lock = threading.RLock()
+        self._local = threading.local()  # .after: see unlocked()
         self.path = path
         self._db = sqlite3.connect(path, check_same_thread=False, timeout=30)
         self._db.row_factory = sqlite3.Row
@@ -53,6 +71,46 @@ class Store:
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks'").fetchone())
                 self._db.executescript(SCHEMA)
                 self._db.commit()
+
+    def unlocked(self, fn) -> None:
+        """Call `fn` now, or, inside `briefly`, once this thread has let the lock go: for slow work that
+        must not keep the other threads waiting."""
+        after = getattr(self._local, "after", None)
+        if after is None:
+            fn()
+        else:
+            after.append(fn)
+
+    @contextlib.contextmanager
+    def briefly(self, seconds: float):
+        """For a caller that must not be kept waiting: inside the block, wait at most `seconds` for this
+        process's lock and then for the database's write lock, raising sqlite3.OperationalError
+        ("database is locked"). The usual timeout is back before the lock is free for other threads."""
+        outer = getattr(self._local, "after", None) is None
+        if outer:
+            self._local.after = []
+        try:
+            with self._held(seconds):
+                yield
+        finally:
+            if outer:
+                after, self._local.after = self._local.after, None
+                for fn in after:
+                    fn()
+
+    @contextlib.contextmanager
+    def _held(self, seconds: float):
+        if not self._lock.acquire(timeout=seconds):
+            raise sqlite3.OperationalError("database is locked: another thread is using the store")
+        try:
+            usual = self._db.execute("PRAGMA busy_timeout").fetchone()[0]
+            self._db.execute(f"PRAGMA busy_timeout={int(seconds * 1000)}")
+            try:
+                yield
+            finally:
+                self._db.execute(f"PRAGMA busy_timeout={int(usual)}")
+        finally:
+            self._lock.release()
 
     def query(self, sql: str, params: tuple = ()) -> list[dict]:
         with self._lock:

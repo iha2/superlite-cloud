@@ -76,7 +76,10 @@ class RpcDriver(Driver):
                     box.append(msg)
                     ev.set()
                     continue
+                if self._skip(msg):
+                    continue
                 self._note_usage(msg)
+                self._note_accepted(msg)
                 self._q.put(line)
                 if self._finished(msg):
                     break
@@ -90,8 +93,15 @@ class RpcDriver(Driver):
     def _finished(self, msg) -> bool:
         return False
 
+    def _skip(self, msg) -> bool:
+        """Hook, on the reader thread: a message that is no part of this run, so nothing sees it."""
+        return False
+
     def _note_usage(self, msg) -> None:
         """Hook: read token usage off one message from the agent. Never raises."""
+
+    def _note_accepted(self, msg) -> None:
+        """Hook, on the reader thread and in order: set `accepted` once the agent has the prompt."""
 
     def _launch(self) -> None:
         self.proc = self._start(list(self.cmd))
@@ -134,6 +144,15 @@ class CodexDriver(RpcDriver):
                  slug: str | None = None, workdir: str = "/work") -> None:
         super().__init__(start, session, slug, workdir)
         self._turn_usage: dict[str, dict] = {}
+        self._prompted = False  # turn/start was sent; its items, not the thread's, show it was taken
+
+    def _sent_prompt(self, rid: int) -> None:
+        self._prompted = True
+
+    def _note_accepted(self, msg) -> None:
+        # turn/start's answer and turn/started say a turn opened; an item says its input is in it.
+        if self._prompted and isinstance(msg, dict) and str(msg.get("method", "")).startswith("item/"):
+            self.accepted = True
 
     def start(self, prompt: str) -> None:
         self._launch()
@@ -148,7 +167,8 @@ class CodexDriver(RpcDriver):
             if isinstance(res.get("model"), str):
                 self._model = res["model"]
             self._send("turn/start", {"threadId": self.session,
-                                      "input": [{"type": "text", "text": prompt}]}, track=False)
+                                      "input": [{"type": "text", "text": prompt}]}, track=False,
+                       on_id=self._sent_prompt)
         except BaseException:
             self.stop()  # the sandbox is already running; never leave it behind
             raise

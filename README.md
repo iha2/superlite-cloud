@@ -212,6 +212,7 @@ Set these in `.env`. Provider keys are never set here: store them with `slcloud 
 | `SLCLOUD_DOCKER_BIN` | `docker` | The container CLI for sandboxes: `docker` or `podman` |
 | `SLCLOUD_DOCKER_SOCK` | `/var/run/docker.sock` | Host socket mounted into the worker. For Podman: `/run/user/<uid>/podman/podman.sock` |
 | `SLCLOUD_WORKER_IMAGE` | `slcloud-worker:0.1.0` | The sandbox image |
+| `SLCLOUD_MAX_RUNS` | automatic | How many runs the worker runs at once, a whole number >= 1. Unset, the limit is at least 10, and more on bigger machines (CPUs / 2 or memory / 4 GB, whichever is lower). Each run may use up to 2 CPUs and 4 GB, so set it lower on a small machine. A bad value stops both the worker and the server at start. |
 | `SLCLOUD_PREVIEW_DOMAIN` | `preview.<host of SLCLOUD_URL>` | Domain for run preview URLs, see "Run previews" |
 | `SLCLOUD_SANDBOX_NETWORK` | empty (Compose sets `slcloud-sandbox`) | Container network sandboxes join, so the server can reach their dev servers |
 | `SLCLOUD_SANDBOX_SUBNET` | empty (Compose sets `10.89.42.0/24`) | That network's subnet. The server refuses requests that come from it |
@@ -221,6 +222,18 @@ mode) and publishes its agent versions in the shared data directory. The operato
 reports inventory as unavailable when no recent worker report is available. If workers use
 different sandbox images, the page reflects the most recent report, not a guarantee about
 every worker.
+
+### Several runs at once
+
+The worker runs several runs in parallel, each in its own sandbox. A queued run starts as soon as a slot is free, and a run that waits for your approval or answer holds no slot. All workers must run on the same host.
+
+| How the worker stopped | What happens to its live runs |
+|---|---|
+| You stopped it (`compose stop`, `down`, `restart`, a redeploy, Ctrl-C) | The agents are stopped. Each run becomes `failed` with `the worker was stopped; nudge this run to continue`. The checkout is kept, and a nudge reopens the run. |
+| Crash, `kill -9`, out of memory | On the next start the worker removes the leftover sandbox, queues the run again and continues it in the kept checkout. The feed gets a notice. |
+| A crash interrupts the same run a 3rd time | `failed` with `the worker crashed 3 times during this run; nudge it to continue`. A nudge resets the count. |
+
+A crash counts against every run that was live, because the worker cannot tell which one caused it.
 
 Repository access checks ignore global Git and SSH configuration to prevent URL rewrites and
 other Git settings from bypassing network safeguards. HTTPS checks honor the process
@@ -262,7 +275,7 @@ sudo chown -R "$USER": "${SLCLOUD_DATA:-/srv/slcloud/data}" "${SLCLOUD_WORK:-/sr
 sudo chcon -R -t container_file_t "${SLCLOUD_DATA:-/srv/slcloud/data}" "${SLCLOUD_WORK:-/srv/slcloud/work}"
 ```
 
-To use Podman only for sandboxes, set `SLCLOUD_DOCKER_BIN=podman` and point `DOCKER_HOST` at the Podman API socket, for example `DOCKER_HOST=unix:///run/user/1000/podman/podman.sock`. `podman info` prints the socket path. `DOCKER_HOST`, `DOCKER_CONTEXT`, `DOCKER_CONFIG`, `DOCKER_CERT_PATH` and `DOCKER_TLS_VERIFY` are passed through to the CLI. Job secrets are never passed to it except as `-e NAME` for the sandbox.
+To use Podman only for sandboxes, set `SLCLOUD_DOCKER_BIN=podman` and point `DOCKER_HOST` at the Podman API socket, for example `DOCKER_HOST=unix:///run/user/1000/podman/podman.sock`. `podman info` prints the socket path. Sandboxes start with `--init`, which on Podman needs its init helper (`catatonit`) on the host. `DOCKER_HOST`, `DOCKER_CONTEXT`, `DOCKER_CONFIG`, `DOCKER_CERT_PATH` and `DOCKER_TLS_VERIFY` are passed through to the CLI. Job secrets are never passed to it except as `-e NAME` for the sandbox.
 
 ## Layout
 

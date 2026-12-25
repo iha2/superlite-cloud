@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import hashlib
 import os
-from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 
 from .errors import Conflict, Forbidden, NotFound
+from .store import purged_as
 
 GRACE_DAYS = 30
 _FMT = "%Y-%m-%dT%H:%M:%SZ"
@@ -144,11 +143,16 @@ def undo_delete(store, wid: str, by: str) -> dict:
         _need_op(store, by)
         ws = _ws(store, wid)
         name = ws["name"]
+        if ws["purging"]:  # its artifacts are going: as once it is gone
+            raise NotFound("workspace not found")
         if not ws["deleted_at"]:
             raise Conflict("workspace is not deleted")
         if ws["purge_at"] <= _iso(_now()):
             raise Conflict("the undo window has passed")
-        store.exec("UPDATE workspaces SET deleted_at=NULL, purge_at=NULL WHERE id=?", (ws["id"],))
+        # Checked again in the write: a purge in another process may have marked it since.
+        if not store.exec("UPDATE workspaces SET deleted_at=NULL, purge_at=NULL WHERE id=? AND purging IS NULL",
+                          (ws["id"],)):
+            raise NotFound("workspace not found")
         _audit(store, by, ws["id"], "workspace.restore", name)
         return {"id": ws["id"], "name": name, "deleted_at": None, "purge_at": None}
 
@@ -157,7 +161,11 @@ def purge_due(store, now: str, data_dir: str | None = None) -> list[str]:
     """Remove workspaces whose purge_at has passed; run_metrics rows stay, anonymised.
 
     Also drops the run_usage rows, run bundle files and run refs of the purged runs. `data_dir` locates the
-    repo caches; it defaults to the folder of the database file."""
+    repo caches; it defaults to the folder of the database file.
+
+    The git and file work runs outside the store lock, which the whole worker waits on. A workspace is
+    first marked, so nothing restores it or starts a run in it from then on; a purge cut short keeps the
+    mark and is finished by a later call."""
     if data_dir is None:
         data_dir = "" if store.path == ":memory:" else os.path.dirname(store.path)
     done = []
@@ -165,56 +173,60 @@ def purge_due(store, now: str, data_dir: str | None = None) -> list[str]:
     candidates = store.query("SELECT id FROM workspaces WHERE deleted_at IS NOT NULL AND purge_at<=?", (now,))
     for candidate in candidates:
         w = candidate["id"]
-        while True:
-            runs = store.query("SELECT id, repo FROM tasks WHERE workspace=?", (w,))
-            caches = {}
-            if data_dir:
-                for r in runs:
-                    cache = runviews._artifact_cache(data_dir, w, r["repo"] or "")
-                    if cache is not None:
-                        caches[r["id"]] = cache
-            retry = False
-            with ExitStack() as locks:
-                for cache in sorted({c.path: c for c in caches.values()}.values(), key=lambda c: c.path):
-                    locks.enter_context(cache.lock())
-                with store._lock:
-                    ws = store.query(
-                        "SELECT name FROM workspaces WHERE id=? AND deleted_at IS NOT NULL AND purge_at<=?",
-                        (w, now))
-                    if not ws:
-                        break
-                    current_runs = store.query("SELECT id FROM tasks WHERE workspace=?", (w,))
-                    if {r["id"] for r in current_runs} != {r["id"] for r in runs}:
-                        retry = True
-                    else:
-                        if data_dir:
-                            # Lock caches before the store: publication uses that same order.
-                            for r in runs:
-                                runviews._drop_run_artifacts_locked(
-                                    data_dir, w, r["repo"] or "", r["id"], caches.get(r["id"]))
-                        name = ws[0]["name"]
-                        anon = "ws_" + hashlib.sha256(w.encode()).hexdigest()[:8]
-                        mem = "(SELECT id FROM members WHERE workspace=?)"
-                        tsk = "(SELECT id FROM tasks WHERE workspace=?)"
-                        store.exec("UPDATE run_metrics SET workspace=?, started_by=NULL, owner=NULL, repo=NULL WHERE workspace=?",
-                                   (anon, w))
-                        for t in ("events", "nudges", "run_shares", "task_files", "notices"):
-                            col = "task_id" if t == "task_files" else "task"
-                            store.exec(f"DELETE FROM {t} WHERE {col} IN {tsk}", (w,))
-                        store.exec(f"DELETE FROM run_usage WHERE task IN {tsk}", (w,))
-                        store.exec(f"DELETE FROM notices WHERE member IN {mem}", (w,))
-                        store.exec(f"DELETE FROM run_shares WHERE member IN {mem}", (w,))
-                        store.exec(f"DELETE FROM web_sessions WHERE member IN {mem}", (w,))
-                        store.exec(f"DELETE FROM learn_rows WHERE member IN {mem}", (w,))
-                        store.exec(f"DELETE FROM operators WHERE member IN {mem}", (w,))
-                        store.exec(f"DELETE FROM git_credentials WHERE member IN {mem}", (w,))  # sealed tokens
-                        for t in ("tasks", "tokens", "invites", "keys", "webhooks", "lessons", "repos",
-                                  "learn_rows", "members"):
-                            store.exec(f"DELETE FROM {t} WHERE workspace=?", (w,))
-                        store.exec("DELETE FROM workspaces WHERE id=?", (w,))
-                        _audit(store, "system", anon, "workspace.purge", name)
-                        done.append(name)
-            if retry:
-                continue
-            break
+        # One statement: still due, and marked, or neither.
+        if not store.exec("UPDATE workspaces SET purging=COALESCE(purging,?) "
+                          "WHERE id=? AND deleted_at IS NOT NULL AND purge_at<=?", (now, w, now)):
+            continue
+        cleaned: set = set()
+        name, more = None, True
+        while more:
+            for r in store.query("SELECT id, repo FROM tasks WHERE workspace=?", (w,)):
+                if data_dir and (r["id"], r["repo"]) not in cleaned:
+                    runviews._drop_run_artifacts(data_dir, w, r["repo"] or "", r["id"])
+                cleaned.add((r["id"], r["repo"]))
+            name, more = _purge_rows(store, w, cleaned)
+        if name is not None:
+            done.append(name)
     return done
+
+
+def _purge_rows(store, w: str, cleaned: set) -> tuple[str | None, bool]:
+    """Delete the rows of a marked workspace in one transaction: (its name, False). (None, True) if it
+    has a run whose artifacts are not `cleaned`; (None, False) if it is gone already."""
+    with store._lock:
+        db = store._db
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            ws = db.execute("SELECT name FROM workspaces WHERE id=? AND purging IS NOT NULL", (w,)).fetchone()
+            runs = db.execute("SELECT id, repo FROM tasks WHERE workspace=?", (w,)).fetchall()
+            more = ws is not None and any((r["id"], r["repo"]) not in cleaned for r in runs)
+            if ws is None or more:
+                db.rollback()
+                return None, more
+            name = ws["name"]
+            anon = purged_as(w)
+            mem = "(SELECT id FROM members WHERE workspace=?)"
+            tsk = "(SELECT id FROM tasks WHERE workspace=?)"
+            db.execute("UPDATE run_metrics SET workspace=?, started_by=NULL, owner=NULL, repo=NULL WHERE workspace=?",
+                       (anon, w))
+            for t in ("events", "nudges", "run_shares", "task_files", "notices"):
+                col = "task_id" if t == "task_files" else "task"
+                db.execute(f"DELETE FROM {t} WHERE {col} IN {tsk}", (w,))
+            db.execute(f"DELETE FROM run_usage WHERE task IN {tsk}", (w,))
+            db.execute(f"DELETE FROM notices WHERE member IN {mem}", (w,))
+            db.execute(f"DELETE FROM run_shares WHERE member IN {mem}", (w,))
+            db.execute(f"DELETE FROM web_sessions WHERE member IN {mem}", (w,))
+            db.execute(f"DELETE FROM learn_rows WHERE member IN {mem}", (w,))
+            db.execute(f"DELETE FROM operators WHERE member IN {mem}", (w,))
+            db.execute(f"DELETE FROM git_credentials WHERE member IN {mem}", (w,))  # sealed tokens
+            for t in ("tasks", "tokens", "invites", "keys", "webhooks", "lessons", "repos",
+                      "learn_rows", "members"):
+                db.execute(f"DELETE FROM {t} WHERE workspace=?", (w,))
+            db.execute("DELETE FROM workspaces WHERE id=?", (w,))
+            db.execute("INSERT INTO audit(at,actor,workspace,action,target,detail) VALUES(?,?,?,?,?,?)",
+                       (_iso(_now()), "system", anon, "workspace.purge", name, ""))
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+    return name, False

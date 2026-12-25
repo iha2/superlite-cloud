@@ -175,15 +175,17 @@ def add_repo(store, workspace: str, url: str, by: str, *, verify: bool = False) 
     return next(r for r in list_repos(store, workspace) if _key(r["url"]) == _key(u) and r["source"] == "added")
 
 
-def list_repo(store, workspace: str, url: str, by: str | None) -> None:
-    """Put a canonical URL on the workspace list, unchecked, unless it is there already."""
+def list_repo(store, workspace: str, url: str, by: str | None, *, db=None) -> None:
+    """Put a canonical URL on the workspace list, unchecked, unless it is there already. `db`: the
+    caller's open write transaction, which the row then joins."""
     with store._lock:
         if any(_key(r["url"]) == _key(url) for r in store.query("SELECT url FROM repos WHERE workspace=?",
                                                                   (workspace,))):
             return
         name = url.rsplit("/", 1)[-1].rsplit(":", 1)[-1]
-        store.exec("INSERT INTO repos(workspace,url,name,added_by,checked_at,default_branch,read_ok,push_ok,error) "
-                   "VALUES(?,?,?,?,NULL,NULL,NULL,NULL,NULL)", (workspace, url, name, by))
+        write = db.execute if db is not None else store.exec
+        write("INSERT INTO repos(workspace,url,name,added_by,checked_at,default_branch,read_ok,push_ok,error) "
+              "VALUES(?,?,?,?,NULL,NULL,NULL,NULL,NULL)", (workspace, url, name, by))
 
 
 def remove_repo(store, workspace: str, url: str) -> None:

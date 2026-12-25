@@ -11,11 +11,13 @@ _TARGETS = ("path", "file_path", "command", "pattern")
 
 class CursorDriver(Driver):
     name = "cursor"
+    acks = True
 
     def __init__(self, start, session: str | None = None, slug: str | None = None,
                  workdir: str = "/work") -> None:
         super().__init__(start, session, slug, workdir)
         self.queue: list[str] = []
+        self._nudges = 0  # nudges put into a turn so far
         self._qlock = threading.Lock()
         # Called with the number of queued nudges once the resumed turn has started.
         self.on_resume: Callable[[int], None] | None = None
@@ -30,6 +32,7 @@ class CursorDriver(Driver):
         return text
 
     def start(self, prompt: str) -> None:
+        self._open = (None, prompt, 0, 0)
         self.proc = self._start(self.argv(prompt))
 
     def nudge(self, text: str) -> str:
@@ -50,7 +53,14 @@ class CursorDriver(Driver):
                 if self.stopped or not self.queue:
                     return
                 batch, self.queue = self.queue, []
-            self.proc = self._start(self.argv("\n\n".join(batch)))
+            # A turn that showed no sign of taking its text leaves it to this one.
+            text, lo = "\n\n".join(batch), self._nudges
+            left = self._close_open()
+            if left is not None:
+                text, lo = f"{left[0]}\n\n{text}", left[1]
+            self._nudges += len(batch)
+            self._open = (None, text, lo, self._nudges)  # as argv: nothing says it was read yet
+            self.proc = self._start(self.argv(text))
             if self.on_resume is not None:
                 self.on_resume(len(batch))
 
@@ -64,6 +74,11 @@ class CursorDriver(Driver):
         if not e:
             return
         self._stream_usage(e)
+        # cursor-agent acknowledges no prompt: only the model's own output, or a good result, shows it.
+        if e.get("type") in ("assistant", "thinking", "tool_call") \
+                or (e.get("type") == "result" and not e.get("is_error")):
+            self.accepted = True
+            self._take()
         if isinstance(e.get("session_id"), str):
             self.session = e["session_id"]
         if e.get("type") == "result" and isinstance(e.get("result"), str):

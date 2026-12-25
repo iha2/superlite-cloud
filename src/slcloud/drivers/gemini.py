@@ -3,20 +3,60 @@ from __future__ import annotations
 
 from slcloud.drivers.codex import RpcDriver, RpcError, _parse
 
+# session/update kinds only the model's work produces
+_WORK = ("agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan")
+
 
 class GeminiDriver(RpcDriver):
+    """A nudge cancels the running prompt and sends a new one. Whether gemini keeps a cancelled prompt it
+    showed no work on is not known, so for the worker such a prompt's text goes in front of the nudge in the
+    new one."""
+
     cmd = ["gemini", "--experimental-acp"]
     cwd = "/work"
+    acks = True
 
-    def _prompt(self, text: str) -> int:
+    def _prompt(self, text: str, lo: int = 0, hi: int = 0) -> int:
         # The id becomes current under the send lock, before the request is written, so the
         # reader can never see its response while an older prompt is still the current one.
         return self._send("session/prompt", {"sessionId": self.session,
                                              "prompt": [{"type": "text", "text": text}]},
-                          track=False, on_id=self._set_prompt)
+                          track=False, on_id=lambda rid: self._set_prompt(rid, text, lo, hi))
 
-    def _set_prompt(self, rid: int) -> None:
-        self._last_prompt = rid
+    def __init__(self, start, session: str | None = None, slug: str | None = None,
+                 workdir: str = "/work") -> None:
+        super().__init__(start, session, slug, workdir)
+        self._last_prompt = 0
+        self._prompted = False  # a prompt was sent: updates before it are a loaded session's history
+        self._cancelled_ids: set[int] = set()  # prompts a nudge cancelled that have not answered yet
+        self._nudges = 0  # nudges sent so far
+
+    def _set_prompt(self, rid: int, text: str, lo: int, hi: int) -> None:
+        with self._open_lock:
+            self._open = (rid, text, lo, hi)
+        self._last_prompt, self._prompted = rid, True
+
+    def _skip(self, msg) -> bool:
+        # session/load replays the old conversation before it answers, and the first prompt is sent only
+        # once the reader, this thread, has passed that answer on: none of the replay is this turn's.
+        return not self._prompted and isinstance(msg, dict) and msg.get("method") == "session/update"
+
+    def _note_accepted(self, msg) -> None:
+        if not self._prompted or not isinstance(msg, dict):
+            return
+        if "method" not in msg:
+            rid = msg.get("id")
+            self._cancelled_ids.discard(rid)
+            result = msg.get("result")
+            if rid is not None and isinstance(result, dict) and result.get("stopReason") != "cancelled":
+                self._take(rid)  # only the open prompt's: a cancelled one's late answer acks nothing
+            return
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+        update = params.get("update") if isinstance(params.get("update"), dict) else {}
+        if msg["method"] == "session/update" and update.get("sessionUpdate") in _WORK:
+            self.accepted = True
+            if not self._cancelled_ids:  # until then it may be the cancelled prompt's work
+                self._take()
 
     def start(self, prompt: str) -> None:
         self._last_prompt = 0
@@ -37,10 +77,21 @@ class GeminiDriver(RpcDriver):
         if self.proc is None or self.stopped:
             return "unsupported"
         try:
+            lo = self._nudges
+            left = self._close_open()
+            # Cancelled before any work on it: said again, ahead of the nudge, when a caller counts what
+            # the agent took (the worker wires on_ack; a bare driver sends the nudge alone).
+            if left is not None and self.on_ack is not None:
+                text, lo = f"{left[0]}\n\n{text}", left[1]
             with self._lock:
+                if self._last_prompt:
+                    self._cancelled_ids.add(self._last_prompt)
                 self._last_prompt = 0  # the cancelled prompt's response is no longer the end
             self._send("session/cancel", {"sessionId": self.session}, notify=True)
-            self._prompt(text)
+            self._prompt(text, lo, self._nudges + 1)
+            self._nudges += 1
+        except (OSError, ValueError):  # the pipe is gone: this says nothing about nudges
+            return "failed"
         except Exception:
             return "unsupported"
         return "delivered"
