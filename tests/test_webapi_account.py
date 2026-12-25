@@ -884,8 +884,10 @@ def test_revoked_legacy_sid_is_never_reissued_by_any_route(tmp_path, monkeypatch
 
 
 def test_sign_in_cannot_create_a_session_after_a_password_change_on_another_connection(tmp_path, monkeypatch):
-    """review: Copilot. A sign-in that verified the old hash on one Store connection must not insert a
-    session after another connection changed the password and deleted every session."""
+    """review: Copilot. A password change on another Store connection must not land between a sign-in's
+    hash recheck and its session insert: the change waits for the sign-in's write transaction, then deletes
+    the session it made, so no session outlives the old password."""
+    import threading
     import time as _t
     path = str(tmp_path / "h.db")
     s1, s2 = Store(path), Store(path)
@@ -893,16 +895,22 @@ def test_sign_in_cannot_create_a_session_after_a_password_change_on_another_conn
     bob = members.create_member(s1, ws, "bob", "bob@example.com", "member")
     s1.exec("UPDATE members SET password=? WHERE id=?", (accounts.hash_password(PW), bob))
     cur = accounts.sign_in(s1, "bob", PW, _t.time())
-    real = accounts.verify
-    done = []
+    real, started, result = accounts._misses, [], {}
 
-    def verify_then_change(pw, h):
-        ok = real(pw, h)
-        if not done:  # the change lands on the other connection after the hash was read
-            done.append(1)
-            assert accounts.change_password(s2, bob, PW, "a-brand-new-password", cur, None, ws)[0] == "ok"
-        return ok
+    def misses_then_change(store, handle, now):  # runs after the recheck, before the session insert
+        if not started:
+            started.append(1)
+            t = threading.Thread(target=lambda: result.update(
+                r=accounts.change_password(s2, bob, PW, "a-brand-new-password", cur, None, ws)))
+            t.start()
+            t.join(0.5)  # an unserialized change would finish here, before the insert
+            result["early"] = not t.is_alive()
+            result["t"] = t
+        return real(store, handle, now)
 
-    monkeypatch.setattr(accounts, "verify", verify_then_change)
-    assert accounts.sign_in(s1, "bob", PW, _t.time()) is None  # old password no longer valid
+    monkeypatch.setattr(accounts, "_misses", misses_then_change)
+    sid = accounts.sign_in(s1, "bob", PW, _t.time())
+    result["t"].join(30)
+    assert sid and result["early"] is False and result["r"][0] == "ok"
+    assert accounts.session_member(s1, sid, _t.time()) is None  # the change deleted it
     assert len(s1.query("SELECT 1 FROM web_sessions WHERE member=?", (bob,))) == 1  # only the change's own
