@@ -670,13 +670,21 @@ def _session_alive(deps: Deps, task, run_dir: str, session: str | None) -> bool:
     return got is not False
 
 
+_KILLED = (137, -9)  # SIGKILL, as a container and as a local process report it
+# claude prints this on every resumed container (only /root/.claude is mounted); it is harmless.
+_CONFIG_NOISE = re.compile(r"\s*(Claude configuration file not found at:|A backup file exists at:|"
+                           r"You can manually restore it by running:).*\.claude\.json")
+
+
 def _exit_reason(r, text: str | None = None) -> str:
     """A short reason for an agent that failed: its exit code and the tail of its stderr."""
     code = getattr(r, "code", None)
     head = f"agent failed (exit {code})" if code is not None else "agent failed"
+    if code in _KILLED:
+        head = f"agent was killed (exit {code}), probably because the machine ran out of memory"
     detail = (text or "").strip()[:400]
     if not detail and r is not None and r.stderr:
-        lines = [ln for ln in r.stderr.strip().splitlines() if ln.strip()]
+        lines = [ln for ln in r.stderr.strip().splitlines() if ln.strip() and not _CONFIG_NOISE.match(ln)]
         detail = "\n".join(lines[-5:])[-400:]
     return redact(f"{head}: {detail}" if detail else head)
 
@@ -2046,7 +2054,7 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
         pump = threading.Thread(target=_pump_nudges, args=(task, deps, driver, stop, secrets, cancel),
                                 daemon=True)
         pump.start()
-        end = None
+        end, stale = None, False  # stale: a later turn started, so the last result is not the outcome
         try:  # the limits hold through teardown too: agent jobs have no timeout of their own
             try:
                 for line in driver.lines():
@@ -2062,8 +2070,12 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
                         if _turn_end(ev) is None:
                             cap.feed(ev)
                             _announce(task, deps, ev, secrets)
-                    if end or cancel.is_set():
+                    if end and driver.lingers and driver.in_turn:
+                        end, stale = None, True
+                    if cancel.is_set() or end == "error" or (end and not driver.lingers):
                         break
+                    if end and not driver.stopped:
+                        driver.stop()  # claude exits once its background work is over; read until then
             finally:
                 stop.set()
                 pump.join(5)
@@ -2086,8 +2098,11 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
         if r is not None and r.timed_out:
             return _fail(task, deps, "timed out", box=box)
         res = driver.result()
-        if end is None:
-            return _fail(task, deps, _exit_reason(r, res.text), secrets, box=box)
+        # Killed from outside between turns while background work ran: the last result was interim.
+        killed = bool(driver.lingers and end == "done" and r is not None and r.code in _KILLED
+                      and not killing.is_set())
+        if end is None or killed:
+            return _fail(task, deps, _exit_reason(r, None if stale or killed else res.text), secrets, box=box)
         if end == "error" or not res.ok:
             return _fail(task, deps, res.text or _exit_reason(r), secrets, box=box)
         final = mask(res.text or res.plan or "", secrets)

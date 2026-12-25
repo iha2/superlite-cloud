@@ -72,6 +72,7 @@ class ClaudeDriver(Driver):
     new turn when the call finishes."""
 
     name = "claude"
+    lingers = True
     orchestrator = "ai"  # the worker sets it from the task
     background_after: float = 30  # the worker sets it from SLCLOUD_NUDGE_BACKGROUND_SECONDS; 0 = never
 
@@ -95,6 +96,11 @@ class ClaudeDriver(Driver):
         self._req = 0
         self.on_resume: Callable[[int], None] | None = None  # nudges the agent read, oldest first
         self.on_notice: Callable[[str], None] | None = None
+
+    @property
+    def in_turn(self) -> bool:
+        """A turn started (claude's init or its own message) and its result has not arrived."""
+        return self._in_turn
 
     def start(self, prompt: str) -> None:
         with self._lock:

@@ -275,6 +275,14 @@ sudo chown -R "$USER": "${SLCLOUD_DATA:-/srv/slcloud/data}" "${SLCLOUD_WORK:-/sr
 sudo chcon -R -t container_file_t "${SLCLOUD_DATA:-/srv/slcloud/data}" "${SLCLOUD_WORK:-/srv/slcloud/work}"
 ```
 
+On macOS and Windows, Podman runs everything in one virtual machine, and all runs share its memory. Podman's default size is too small for parallel runs: when it is full, the kernel kills an agent and its run fails with exit 137. Give it at least 6 CPUs and 8 GB, more for more runs. Resizing restarts the machine, so wait until no run is live:
+
+```sh
+podman machine stop
+podman machine set --cpus 6 --memory 8192
+podman machine start
+```
+
 To use Podman only for sandboxes, set `SLCLOUD_DOCKER_BIN=podman` and point `DOCKER_HOST` at the Podman API socket, for example `DOCKER_HOST=unix:///run/user/1000/podman/podman.sock`. `podman info` prints the socket path. Sandboxes start with `--init`, which on Podman needs its init helper (`catatonit`) on the host. `DOCKER_HOST`, `DOCKER_CONTEXT`, `DOCKER_CONFIG`, `DOCKER_CERT_PATH` and `DOCKER_TLS_VERIFY` are passed through to the CLI. Job secrets are never passed to it except as `-e NAME` for the sandbox.
 
 ## Layout
