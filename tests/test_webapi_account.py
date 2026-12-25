@@ -762,6 +762,7 @@ def test_fresh_signin_during_change_keeps_its_cookie(env, monkeypatch):
     def sign_in_as_ada():  # what /signin does in this browser: revoke the old session, make a new one
         accounts.sign_out(store, old)
         fresh["sid"] = accounts._finish_sign_in(store, "ada", {"id": admin}, True, __import__("time").time())
+        store._db.commit()  # _finish_sign_in leaves the commit to sign_in's transaction
 
     _during_verify(monkeypatch, sign_in_as_ada)
     r = change(c)
@@ -880,3 +881,28 @@ def test_revoked_legacy_sid_is_never_reissued_by_any_route(tmp_path, monkeypatch
         r = c.get("/web/api/me")
         assert r.status_code == 200 and any(h.startswith("__Host-sid=") and live in h
                                             for h in r.headers.get_list("set-cookie"))
+
+
+def test_sign_in_cannot_create_a_session_after_a_password_change_on_another_connection(tmp_path, monkeypatch):
+    """review: Copilot. A sign-in that verified the old hash on one Store connection must not insert a
+    session after another connection changed the password and deleted every session."""
+    import time as _t
+    path = str(tmp_path / "h.db")
+    s1, s2 = Store(path), Store(path)
+    ws = auth.create_workspace(s1, "acme")
+    bob = members.create_member(s1, ws, "bob", "bob@example.com", "member")
+    s1.exec("UPDATE members SET password=? WHERE id=?", (accounts.hash_password(PW), bob))
+    cur = accounts.sign_in(s1, "bob", PW, _t.time())
+    real = accounts.verify
+    done = []
+
+    def verify_then_change(pw, h):
+        ok = real(pw, h)
+        if not done:  # the change lands on the other connection after the hash was read
+            done.append(1)
+            assert accounts.change_password(s2, bob, PW, "a-brand-new-password", cur, None, ws)[0] == "ok"
+        return ok
+
+    monkeypatch.setattr(accounts, "verify", verify_then_change)
+    assert accounts.sign_in(s1, "bob", PW, _t.time()) is None  # old password no longer valid
+    assert len(s1.query("SELECT 1 FROM web_sessions WHERE member=?", (bob,))) == 1  # only the change's own

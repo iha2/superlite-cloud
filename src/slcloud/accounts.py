@@ -116,12 +116,20 @@ def sign_in(store: Store, handle: str, password: str, now: float) -> str | None:
     m = rows[0] if rows else None
     usable = bool(m and not m["locked"] and m["password"])
     ok = verify(password, m["password"] if usable else DUMMY_HASH)
-    with store._lock:  # the slow scrypt above ran unlocked; the lockout read-modify-write is atomic
-        if usable:
-            current = store.query("SELECT password, locked, removed FROM members WHERE id=?", (m["id"],))
-            usable = bool(current and not current[0]["locked"] and not current[0]["removed"]
-                          and current[0]["password"] == m["password"])
-        return _finish_sign_in(store, handle, m, ok and usable, now)
+    with store._lock:  # the slow scrypt above ran unlocked; recheck, lockout and session are one write
+        db = store._db  # transaction, so another Store connection (a password change) cannot interleave
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            if usable:
+                current = store.query("SELECT password, locked, removed FROM members WHERE id=?", (m["id"],))
+                usable = bool(current and not current[0]["locked"] and not current[0]["removed"]
+                              and current[0]["password"] == m["password"])
+            sid = _finish_sign_in(store, handle, m, ok and usable, now)
+            db.commit()
+            return sid
+        except BaseException:
+            db.rollback()
+            raise
 
 
 def _misses(store: Store, handle: str, now: float) -> tuple[int, bool]:
@@ -135,7 +143,7 @@ def _misses(store: Store, handle: str, now: float) -> tuple[int, bool]:
 
 def _record_miss(store: Store, handle: str, count: int, now: float) -> None:
     count += 1
-    store.exec(
+    store._db.execute(  # inside sign_in's transaction: no commit here
         "INSERT INTO sign_in_misses(handle, count, until) VALUES(?,?,?) "
         "ON CONFLICT(handle) DO UPDATE SET count=excluded.count, until=excluded.until",
         (handle, count, now + WAIT if count >= MAX_MISSES else 0.0),
@@ -149,9 +157,9 @@ def _finish_sign_in(store: Store, handle: str, m: dict | None, good: bool, now: 
     if not good:
         _record_miss(store, handle, count, now)
         return None
-    store.exec("DELETE FROM sign_in_misses WHERE handle=?", (handle,))
+    store._db.execute("DELETE FROM sign_in_misses WHERE handle=?", (handle,))
     sid = secrets.token_urlsafe(32)
-    store.exec(
+    store._db.execute(
         "INSERT INTO web_sessions(sid_hash, member, expires) VALUES(?,?,?)",
         (_sha(sid), m["id"], now + SESSION_TTL),
     )
