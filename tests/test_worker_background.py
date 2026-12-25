@@ -257,6 +257,58 @@ def test_what_counts_as_unfinished_background_work(events, unfinished):
     assert track(*events).unfinished is unfinished
 
 
+def test_a_subagents_task_resumed_by_the_main_session_is_reported_there():
+    nested = {"type": "assistant", "parent_tool_use_id": "toolu_0", "message": {"content": [
+        {"type": "tool_use", "id": "toolu_1", "name": "Agent", "input": {}}]}}
+    top = {"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "toolu_2", "name": "SendMessage", "input": {}}]}}
+    again = task("task_started", tool_use_id="toolu_2", is_backgrounded=True)
+    assert track(TURN, nested, START, ENDED, top, again, RESULT, ENDED).unfinished is True
+
+
+def test_a_late_answer_about_an_ended_call_does_not_hold_its_resumed_task():
+    use = {"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {}}]}}
+    d = track(TURN, use, FRONT)
+    d._asked["r1"] = "toolu_1"
+    for e in (ENDED, task("task_started", tool_use_id="toolu_2", is_backgrounded=True),
+              {"type": "control_response", "response": {"request_id": "r1", "subtype": "success",
+                                                        "response": {"backgrounded": True}}}):
+        d.observe(json.dumps(e))
+    assert d.events(json.dumps(RESULT)) == [{"kind": "status", "status": "done"}]
+
+
+def test_a_limit_while_a_moved_call_runs_fails(env):
+    env.deps.settings.run_idle_minutes = 0.03  # 1.8 s
+    env.deps.settings.nudge_background_seconds = 0.01
+    up = env.tmp / "up"
+    set_claude(env, FIRST +
+               "say({'type': 'assistant', 'session_id': 's_1', 'message': {'content': [{'type': 'tool_use',"
+               " 'id': 'toolu_1', 'name': 'Bash', 'input': {'command': 'make'}}]}})\n"
+               "task('task_started', tool_use_id='toolu_1', is_backgrounded=False)\n"
+               f"open({str(up)!r}, 'w').close()\n"
+               "while True:\n"
+               "    m = json.loads(sys.stdin.readline())\n"
+               "    if m['type'] == 'control_request':\n"
+               "        break\n"
+               "say({'type': 'control_response', 'response': {'subtype': 'success',"
+               " 'request_id': m['request_id'], 'response': {'backgrounded': True}}})\n" + WAIT + "time.sleep(30)\n")
+    t = submit(env, "Fix the login redirect")
+
+    def nudge():
+        end = time.monotonic() + 20
+        while time.monotonic() < end and not up.exists():
+            time.sleep(0.02)
+        env.eng.add_nudge(t.id, env.chris, "use v2")
+
+    adder = threading.Thread(target=nudge)
+    adder.start()
+    r = worker.run_task(t, env.deps)
+    adder.join()
+    assert r.status == "failed" and r.error == "no output for 0.03 min"
+    assert any(k == "notice" and "moved a" in str(v) for k, v in texts(env, t.id))
+
+
 def test_nested_subagents_leave_nothing_unfinished():
     lines = (Path(__file__).parent / "fixtures" / "claude_stream_nested.jsonl").read_text().splitlines()
     assert track(*lines).unfinished is False
