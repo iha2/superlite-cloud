@@ -55,6 +55,7 @@ The CLI also needs to find its daemon. The worker passes five client settings th
 
 ## Good to know
 
+- On macOS and Windows, Podman runs everything in one virtual machine, and all runs share its memory. When it is full, the kernel kills an agent and its run fails with exit 137. Give it at least 6 CPUs and 8 GB, while no run is live: `podman machine stop`, `podman machine set --cpus 6 --memory 8192`, `podman machine start`. On Windows with WSL (Podman's default there), set `memory=8GB` and `processors=6` under `[wsl2]` in `%UserProfile%\.wslconfig` instead, then run `wsl --shutdown` and start the machine again.
 - Sandboxes start with `--init`, so Podman needs its init helper (`catatonit`) on the host.
 - The sandbox image is still `slcloud-worker:0.1.0`, set by `SLCLOUD_WORKER_IMAGE`.
 - `SLCLOUD_DOCKER_BIN` is read by the sandbox code from the worker's environment. Compose supplies it through `env_file: .env`.
