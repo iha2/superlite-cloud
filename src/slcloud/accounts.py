@@ -159,11 +159,12 @@ def _finish_sign_in(store: Store, handle: str, m: dict | None, good: bool, now: 
         return None
     store._db.execute("DELETE FROM sign_in_misses WHERE handle=?", (handle,))
     sid = secrets.token_urlsafe(32)
-    store._db.execute(
-        "INSERT INTO web_sessions(sid_hash, member, expires) VALUES(?,?,?)",
-        (_sha(sid), m["id"], now + SESSION_TTL),
+    added = store._db.execute(  # a purge in another process may have taken the member since the check
+        "INSERT INTO web_sessions(sid_hash, member, expires) SELECT ?,?,? "
+        "WHERE EXISTS (SELECT 1 FROM members WHERE id=?)",
+        (_sha(sid), m["id"], now + SESSION_TTL, m["id"]),
     )
-    return sid
+    return sid if added.rowcount else None
 
 
 def change_password(store: Store, member_id: str, current: str, new: str, sid: str,

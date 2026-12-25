@@ -8,8 +8,8 @@ from datetime import datetime, timezone
 
 from cryptography.fernet import Fernet, InvalidToken
 
-from .errors import Rejected
-from .store import Store
+from .errors import NotFound, Rejected
+from .store import Store, unpurged
 
 PROVIDERS = ("anthropic", "openai", "gemini", "cursor")
 
@@ -37,12 +37,14 @@ class Vault:
             raise ValueError(f"unknown provider: {provider}")
         last4 = _tail(key)
         ct = self._fernet.encrypt(key.encode()).decode()
-        self._store.exec(
-            "INSERT INTO keys(workspace,provider,ciphertext,last4,set_at) VALUES(?,?,?,?,?) "
+        open_, params = unpurged(workspace)
+        if not self._store.exec(
+            f"INSERT INTO keys(workspace,provider,ciphertext,last4,set_at) SELECT ?,?,?,?,? WHERE {open_} "
             "ON CONFLICT(workspace,provider) DO UPDATE SET ciphertext=excluded.ciphertext, last4=excluded.last4, "
             "set_at=excluded.set_at",
-            (workspace, provider, ct, last4, datetime.now(timezone.utc).isoformat()),
-        )
+            (workspace, provider, ct, last4, datetime.now(timezone.utc).isoformat(), *params),
+        ):
+            raise NotFound("workspace not found")
         return last4
 
     def get(self, workspace: str, provider: str) -> str | None:

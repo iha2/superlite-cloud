@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+from slcloud.adapters import redact
+
 INTRO = ("This run ended earlier and was reopened. Its workspace was rebuilt from its final commit; "
          "your earlier session memory is gone.")
 INTRO_KEPT = ("This run was reopened, but your earlier session memory is gone. Its workspace is as the last "
@@ -34,7 +36,17 @@ def brief(task, events: list[dict], message: str, plans: list[str] | None = None
                 d = e.get("data") or {}
                 why = d.get("text") or json.dumps(d, separators=(",", ":"), default=str)
                 break
-    lines = [_line(e) for e in events if e.get("kind") != "status"][-max_events:]
+    # What `message` says is not listed as history too: it ends with the latest reopen text, and any
+    # still owed from attempts whose agent never took them.
+    rest, said = redact(message).rstrip(), set()
+    for e in reversed([e for e in events if e.get("kind") == "reopened"]):
+        data = e.get("data")
+        text = str(data.get("text") or "").rstrip() if isinstance(data, dict) else ""
+        if not text or not rest.endswith(text):
+            break
+        rest = rest[:-len(text)].rstrip()
+        said.add(id(e))
+    lines = [_line(e) for e in events if e.get("kind") != "status" and id(e) not in said][-max_events:]
     while lines and len("\n".join(lines)) > max_chars:
         lines.pop(0)  # drop the oldest first
     parts = [intro, f"Original request:\n{task.prompt}", f"Final status: {status}"]

@@ -23,11 +23,18 @@ def require_waiting(store, task_id: str) -> None:
         raise BadTransition("files are unavailable while waiting for an answer")
 
 
-def mark_gated(store, task_id: str) -> None:
-    """Take a stale publish request off the pending list, keeping the edits."""
+def mark_gated(store, task_id: str, judged: tuple | None = None) -> bool:
+    """Take a stale publish request off the pending list, keeping the edits. With `judged`, the
+    (status, waiting_on, gate sha) it was found stale on, only while all three still hold, checked in
+    the update itself: a request for a newer gate stays pending. True if it was taken off."""
+    sql = "UPDATE task_files SET state='gated', updated=? WHERE task_id=? AND state='pending'"
+    args = [_now(), task_id]
+    if judged is not None:
+        status, waiting_on, sha = judged
+        sql += " AND sha IS ? AND EXISTS(SELECT 1 FROM tasks WHERE id=? AND status=? AND waiting_on IS ?)"
+        args += [sha, task_id, status, waiting_on]
     with store._lock:
-        store.exec("UPDATE task_files SET state='gated', updated=? WHERE task_id=? "
-                   "AND state='pending'", (_now(), task_id))
+        return store.exec(sql, tuple(args)) == 1
 
 
 def request_publish(store, task_id: str) -> str:

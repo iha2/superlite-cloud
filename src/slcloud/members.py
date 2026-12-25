@@ -7,8 +7,9 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
-from slcloud.errors import HandleTaken, Rejected
+from slcloud.errors import HandleTaken, NotFound, Rejected
 from slcloud import names
+from slcloud.store import unpurged
 
 if TYPE_CHECKING:
     from slcloud.store import Store
@@ -60,13 +61,17 @@ def create_member(store: Store, workspace: str, handle: str, email: str | None, 
     if handle_taken(store, handle):
         raise HandleTaken(handle)
     mid = "m_" + secrets.token_hex(4)
+    open_, params = unpurged(workspace)
     try:
-        store.exec("INSERT INTO members(id,workspace,handle,email,role,created) VALUES(?,?,?,?,?,?)",
-                   (mid, workspace, handle, email, role, datetime.now(timezone.utc).isoformat()))
+        added = store.exec(f"INSERT INTO members(id,workspace,handle,email,role,created) SELECT ?,?,?,?,?,? "
+                           f"WHERE {open_}",
+                           (mid, workspace, handle, email, role, datetime.now(timezone.utc).isoformat(), *params))
     except sqlite3.IntegrityError as e:
         if handle_taken(store, handle):
             raise HandleTaken(handle) from e
         raise ValueError("email already in use") from e
+    if not added:
+        raise NotFound("workspace not found")
     return mid
 
 

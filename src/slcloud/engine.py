@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import secrets
+import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from . import names, repos
 from .adapters import get_adapter
 from .errors import BadTransition, Conflict, NotFound
-from .store import Store
+from .store import Store, unpurged
 
 ALLOWED = {
     "queued": {"running", "cancelled"},
@@ -24,10 +26,32 @@ ALLOWED = {
 FIELDS = {"session", "plan", "answer", "result", "error", "dir", "waiting_on", "retain_until"}
 PUBLIC = ("id", "name", "owner", "repo", "prompt", "agent", "base", "status", "plan", "result", "error", "created", "updated",
           "orchestrator", "waiting_on")
+MAX_CONTINUES = 2  # crashes a run is continued after; the next one fails it
+CRASHED = "the worker crashed 3 times during this run; nudge it to continue"
+CONTINUE = "the worker crashed during this run; continue where you left off"
+# A run as one attempt holds it: still running, claimed by that worker, in that reopen generation.
+_OWNED = "SELECT 1 FROM tasks WHERE id=? AND status='running' AND worker IS ? AND COALESCE(reopens,0)=?"
+
+
+class Superseded(BadTransition):
+    """The run moved on from the attempt writing it: ended, reopened or claimed by another worker."""
+
+
+def owns(store, task_id: str, attempt: tuple) -> bool:
+    """True while `attempt` (worker, reopens) is the one at work on the run. To act on the answer in
+    the database, ask inside the write transaction."""
+    return bool(store.query(_OWNED, (task_id, *attempt)))
 
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _bad_row(e: Exception) -> bool:
+    """True when a row's own data cannot be read; a busy database or a broken schema is not."""
+    if isinstance(e, sqlite3.OperationalError):
+        return "could not decode" in str(e).lower()
+    return isinstance(e, (ValueError, TypeError, RecursionError))
 
 
 @dataclass
@@ -71,26 +95,54 @@ class Task:
 
 
 class Engine:
+    worker_id: str | None = None  # the worker process claiming runs through this engine
+
     def __init__(self, store: Store, notify=None):
         self.store = store
         self.notify = notify
 
-    def _event(self, task_id: str, status: str) -> None:
-        self.store.exec("INSERT INTO events(task,kind,data,at) VALUES(?,?,?,?)",
-                        (task_id, "status", json.dumps({"to": status}), _now()))
+    def _event(self, task_id: str, status: str, db) -> None:
+        db.execute("INSERT INTO events(task,kind,data,at) VALUES(?,?,?,?)",
+                   (task_id, "status", json.dumps({"to": status}), _now()))
+
+    @contextlib.contextmanager
+    def _write(self):
+        """One write transaction: the row change and its events land together or not at all."""
+        with self.store._lock:
+            db = self.store._db
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                yield db
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
 
     def _fire(self, task: Task) -> None:
         if self.notify:
-            try:
-                self.notify(task)
-            except Exception:  # state is already committed; a listener must not break the caller
-                logging.getLogger(__name__).exception("notify failed for %s", task.id)
+            def notify():
+                try:
+                    self.notify(task)
+                except Exception:  # state is already committed; a listener must not break the caller
+                    logging.getLogger(__name__).exception("notify failed for %s", task.id)
+
+            self.store.unlocked(notify)  # a webhook is a network call
 
     def _load(self, task_id: str) -> Task:
         rows = self.store.query("SELECT * FROM tasks WHERE id=?", (task_id,))
         if not rows:
             raise NotFound(f"task {task_id}")
         return Task.from_row(rows[0])
+
+    def _try_load(self, task_id: str) -> Task | None:
+        """_load, or None for a row whose data cannot be read: moving it must not depend on that."""
+        try:
+            return self._load(task_id)
+        except Exception as e:  # noqa: BLE001 - narrowed by _bad_row
+            if not _bad_row(e):
+                raise
+            logging.getLogger(__name__).warning("cannot read run %s", task_id, exc_info=True)
+            return None
 
     def submit(self, ws: str, repo: str, prompt: str, agent: str, base: str, *,
                owner: str, name: str | None = None, orchestrator: str = "ai") -> Task:
@@ -103,20 +155,24 @@ class Engine:
         name = names.check_name(name) if name is not None else names.make_name(prompt)
         tid = "t_" + secrets.token_hex(6)
         now = _now()
-        with self.store._lock:
+        # One write transaction: a purge in another process comes wholly before it or finds all of it.
+        with self._write() as db:
+            open_, params = unpurged(ws)
+            if not db.execute(f"SELECT 1 WHERE {open_}", params).fetchone():
+                raise NotFound("workspace not found")
             listed = next((r["url"] for r in self.store.query(
                 "SELECT url FROM repos WHERE workspace=?", (ws,))
                 if repos._key(r["url"]) == repos._key(repo)), None)
             if listed is None:  # not an allow-list: a run's first use of a repo puts it on the list
-                repos.list_repo(self.store, ws, repo, owner)
+                repos.list_repo(self.store, ws, repo, owner, db=db)
             else:
                 repo = repos.canonical(listed)
             name = names.free_name(name, self._live_names_of(ws, repo))
-            self.store.exec(
+            db.execute(
                 "INSERT INTO tasks(id,workspace,repo,prompt,agent,base,status,created,updated,owner,name,orchestrator,started_by)"
                 " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (tid, ws, repo, prompt, agent, base, "queued", now, now, owner, name, orchestrator, owner))
-            self._event(tid, "queued")
+            self._event(tid, "queued", db)
         task = self._load(tid)
         self._fire(task)
         return task
@@ -152,11 +208,20 @@ class Engine:
 
     def pending_nudges(self, task_id: str) -> list[dict]:
         rows = self.store.query(
-            "SELECT id,sender,text,at FROM nudges WHERE task=? AND status='queued' ORDER BY id", (task_id,))
+            "SELECT id,sender,text,at FROM nudges WHERE task=? AND (status='queued' OR unacked=1) ORDER BY id",
+            (task_id,))
         return rows
 
-    def mark_nudge(self, nudge_id: int, status: str) -> None:
-        self.store.exec("UPDATE nudges SET status=?, delivered_at=? WHERE id=?", (status, _now(), nudge_id))
+    def mark_nudge(self, nudge_id: int, status: str, *, unacked: bool = False) -> None:
+        """`unacked`: handed over with nothing to show the agent has it, so a later attempt sends it again."""
+        self.store.exec("UPDATE nudges SET status=?, delivered_at=?, unacked=? WHERE id=?",
+                        (status, _now(), int(unacked), nudge_id))
+
+    def ack_nudges(self, task_id: str, ids: list[int]) -> None:
+        """The run's agent has these nudges: they are not sent again."""
+        if ids:
+            self.store.exec(f"UPDATE nudges SET unacked=0 WHERE task=? AND id IN ({','.join('?' * len(ids))})",
+                            (task_id, *ids))
 
     def get(self, ws: str, task_id: str) -> Task:
         task = self._load(task_id)
@@ -172,28 +237,101 @@ class Engine:
         return [Task.from_row(r) for r in rows]
 
     def claim(self) -> Task | None:
-        with self.store._lock:
-            rows = self.store.query(
-                "SELECT id FROM tasks WHERE status='queued' ORDER BY created, rowid LIMIT 1")
-            if not rows:
+        """Take the oldest queued run. A run whose row cannot be read is failed and passed over, so
+        it cannot block the queue."""
+        while True:
+            if not self.store.query("SELECT 1 FROM tasks WHERE status='queued' LIMIT 1"):
                 return None
-            tid = rows[0]["id"]
-            n = self.store.exec("UPDATE tasks SET status='running', updated=? WHERE id=? AND status='queued'",
-                                (_now(), tid))
+            with self._write() as db:  # holds the write lock: no one else can take the row chosen here
+                row = db.execute("SELECT id FROM tasks WHERE status='queued' "
+                                 "ORDER BY created, rowid LIMIT 1").fetchone()
+                if row is None:
+                    return None
+                tid, now, broken = row["id"], _now(), None
+                try:
+                    self._load(tid)
+                except Exception as e:  # noqa: BLE001 - narrowed by _bad_row
+                    if not _bad_row(e):
+                        raise
+                    broken = f"this run's saved data could not be read ({type(e).__name__})"
+                if broken:
+                    status = "failed"
+                    db.execute("UPDATE tasks SET status='failed', error=?, updated=? WHERE id=?",
+                               (broken, now, tid))
+                else:
+                    status = "running"
+                    db.execute("UPDATE tasks SET status='running', worker=?, updated=? WHERE id=?",
+                               (self.worker_id, now, tid))
+                db.execute("INSERT INTO events(task,kind,data,at) VALUES(?,?,?,?)",
+                           (tid, "status", json.dumps({"to": status}), now))
+                task = self._try_load(tid)
+                if broken and task is None:  # an unreadable result would keep every run list failing
+                    db.execute("UPDATE tasks SET result=NULL WHERE id=?", (tid,))
+                    task = self._try_load(tid)
+            if task is not None:
+                self._fire(task)
+            if not broken:
+                return task
+            logging.getLogger(__name__).error("run %s failed: %s", tid, broken)
+            self._record_end(tid)
+
+    def unclaim(self, task_id: str, *, of: str | None = None) -> bool:
+        """Put a run this worker (or worker `of`) claimed but never started back in the queue."""
+        with self._write() as db:
+            now = _now()
+            n = db.execute("UPDATE tasks SET status='queued', updated=? "
+                           "WHERE id=? AND status='running' AND worker IS ?",
+                           (now, task_id, self.worker_id if of is None else of)).rowcount
             if not n:
+                return False
+            db.execute("INSERT INTO events(task,kind,data,at) VALUES(?,?,?,?)",
+                       (task_id, "status", json.dumps({"to": "queued"}), now))
+            task = self._try_load(task_id)
+        if task is not None:
+            self._fire(task)
+        return True
+
+    def recover(self, task_id: str, worker: str | None, retain_until: str | None) -> str | None:
+        """Move a run whose worker died: queued to continue, or failed after MAX_CONTINUES.
+
+        Compare-and-set on status and worker; returns the new status, or None if the run moved on."""
+        with self._write() as db:
+            row = db.execute("SELECT answer, recoveries FROM tasks "
+                             "WHERE id=? AND status='running' AND worker IS ?", (task_id, worker)).fetchone()
+            if row is None:
                 return None
-            self._event(tid, "running")
-            task = self._load(tid)
+            now = _now()
+            if row["recoveries"] >= MAX_CONTINUES:
+                status, note = "failed", CRASHED
+                db.execute("UPDATE tasks SET status='failed', error=?, waiting_on=NULL, retain_until=?, "
+                           "updated=? WHERE id=?", (CRASHED, retain_until, now, task_id))
+            else:
+                status, note = "queued", "the worker crashed during this run; it is queued to continue"
+                answer = row["answer"] or ""
+                if CONTINUE not in answer:
+                    answer = f"{CONTINUE}\n\n{answer}" if answer else CONTINUE
+                db.execute("UPDATE tasks SET status='queued', answer=?, error=NULL, waiting_on=NULL, "
+                           "retain_until=NULL, recoveries=recoveries+1, reopens=COALESCE(reopens,0)+1, "
+                           "updated=? WHERE id=?", (answer, now, task_id))
+            for kind, data in (("status", {"to": status}), ("notice", {"text": note})):
+                db.execute("INSERT INTO events(task,kind,data,at) VALUES(?,?,?,?)",
+                           (task_id, kind, json.dumps(data), now))
+            task = self._try_load(task_id)
+        if task is not None:
+            self._fire(task)
+        if status == "failed":
+            self._record_end(task_id)  # its worker is gone, so no one else would
+        return status
+
+    def transition(self, task_id: str, status: str, *, attempt: tuple | None = None, **fields) -> Task:
+        task, _ = self._move(task_id, status, fields, attempt=attempt)
         self._fire(task)
         return task
 
-    def transition(self, task_id: str, status: str, **fields) -> Task:
-        task, _ = self._move(task_id, status, fields)
-        self._fire(task)
-        return task
-
-    def _move(self, task_id: str, status: str, fields: dict, *, before=None) -> tuple[Task, str]:
-        """Change the status under the lock; return the task and the status it left."""
+    def _move(self, task_id: str, status: str, fields: dict, *, before=None,
+              attempt: tuple | None = None) -> tuple[Task, str]:
+        """Change the status under the lock; return the task and the status it left. With `attempt`,
+        raise Superseded and write nothing unless that attempt still owns the run."""
         bad = set(fields) - FIELDS
         if bad:
             raise ValueError(f"unknown fields: {sorted(bad)}")
@@ -204,6 +342,8 @@ class Engine:
             db.execute("BEGIN IMMEDIATE")
             try:
                 cur = self._load(task_id)
+                if attempt is not None and not owns(self.store, task_id, attempt):
+                    raise Superseded(f"run {task_id} moved on")
                 if status not in ALLOWED[cur.status]:
                     raise BadTransition(f"{cur.status} -> {status}")
                 if before is not None:
@@ -213,6 +353,10 @@ class Engine:
                 if "result" in fields and fields["result"] is not None:
                     fields["result"] = json.dumps(fields["result"])
                 cols = ["status=?", "updated=?"] + [f"{k}=?" for k in fields]
+                if fields.get("answer") is not None:
+                    cols.append("undelivered=1")  # until an attempt's agent has it
+                if cur.status == "waiting" and status == "queued":
+                    cols.append("recoveries=0")  # an answer is a fresh instruction
                 db.execute(f"UPDATE tasks SET {', '.join(cols)} WHERE id=? AND status=?",
                            (status, _now(), *fields.values(), task_id, cur.status))
                 db.execute("INSERT INTO events(task,kind,data,at) VALUES(?,?,?,?)",
@@ -225,7 +369,8 @@ class Engine:
         return task, cur.status
 
     def reopen(self, task_id: str, member: str, text: str) -> Task:
-        """Put a done or failed run back in the queue with `text` as its next instruction.
+        """Put a done or failed run back in the queue with `text` as its next instruction, after any
+        answer or instruction that no agent has received yet.
 
         Compare-and-set on the status, so of two concurrent reopens exactly one wins. Cancelled
         runs are final."""
@@ -234,6 +379,8 @@ class Engine:
             db.execute("BEGIN IMMEDIATE")
             try:
                 cur = self._load(task_id)  # NotFound if delete_run got there first
+                if db.execute("SELECT 1 FROM workspaces WHERE id=? AND purging IS NOT NULL", (cur.ws,)).fetchone():
+                    raise NotFound(f"task {task_id}")  # being purged: as once it is gone
                 if cur.status == "cancelled":
                     raise Conflict(f"{cur.name} was cancelled; cancelled runs are final")
                 if cur.status not in ("done", "failed"):
@@ -241,10 +388,13 @@ class Engine:
                 if cur.name in self._live_names_of(cur.ws, cur.repo, skip=task_id):
                     raise Conflict("name in use")
                 now = _now()
+                owed = ""
+                if db.execute("SELECT undelivered FROM tasks WHERE id=?", (task_id,)).fetchone()["undelivered"]:
+                    owed = (cur.answer or "").replace(CONTINUE, "").strip()  # a crash note says nothing now
                 n = db.execute(
                     "UPDATE tasks SET status='queued', answer=?, error=NULL, waiting_on=NULL, retain_until=NULL, "
-                    "reopens=COALESCE(reopens,0)+1, updated=? WHERE id=? AND status=?",
-                    (text, now, task_id, cur.status)).rowcount
+                    "reopens=COALESCE(reopens,0)+1, recoveries=0, undelivered=1, updated=? WHERE id=? AND status=?",
+                    (f"{owed}\n\n{text}" if owed else text, now, task_id, cur.status)).rowcount
                 if not n:
                     raise BadTransition(f"{cur.name} has ended")
                 db.execute("INSERT INTO events(task,kind,data,at) VALUES(?,?,?,?)",
@@ -279,14 +429,15 @@ class Engine:
         if was != "running":
             # Queued and waiting runs have no worker to notice the cancel, so none would ever
             # record them. A running run is recorded by its worker, with the usage only it holds.
-            self._record_cancel(task_id)
+            self._record_end(task_id)
         return task
 
-    def _record_cancel(self, task_id: str) -> None:
+    def _record_end(self, task_id: str) -> None:
+        """Metrics for a run that ended with no worker to record it."""
         try:
             from . import metrics
             metrics.record_run(self.store, task_id, None)
-        except Exception:  # noqa: BLE001 - bookkeeping must not fail the cancel
+        except Exception:  # noqa: BLE001 - bookkeeping must not fail the move
             logging.getLogger(__name__).exception("metrics failed for %s", task_id)
 
     def add_event(self, task_id: str, kind: str, data: dict) -> None:

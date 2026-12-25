@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING
 
@@ -45,6 +46,13 @@ class Driver:
     name = ""
     supports_nudge = True
     handshake = False  # True when start() returns only after the agent answered (it has started)
+    # True once the agent has shown it took the prompt: starting, or opening a session, shows nothing.
+    # A driver that cannot tell leaves it False, and the text is sent again (a finished turn counts too).
+    accepted = False
+    # True when handing a nudge over shows nothing: it counts as had only once on_ack(lo, hi) names it,
+    # as the lo'th to hi'th of the nudges this driver took (from 0, in order).
+    acks = False
+    on_ack: Callable[[int, int], None] | None = None
 
     @classmethod
     def has_session(cls, state_path, session: str) -> bool | None:
@@ -67,6 +75,9 @@ class Driver:
         self.resume_cost: float | None = None  # the last attempt's process_cost, set by the worker on resume
         self._cost_base: float | None = None
         self._resumed = bool(session)  # started with --resume; `session` changes once output arrives
+        # The latest prompt while nothing shows it was taken: (key, text, lo, hi), nudges lo..hi in it.
+        self._open: tuple | None = None
+        self._open_lock = threading.Lock()  # never held while writing to the agent
 
     def _add_usage(self, model=None, inp=None, out=None, cost=None, *, replace: bool = False) -> None:
         """Fold one usage report in: summed per turn, or `replace` when the report is a running total."""
@@ -137,6 +148,22 @@ class Driver:
         self.stopped = True
         if self.proc is not None:
             self.proc.close_stdin()
+
+    def _close_open(self) -> tuple[str, int] | None:
+        """The text no sign has shown taken and its first nudge, to put in front of the next prompt."""
+        with self._open_lock:
+            left, self._open = self._open, None
+        return None if left is None else (left[1], left[2])
+
+    def _take(self, key=None) -> None:
+        """The agent has the open prompt (only if it is `key`, when given): ack the nudges in it."""
+        with self._open_lock:
+            got = self._open
+            if got is None or (key is not None and got[0] != key):
+                return
+            self._open = None
+        if got[3] > got[2] and self.on_ack is not None:
+            self.on_ack(got[2], got[3])
 
     def observe(self, line: str) -> None:
         """Remember the final result and session from one output line."""

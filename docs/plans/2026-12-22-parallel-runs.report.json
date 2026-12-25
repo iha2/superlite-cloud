@@ -1,0 +1,511 @@
+{
+ "projection_note": "projection: fixed forecast saved at lint 2026-12-22T22:48:26 (plan edited since)",
+ "headline": {
+  "wall_min": {
+   "projected": 15.672,
+   "actual": 50.932
+  },
+  "cost_usd_agents": {
+   "projected": 1.210043,
+   "actual": 7.350808
+  },
+  "task_min": {
+   "projected": 57.464,
+   "actual": 81.163
+  },
+  "agents": {
+   "projected": 11,
+   "actual": 20
+  }
+ },
+ "feature": {
+  "topic": "parallel-runs",
+  "status": "approved",
+  "run_id": "20261222-220850-parallel-runs",
+  "sandbox": ".superlite/sandboxes/parallel-runs/parallel-runs",
+  "prototype": {
+   "wall_min": {
+    "projected": 31.142,
+    "actual": 7.76
+   },
+   "cost_usd": {
+    "projected": 1.021867,
+    "actual": 1.58468
+   }
+  },
+  "integration": {
+   "wall_min": {
+    "projected": 15.672,
+    "actual": 50.932
+   },
+   "cost_usd": {
+    "projected": 1.210043,
+    "actual": 7.350808
+   }
+  },
+  "prototype_tasks": 6,
+  "share_pct": 21.6,
+  "cap_pct": 25
+ },
+ "cost_split": {
+  "agents_usd": 5.130887,
+  "rework_usd": 2.219921,
+  "coordinator_usd": 19.186353,
+  "total_usd": 26.537161
+ },
+ "concurrency": {
+  "peak": 6,
+  "projected_peak": 9
+ },
+ "critical_path": {
+  "actual": [
+   "T2"
+  ],
+  "projected": [
+   "T5",
+   "T6",
+   "T10"
+  ],
+  "projected_min": 15.672
+ },
+ "model_mix": {
+  "haiku": {
+   "tasks": 1,
+   "cost_usd": 0.004574
+  },
+  "sonnet": {
+   "tasks": 6,
+   "cost_usd": 6.131479
+  },
+  "unknown": {
+   "tasks": 2,
+   "cost_usd": 1.2147549999999998
+  }
+ },
+ "coordinator_cost_by_model": {
+  "opus": 19.186113,
+  "sonnet": 0.00024
+ },
+ "quality": {
+  "tests": {
+   "passed": 2030,
+   "failed": 1,
+   "skipped": 4,
+   "seconds": 728.1,
+   "mode": "affected",
+   "failures": [
+    "tests/test_worker_retain.py::test_sweep_orphan_dir: FileExistsError: [Errno 17] File exists: '<tmp>"
+   ],
+   "skipped_tests": [
+    "tests/e2e/test_redeploy.py::tests.e2e.test_redeploy",
+    "tests/test_seam_human.py::tests.test_seam_human",
+    "tests/test_e2e.py::test_docker_e2e",
+    "tests/test_e2e.py::test_docker_start_e2e"
+   ],
+   "selected": [
+    "tests/e2e/test_redeploy.py",
+    "tests/regression/test_bootstrap_migration.py",
+    "tests/regression/test_bundle_build_cleanup.py",
+    "tests/regression/test_bundle_download.py",
+    "tests/regression/test_cookie_run_threadpool.py",
+    "tests/regression/test_f_r10_masking_webhooks.py",
+    "tests/regression/test_f_r11_runs_list.py",
+    "tests/regression/test_f_r7_member.py",
+    "tests/regression/test_f_r8_starter_email.py",
+    "tests/regression/test_f_r9_repo_urls.py",
+    "tests/regression/test_f_t7_1_web_previews.py",
+    "tests/regression/test_final_front.py",
+    "tests/regression/test_final_handle_unique.py",
+    "tests/regression/test_insights_scope.py",
+    "tests/regression/test_int_gaps.py",
+    "tests/regression/test_operator_invite_race.py",
+    "tests/regression/test_pr10_r1.py",
+    "tests/regression/test_pr10_r7.py",
+    "tests/regression/test_repo_verification_security.py",
+    "tests/regression/test_review_feedback.py",
+    "tests/regression/test_review_submission_access.py",
+    "tests/regression/test_round3_security.py",
+    "tests/regression/test_round4_src.py",
+    "tests/regression/test_round5_a.py",
+    "tests/regression/test_round5_c.py",
+    "tests/regression/test_round6_p.py",
+    "tests/regression/test_run_artifact_retention.py",
+    "tests/regression/test_runviews_followup.py",
+    "tests/regression/test_sec_review.py",
+    "tests/regression/test_stream_review.py",
+    "tests/regression/test_submission_repo_allowlist.py",
+    "tests/regression/test_upgrade_from_main.py",
+    "tests/regression/test_worker_inventory.py",
+    "tests/test_adapters.py",
+    "tests/test_analytics.py",
+    "tests/test_api.py",
+    "tests/test_api_runs_pane.py",
+    "tests/test_artifact_base_pin.py",
+    "tests/test_auth.py",
+    "tests/test_auth_security.py",
+    "tests/test_backup.py",
+    "tests/test_capacity.py",
+    "tests/test_ci_workflow.py",
+    "tests/test_cli.py",
+    "tests/test_cli_security.py",
+    "tests/test_compose_worker.py",
+    "tests/test_credit.py",
+    "tests/test_deploy.py",
+    "tests/test_deploy_preview.py",
+    "tests/test_docs.py",
+    "tests/test_docs_githost.py",
+    "tests/test_drivers.py",
+    "tests/test_e2e.py",
+    "tests/test_engine.py",
+    "tests/test_engine_recovery.py",
+    "tests/test_files.py",
+    "tests/test_files_api.py",
+    "tests/test_filestore.py",
+    "tests/test_githost_bitbucket_e2e.py",
+    "tests/test_githost_e2e.py",
+    "tests/test_githost_routes.py",
+    "tests/test_githosts.py",
+    "tests/test_gitops_gitenv.py",
+    "tests/test_host_cookie.py",
+    "tests/test_hostapi.py",
+    "tests/test_keys.py",
+    "tests/test_live_human.py",
+    "tests/test_mcp.py",
+    "tests/test_mcp_files.py",
+    "tests/test_metrics.py",
+    "tests/test_migrate.py",
+    "tests/test_oauth.py",
+    "tests/test_operator.py",
+    "tests/test_ownership.py",
+    "tests/test_packaging.py",
+    "tests/test_packaging_gh.py",
+    "tests/test_parallel_e2e.py",
+    "tests/test_plan_sync_e2e.py",
+    "tests/test_pool.py",
+    "tests/test_preview_auth.py",
+    "tests/test_preview_config.py",
+    "tests/test_preview_e2e.py",
+    "tests/test_preview_proxy.py",
+    "tests/test_preview_routing.py",
+    "tests/test_previews.py",
+    "tests/test_probe_glue.py",
+    "tests/test_pullrequest.py",
+    "tests/test_recovery.py",
+    "tests/test_reopen_brief.py",
+    "tests/test_reopen_engine.py",
+    "tests/test_reopen_schema.py",
+    "tests/test_repocache.py",
+    "tests/test_repos.py",
+    "tests/test_run_levels.py",
+    "tests/test_run_previews.py",
+    "tests/test_run_shares.py",
+    "tests/test_runs.py",
+    "tests/test_runviews.py",
+    "tests/test_sandbox.py",
+    "tests/test_sandbox_init.py",
+    "tests/test_sandbox_network.py",
+    "tests/test_sandboxgit.py",
+    "tests/test_seam_human.py",
+    "tests/test_setup.py",
+    "tests/test_store.py",
+    "tests/test_stream.py",
+    "tests/test_stream_web.py",
+    "tests/test_supervisor.py",
+    "tests/test_tokens_page.py",
+    "tests/test_webapi_account.py",
+    "tests/test_webapi_githosts.py",
+    "tests/test_webapi_operator.py",
+    "tests/test_webapi_product.py",
+    "tests/test_webapi_runs.py",
+    "tests/test_webapi_setup.py",
+    "tests/test_webauth.py",
+    "tests/test_webhooks_admin.py",
+    "tests/test_webproxy.py",
+    "tests/test_worker.py",
+    "tests/test_worker_files.py",
+    "tests/test_worker_githosts.py",
+    "tests/test_worker_limits.py",
+    "tests/test_worker_preview.py",
+    "tests/test_worker_rebuild.py",
+    "tests/test_worker_retain.py",
+    "tests/test_worker_session.py",
+    "tests/test_worker_stop.py",
+    "tests/test_worker_upkeep.py"
+   ],
+   "reason": "mention,related",
+   "changed_count": 33,
+   "untested": [
+    "docs-site/src/content/docs/run/lifecycle.mdx",
+    "docs/plans/2026-12-22-parallel-runs.feature.md",
+    "docs/plans/2026-12-22-parallel-runs.md"
+   ],
+   "tree": "332b307e0619ad86",
+   "run_id": "20261223T001352-2972-ad9619",
+   "superlite_run": "20261222-224324-parallel-runs"
+  },
+  "first_time_pass": 1,
+  "first_time_n": 1,
+  "rework_dispatches": 6,
+  "open_incidents": 132
+ },
+ "tasks": [
+  {
+   "task": "T5",
+   "model": "sonnet",
+   "pred_min": 5.224,
+   "actual_min": 33.965,
+   "delta": {
+    "abs": 28.741,
+    "pct": 550.2
+   },
+   "cost_usd": 1.645817,
+   "first_time_pass": null
+  },
+  {
+   "task": "T11",
+   "model": "sonnet",
+   "pred_min": 5.224,
+   "actual_min": 17.685,
+   "delta": {
+    "abs": 12.461,
+    "pct": 238.5
+   },
+   "cost_usd": 0.893021,
+   "first_time_pass": null
+  },
+  {
+   "task": "T3",
+   "model": "sonnet",
+   "pred_min": 5.224,
+   "actual_min": 15.645,
+   "delta": {
+    "abs": 10.421,
+    "pct": 199.5
+   },
+   "cost_usd": 1.088253,
+   "first_time_pass": null
+  },
+  {
+   "task": "T6",
+   "model": null,
+   "pred_min": 5.224,
+   "actual_min": 0.0,
+   "delta": {
+    "abs": -5.224,
+    "pct": -100.0
+   },
+   "cost_usd": 1.079273,
+   "first_time_pass": null
+  },
+  {
+   "task": "T8",
+   "model": null,
+   "pred_min": 5.224,
+   "actual_min": 0.0,
+   "delta": {
+    "abs": -5.224,
+    "pct": -100.0
+   },
+   "cost_usd": 0.135482,
+   "first_time_pass": null
+  },
+  {
+   "task": "T1",
+   "model": "sonnet",
+   "pred_min": 5.224,
+   "actual_min": 2.442,
+   "delta": {
+    "abs": -2.7823,
+    "pct": -53.3
+   },
+   "cost_usd": 0.159721,
+   "first_time_pass": null
+  },
+  {
+   "task": "T2",
+   "model": "sonnet",
+   "pred_min": 5.224,
+   "actual_min": 7.593,
+   "delta": {
+    "abs": 2.3693,
+    "pct": 45.4
+   },
+   "cost_usd": 1.125442,
+   "first_time_pass": null
+  },
+  {
+   "task": "T10",
+   "model": "sonnet",
+   "pred_min": 5.224,
+   "actual_min": 3.602,
+   "delta": {
+    "abs": -1.6223,
+    "pct": -31.1
+   },
+   "cost_usd": 1.219225,
+   "first_time_pass": null
+  },
+  {
+   "task": "T0",
+   "model": "haiku",
+   "pred_min": null,
+   "actual_min": 0.232,
+   "delta": {
+    "abs": null,
+    "pct": null
+   },
+   "cost_usd": 0.004574,
+   "first_time_pass": true
+  }
+ ],
+ "trend": "trend (last 10 runs): first-time pass n/a -> n/a -> n/a -> n/a -> n/a -> n/a -> n/a -> n/a -> n/a -> 100%; findings 7 -> 0 -> 0 -> 5 -> 0 -> 0 -> 0 -> 0 -> 0 -> 0; rework+fixer cost 0% -> 0% -> 0% -> 4% -> 66% -> 37% -> 0% -> 4% -> 0% -> 30%",
+ "lessons": "lessons: 42 cached, 0 proven",
+ "cost_table": {
+  "source": "est",
+  "usd": 9.2437,
+  "tokens": 13649945,
+  "wall_min": 59933458.0432,
+  "rows": [
+   {
+    "agent": "a15d73e10da4bb62c",
+    "model": "sonnet",
+    "wall_min": 4.2612,
+    "tokens": 642679,
+    "usd": 0.4063
+   },
+   {
+    "agent": "a2579f4c3d6e5dbb0",
+    "model": "opus",
+    "wall_min": 9.3419,
+    "tokens": 664687,
+    "usd": 0.7699
+   },
+   {
+    "agent": "a4e411e7dfa275698",
+    "model": "haiku",
+    "wall_min": 0.2379,
+    "tokens": 51456,
+    "usd": 0.0046
+   },
+   {
+    "agent": "a586079078e53cd28",
+    "model": "sonnet",
+    "wall_min": 13.4621,
+    "tokens": 1172511,
+    "usd": 0.4868
+   },
+   {
+    "agent": "a633c24030da692bc",
+    "model": "sonnet",
+    "wall_min": 3.9122,
+    "tokens": 714705,
+    "usd": 0.467
+   },
+   {
+    "agent": "a647ce538e96f38d5",
+    "model": "sonnet",
+    "wall_min": 12.2773,
+    "tokens": 877516,
+    "usd": 0.5733
+   },
+   {
+    "agent": "a6efea121f561db12",
+    "model": "sonnet",
+    "wall_min": 9.2138,
+    "tokens": 1124201,
+    "usd": 0.5784
+   },
+   {
+    "agent": "a7afd7361de60e7d4",
+    "model": "sonnet",
+    "wall_min": 4.112,
+    "tokens": 618389,
+    "usd": 0.4781
+   },
+   {
+    "agent": "a84354661eac95a57",
+    "model": "opus",
+    "wall_min": 25.8509,
+    "tokens": 715641,
+    "usd": 1.8641
+   },
+   {
+    "agent": "a937ff4147675d3f5",
+    "model": "sonnet",
+    "wall_min": 29966652.5444,
+    "tokens": 0,
+    "usd": 0.0
+   },
+   {
+    "agent": "aa067829cdcfcab38",
+    "model": "sonnet",
+    "wall_min": 3.7058,
+    "tokens": 580205,
+    "usd": 0.4232
+   },
+   {
+    "agent": "aa61d37c1897d0d65",
+    "model": "sonnet",
+    "wall_min": 0.7462,
+    "tokens": 110381,
+    "usd": 0.1355
+   },
+   {
+    "agent": "ab1e5a771f0de4fe5",
+    "model": "sonnet",
+    "wall_min": 3.3954,
+    "tokens": 734225,
+    "usd": 0.5149
+   },
+   {
+    "agent": "ab44e268fc62fdbf1",
+    "model": "sonnet",
+    "wall_min": 1.0025,
+    "tokens": 160727,
+    "usd": 0.1412
+   },
+   {
+    "agent": "ad3a01ff33c9e7eaa",
+    "model": "sonnet",
+    "wall_min": 29.7989,
+    "tokens": 1796495,
+    "usd": 0.9684
+   },
+   {
+    "agent": "ae23618810af9e587",
+    "model": "sonnet",
+    "wall_min": 29966654.7011,
+    "tokens": 0,
+    "usd": 0.0
+   },
+   {
+    "agent": "ae9782ff7b9719b72",
+    "model": "sonnet",
+    "wall_min": 1.6676,
+    "tokens": 155019,
+    "usd": 0.1108
+   },
+   {
+    "agent": "aee3804f5acfba2d5",
+    "model": "sonnet",
+    "wall_min": 2.4737,
+    "tokens": 230792,
+    "usd": 0.1597
+   },
+   {
+    "agent": "af5a17ae69900eec9",
+    "model": "sonnet",
+    "wall_min": 24.7889,
+    "tokens": 3179766,
+    "usd": 1.0674
+   },
+   {
+    "agent": "af75c55cbdb0fb33e",
+    "model": "sonnet",
+    "wall_min": 0.5494,
+    "tokens": 120550,
+    "usd": 0.0941
+   }
+  ]
+ }
+}

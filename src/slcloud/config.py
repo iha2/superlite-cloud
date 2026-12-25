@@ -27,6 +27,7 @@ class Settings:
     preview_domain: str = ""
     sandbox_network: str = ""
     sandbox_subnet: str = ""
+    max_runs: int | None = None  # None = automatic, see capacity.limit
 
 
 def _limit(env: dict[str, str], name: str, default: float) -> float:
@@ -38,6 +39,15 @@ def _limit(env: dict[str, str], name: str, default: float) -> float:
     if not v >= 0 or v == float("inf"):
         raise ValueError(f"{name} must be a number >= 0")
     return v
+
+
+def _max_runs(env: dict[str, str]) -> int | None:
+    raw = env.get("SLCLOUD_MAX_RUNS", "").strip()
+    if not raw:
+        return None
+    if not (raw.isascii() and raw.isdigit()) or int(raw) < 1:
+        raise ValueError("SLCLOUD_MAX_RUNS must be a whole number >= 1")
+    return int(raw)
 
 
 def load_settings(env: dict[str, str]) -> Settings:
@@ -77,4 +87,5 @@ def load_settings(env: dict[str, str]) -> Settings:
         preview_domain=(env.get("SLCLOUD_PREVIEW_DOMAIN") or f"preview.{host}").lower(),
         sandbox_network=env.get("SLCLOUD_SANDBOX_NETWORK", ""),
         sandbox_subnet=env.get("SLCLOUD_SANDBOX_SUBNET", ""),
+        max_runs=_max_runs(env),
     )

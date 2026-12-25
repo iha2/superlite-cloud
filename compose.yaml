@@ -82,6 +82,8 @@ services:
     depends_on:
       - server
     restart: unless-stopped
+    # Time to stop the live agents and mark their runs before the worker is killed.
+    stop_grace_period: 30s
 
 # Sandbox containers started by the worker join this fixed-name network (--network slcloud-sandbox).
 networks:
