@@ -225,6 +225,13 @@ def _base_plans(cache, task: Task, sha: str) -> tuple[str, list[str]]:
     return base, dated[:BASE_PLANS_MAX]
 
 
+def _may_have_forgotten(store: Store, task_id: str, sha: str, pushed: list[str]) -> bool:
+    """Can the commit a run first finished with be lost? Only a reopened run's, whose log of pushes names no
+    other commit than `sha`: it finished before that log, or never pushed. (task.reopens counts crashes too.)"""
+    return not set(pushed) - {sha} and bool(
+        store.query("SELECT 1 FROM events WHERE task=? AND kind='reopened' LIMIT 1", (task_id,)))
+
+
 def plan_docs(store: Store, data_dir: str, who: Principal, ref: str) -> list[dict]:
     """Plan files at the edits-else-gate commit (else the handed-back one): secrets masked, each capped at 256 KB."""
     task: Task = runs.get_run(store, who, ref, need="view")
@@ -253,9 +260,9 @@ def plan_docs(store: Store, data_dir: str, who: Principal, ref: str) -> list[dic
                     plans = []
             elif plans:
                 try:  # a row can have been recorded with the plans of a merged base
-                    plans = files.own_plans(cache, task.id, task.base, sha, plans,
-                                            pushed=files.pushed_commits(data_dir, task.id),
-                                            reopened=bool(task.reopens))
+                    pushed = files.pushed_commits(data_dir, task.id)
+                    plans = files.own_plans(cache, task.id, task.base, sha, plans, pushed=pushed,
+                                            forgotten=_may_have_forgotten(store, task.id, row["sha"], pushed))
                 except (RuntimeError, OSError, subprocess.TimeoutExpired):
                     pass
             if not plans and on_plan:

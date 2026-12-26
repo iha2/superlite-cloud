@@ -210,6 +210,35 @@ def test_plans_of_main_are_not_the_runs_when_its_base_is_another_branch(penv):  
     assert _paths(penv, task) == [PLAN]
 
 
+@pytest.mark.parametrize("newer", ["main", "feature"])
+def test_a_plan_put_back_to_the_text_of_an_older_branch_is_the_runs_change(penv, newer):  # noqa: F811
+    """`newer` took in the other branch and changed its plan; the run merges it and restores the old text."""
+    seed, old, older = penv.tmp / "seed", "docs/plans/2026-12-01-old.md", "feature" if newer == "main" else "main"
+    git("branch", "feature", cwd=seed)
+    git("checkout", "-q", older, cwd=seed)
+    if newer == "main":
+        _push_upstream(penv, old, "# first\n")  # on the run's base before it starts
+    git("push", "-q", penv.origin, "feature", cwd=seed)
+    task = penv.eng.submit("w1", penv.remote, "plan the login fix", "claude", "feature", owner=penv.chris,
+                           name="login_fix")
+    first = worker.run_task(penv.eng.claim(), penv.deps)
+    assert first.status == "waiting", first.error
+    if newer == "feature":
+        _push_upstream(penv, old, "# first\n")
+    git("checkout", "-q", newer, cwd=seed)
+    git("merge", "-q", "--no-ff", "--no-edit", older, cwd=seed)
+    _push_upstream(penv, old, "# second\n")
+    git("push", "-q", penv.origin, newer, cwd=seed)
+    run_dir = os.path.join(penv.deps.settings.work_dir, task.id)
+    git("fetch", "-q", penv.origin, newer, cwd=run_dir)
+    git("merge", "-q", "--no-edit", "FETCH_HEAD", cwd=run_dir)
+    with open(os.path.join(run_dir, old), "w") as f:
+        f.write("# first\n")
+    _step(penv, task, "plan more", "waiting")
+    assert filestore.get(penv.store, task.id)["plans"] == [PLAN, old]
+    assert _paths(penv, task) == [PLAN, old]
+
+
 def test_a_hand_back_that_could_not_fetch_saves_no_base(penv, monkeypatch):  # noqa: F811
     task = gated(penv)
     _push_upstream(penv)
@@ -239,6 +268,10 @@ def test_a_timeout_before_the_history_walk_keeps_the_recorded_plans(penv, monkey
 
     monkeypatch.setattr(files, "_git", slow)
     assert _paths(penv, task) == [PLAN]
+
+
+def _mark_reopened(env, task):
+    env.store.exec("INSERT INTO events(task,kind,data,at) VALUES(?,'reopened','{}','x')", (task.id,))
 
 
 def _forget_saved(cache, task):
@@ -280,7 +313,7 @@ def test_a_run_finished_earlier_keeps_its_plans_when_reopened_after_its_pr(penv,
     if known == "pushed":
         _forget_saved(cache, task)
     filestore.set_gate_sha(penv.store, task.id, again.sha, [PLAN])
-    penv.store.exec("UPDATE tasks SET reopens=1 WHERE id=?", (task.id,))
+    _mark_reopened(penv, task)
     assert _paths(penv, task) == [PLAN]  # a row that filtering would empty is kept
 
 
@@ -351,12 +384,14 @@ def test_an_old_row_of_a_reopened_run_is_never_filtered_to_nothing(merged, how):
     with cache.lock():
         cache.fetch()
     filestore.set_gate_sha(env.store, task.id, cache.tip("again"), [PLAN])
-    env.store.exec("UPDATE tasks SET reopens=1 WHERE id=?", (task.id,))
+    worker._drop_pushed(env.deps, task.id)
+    _mark_reopened(env, task)
     assert _paths(env, task) == [PLAN]
 
 
-@pytest.mark.parametrize("pinned", [True, False])
-def test_an_old_row_of_a_run_that_wrote_no_plan_lists_none(env, pinned):  # noqa: F811
+@pytest.mark.parametrize("pinned,again", [
+    (True, None), (False, None), (True, "crashed"), (True, "reopened")])  # reopened: its first commit is logged
+def test_an_old_row_of_a_run_that_wrote_no_plan_lists_none(env, pinned, again):  # noqa: F811
     task = gated(env)
     _push_upstream(env)
     _merge_main(env, task)
@@ -366,6 +401,14 @@ def test_an_old_row_of_a_run_that_wrote_no_plan_lists_none(env, pinned):  # noqa
     if not pinned:
         cache.drop_ref(files.artifact_base_ref(task.id))
     env.store.exec("UPDATE tasks SET waiting_on='question' WHERE id=?", (task.id,))  # no look at the base's plans
+    if again:
+        env.store.exec("UPDATE tasks SET reopens=1 WHERE id=?", (task.id,))  # counts crash recoveries too
+    if again == "reopened":
+        _mark_reopened(env, task)
+        path = files.pushed_path(env.deps.settings.data_dir, task.id)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(files._git(cache, ["rev-parse", files.gate_ref(task.id) + "~1"]).stdout.strip() + " b\n")
     filestore.set_gate_sha(env.store, task.id, filestore.get(env.store, task.id)["sha"], [OTHER])
     assert _paths(env, task) == []
 
