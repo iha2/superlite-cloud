@@ -1,10 +1,13 @@
 """Read and write run files in the bare repo cache. Never touches a work tree."""
+import logging
 import os
 import subprocess
 import tempfile
 
 from slcloud import repocache
 from slcloud.errors import NotFound
+
+_log = logging.getLogger("slcloud")
 
 _IDENT = {"GIT_AUTHOR_NAME": "superlite", "GIT_AUTHOR_EMAIL": "superlite@localhost",
           "GIT_COMMITTER_NAME": "superlite", "GIT_COMMITTER_EMAIL": "superlite@localhost"}
@@ -50,40 +53,70 @@ def artifact_merge_base(cache, task_id: str, base: str, sha: str) -> str:
     return pinned if has_pin else ""
 
 
-def _picked_up_base(cache, task_id: str, base: str, sha: str, start: str) -> str:
-    """The newest commit of the base branch that `sha` gained after `start` by merging or rebasing, or "".
-
-    Also "" when that commit already holds the run's own work (its branch was merged and the base came
-    back): the run's files would then count as the base's."""
-    def revs(*args) -> list[str]:
-        return _git(cache, ["rev-list", *args, "--not", start]).stdout.split()
-
-    if not _has(cache, base):
-        return ""
-    held = set(revs(sha))
-    # First parents only: a pull request merged into the base leaves the run's commits off this line.
-    tip = next((c for c in revs("--first-parent", base) if c in held), "")
-    if not tip:
-        return ""
-    known = _git(cache, ["for-each-ref", "--format=%(refname) %(objectname)", f"refs/artifacts/{task_id}/",
-                         final_ref(task_id), f"refs/published/{task_id}"]).stdout.splitlines()
-    own = {ln.split()[1] for ln in known if ln.split()[0] != artifact_base_ref(task_id)}
-    return "" if own & set(revs(tip)) else tip
+def _picked_ref(task_id: str, sha: str) -> str:
+    """The commit a recorded gate or final commit's own work is compared with; dropped with the artifacts."""
+    return f"refs/artifacts/{task_id}/picked/{sha}"
 
 
 def is_plan(path: str) -> bool:
     return path.startswith("docs/plans/") and path.endswith(".md")
 
 
-def own_plans(cache, task_id: str, base: str, sha: str, recorded: list[str] | None = None) -> list[str]:
+def own_plans(cache, task_id: str, base: str, sha: str, recorded: list[str] | None = None,
+              record: bool = False) -> list[str]:
     """The plan documents `sha` holds as the run's own work, without those it merged in from its base.
-    Given `recorded`, that list without the ones merged in."""
+    Given `recorded`, that list without the ones merged in.
+
+    A commit is compared with the newest base commit its branch picked up by merging or rebasing. What
+    an earlier gate or final commit in its history added counts too: the base holds that work once the
+    run's pull request is merged. `record` keeps the commit found for `sha`, for when the base has moved
+    on; use it only with a freshly fetched base."""
+    if recorded is not None and not _has(cache, artifact_base_ref(task_id)):
+        return recorded  # a run from before the pin: its merged work can look like the base's
     start = artifact_merge_base(cache, task_id, base, sha)
-    picked = _picked_up_base(cache, task_id, base, sha, start) if start else ""
-    if recorded is not None and not picked:
-        return recorded
-    own = [p for p in changed(cache, picked or start, sha) if is_plan(p)] if start else []
-    return own if recorded is None else [p for p in recorded if p in own]
+    if not start:
+        return [] if recorded is None else recorded
+    try:
+        own = _own_since(cache, task_id, base, sha, start, record)
+    except (RuntimeError, subprocess.TimeoutExpired):
+        # Never lose a gate, a final commit or a plan request to this: all plans since the clone.
+        _log.warning("cannot tell task %s's own plans from its base's", task_id, exc_info=True)
+        return [p for p in changed(cache, start, sha) if is_plan(p)] if recorded is None else recorded
+    return sorted(own) if recorded is None else [p for p in recorded if p in own]
+
+
+def _own_since(cache, task_id: str, base: str, sha: str, start: str, record: bool) -> set[str]:
+    def revs(*args) -> list[str]:
+        return _git(cache, ["rev-list", *args, "--not", start]).stdout.split()
+
+    prefix = f"refs/artifacts/{task_id}/"
+    refs = dict(ln.split() for ln in _git(cache, [
+        "for-each-ref", "--format=%(refname) %(objectname)", prefix, final_ref(task_id),
+        f"refs/published/{task_id}"]).stdout.splitlines())
+    refs.pop(artifact_base_ref(task_id), None)
+    picked = {ref.rsplit("/", 1)[1]: refs.pop(ref) for ref in list(refs) if ref.startswith(prefix + "picked/")}
+    # First parents only: a pull request merged into the base leaves the run's commits off this line.
+    line = revs("--first-parent", base) if _has(cache, base) else []
+
+    def compare_with(commit: str) -> str:
+        if commit in picked:
+            return picked[commit]
+        if commit in line:  # the base's own commit, or the run's that the base was fast-forwarded to
+            new = record and commit == sha and _ref_sha(cache, artifact_ref(task_id, sha)) != sha
+            return commit if new else start
+        held = set(revs(commit))
+        return next((c for c in line if c in held), start)
+
+    mine = compare_with(sha)
+    if record:
+        _git(cache, ["update-ref", _picked_ref(task_id, sha), mine])
+    own = {p for p in changed(cache, mine, sha) if is_plan(p)}
+    earlier = (set(picked) | set(refs.values())) & set(revs(sha)) - {sha}
+    if earlier:
+        there = set(list_files(cache, sha))
+        for commit in earlier:
+            own |= {p for p in changed(cache, compare_with(commit), commit) if is_plan(p) and p in there}
+    return own
 
 
 def _git(cache, args, env=None, inp=None, check=True):
@@ -100,6 +133,10 @@ def _git(cache, args, env=None, inp=None, check=True):
 def _has(cache, ref):
     return _git(cache, ["rev-parse", "--verify", "-q", ref + "^{commit}"],
                 check=False).returncode == 0
+
+
+def _ref_sha(cache, ref: str) -> str:
+    return _git(cache, ["rev-parse", "--verify", "-q", ref], check=False).stdout.strip()
 
 
 def list_files(cache, sha: str) -> list[str]:

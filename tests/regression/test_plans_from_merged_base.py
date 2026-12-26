@@ -1,5 +1,6 @@
 """A run whose agent merges newer base commits into its branch lists only its own plans."""
 import os
+import subprocess
 
 import pytest
 from test_worker import env, git  # noqa: F401  (env is a fixture)
@@ -87,6 +88,15 @@ def test_own_plans_stay_after_the_pr_is_merged(merged, how):
     env, task, cache = merged  # noqa: F811
     done = _step(env, task, "approve", "done")
     sha = done.result["sha"]
+    _merge_pr(env, cache, sha, how)
+    with cache.lock():
+        cache.fetch()
+    assert _paths(env, task) == [PLAN]
+    assert runviews._plans_of(cache, done, sha) == [PLAN]
+
+
+def _merge_pr(env, cache, sha, how):
+    """The run's pull request lands on origin's main."""
     seed = env.tmp / "seed"
     if how == "merge":
         _push_upstream(env, "later.txt")
@@ -96,10 +106,66 @@ def test_own_plans_stay_after_the_pr_is_merged(merged, how):
     if how == "squash":
         git("commit", "-q", "-m", "squashed", cwd=seed)
     git("push", "-q", env.origin, "main", cwd=seed)
+
+
+@pytest.mark.parametrize("how", ["merge", "squash", "fast-forward"])
+def test_own_plans_stay_when_the_merged_pr_comes_back_with_main(merged, how):
+    env, task, cache = merged  # noqa: F811
+    _merge_pr(env, cache, filestore.get(env.store, task.id)["sha"], how)
+    _push_upstream(env, "docs/plans/2026-12-24-third.md")
+    _merge_main(env, task)
+    _step(env, task, "plan more", "waiting")
+    assert filestore.get(env.store, task.id)["plans"] == [PLAN]
+    assert _paths(env, task) == [PLAN]
+    done = _step(env, task, "approve", "done")
+    assert _paths(env, task) == [PLAN]
+    assert runviews._plans_of(cache, done, done.result["sha"]) == [PLAN]
+
+
+def _gate_plans(cache, task, sha):
+    """What a gate at `sha` records."""
     with cache.lock():
         cache.fetch()
-    assert _paths(env, task) == [PLAN]
-    assert PLAN in runviews._plans_of(cache, done, sha)
+        plans = files.own_plans(cache, task.id, task.base, sha, record=True)
+        files._git(cache, ["update-ref", files.artifact_ref(task.id, sha), sha])
+    return plans
+
+
+def test_a_gate_on_a_commit_of_the_base_claims_nothing(penv):  # noqa: F811
+    """The agent fast-forwards to main, stops there, and merges main again later."""
+    task = gated(penv)
+    cache = cache_of(penv, task)
+    seed = penv.tmp / "seed"
+    head = lambda: files._git(cache, ["rev-parse", "main"]).stdout.strip()  # noqa: E731
+    _push_upstream(penv)
+    with cache.lock():
+        cache.fetch()
+    assert _gate_plans(cache, task, head()) == []
+    git("checkout", "-q", "-b", "work", cwd=seed)
+    (seed / "mine.txt").write_text("x")
+    git("add", "-A", cwd=seed)
+    git("commit", "-q", "-m", "mine", cwd=seed)
+    git("checkout", "-q", "main", cwd=seed)
+    _push_upstream(penv, "docs/plans/2026-12-24-third.md")
+    git("checkout", "-q", "work", cwd=seed)
+    git("merge", "-q", "--no-edit", "main", cwd=seed)
+    git("push", "-q", penv.origin, "work", cwd=seed)
+    with cache.lock():
+        cache.fetch()
+    assert _gate_plans(cache, task, cache.tip("work")) == []
+
+
+def test_a_base_plan_put_back_to_its_clone_time_text_is_the_runs_change(env):  # noqa: F811
+    old = "docs/plans/2026-12-01-old.md"
+    _push_upstream(env, old, "# first\n")
+    task = gated(env)
+    _push_upstream(env, old, "# second\n")
+    _merge_main(env, task)
+    with open(os.path.join(env.deps.settings.work_dir, task.id, old), "w") as f:
+        f.write("# first\n")
+    _step(env, task, "plan more", "waiting")
+    assert filestore.get(env.store, task.id)["plans"] == [old]
+    assert _paths(env, task) == [old]
 
 
 def test_gate_is_recorded_when_origin_cannot_be_reached(penv, monkeypatch):  # noqa: F811
@@ -111,6 +177,27 @@ def test_gate_is_recorded_when_origin_cannot_be_reached(penv, monkeypatch):  # n
     monkeypatch.setattr(worker.repocache.RepoCache, "fetch", down)
     _step(penv, task, "plan more", "waiting")
     assert filestore.get(penv.store, task.id)["plans"] == [PLAN]
+
+
+@pytest.mark.parametrize("error", [RuntimeError("git rev-list failed"), subprocess.TimeoutExpired("git", 120)])
+def test_git_errors_lose_no_gate_final_or_request(penv, monkeypatch, error):  # noqa: F811
+    task = gated(penv)
+    real = files._git
+
+    def broken(cache, args, **kw):
+        if args[0] == "rev-list":
+            raise error
+        return real(cache, args, **kw)
+
+    monkeypatch.setattr(files, "_git", broken)
+    # _record_push reads a rev-list of its own, which is not what this is about
+    monkeypatch.setattr(worker, "_record_push", lambda *a: None)
+    _step(penv, task, "plan more", "waiting")
+    assert filestore.get(penv.store, task.id)["plans"] == [PLAN]
+    assert _paths(penv, task) == [PLAN]
+    _step(penv, task, "approve", "done")
+    assert filestore.get(penv.store, task.id)["plans"] == [PLAN]
+    assert _paths(penv, task) == [PLAN]
 
 
 @pytest.mark.parametrize("name,kind", [

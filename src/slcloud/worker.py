@@ -290,13 +290,12 @@ def _gate(task, deps: Deps, cache, sb, branch: str, who: dict | None = None,
         _require(deps, task, box)
         cache.drop_ref(f"refs/runs/{task.id}")  # left by a hand back cut before its cleanup
         sha = cache.fetch_from(sb.run_dir, branch, into=files.gate_ref(task.id))
-        plans = files.own_plans(cache, task.id, task.base, sha)
-        if plans:
-            try:
-                cache.fetch()  # the agent may have merged a base newer than the cache's
-                plans = files.own_plans(cache, task.id, task.base, sha)
-            except RuntimeError:  # origin unreachable: the cached base has to do
-                pass
+        try:
+            cache.fetch()  # the agent may have merged a base newer than the cache's
+            fresh = True
+        except RuntimeError:  # origin unreachable: the cached base has to do
+            fresh = False
+        plans = files.own_plans(cache, task.id, task.base, sha, record=fresh)
         try:
             # Keep each gate reachable even after the run resumes.
             files._git(cache, ["update-ref", files.artifact_ref(task.id, sha), sha])
@@ -591,7 +590,8 @@ def _keep_final(task, deps: Deps, cache, hb, box: dict) -> None:
                           capture_output=True, timeout=60, check=True)
             base = files.artifact_merge_base(cache, task.id, task.base, hb.sha)
             names_ = files.changed(cache, base, hb.sha) if base else None
-            plans = files.own_plans(cache, task.id, task.base, hb.sha)
+            # a hand back that pushed has just fetched the base too
+            plans = files.own_plans(cache, task.id, task.base, hb.sha, record=hb.pushed)
         if names_ is not None:
             box["changed"] = len(names_)
         with _writing(deps, task, box) as ours:
