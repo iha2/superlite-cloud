@@ -321,6 +321,7 @@ def test_a_first_request_the_agent_never_took_is_sent_again(fake, agent):
 @pytest.mark.parametrize("agent", AGENTS)
 def test_a_first_request_the_agent_took_is_not_sent_again(fake, agent):
     fake.stop(fake.first(agent, "ack"))
+    assert fake.prompts()[0].count(STYLE_NOTE) == (0 if agent == "claude" else 1)
     assert "Fix the login redirect" not in fake.again()
 
 
