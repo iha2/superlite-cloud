@@ -13,6 +13,7 @@
   <img alt="self-hosted" src="https://img.shields.io/badge/self--hosted-Docker%20Compose-2dd4bf">
   <img alt="agents" src="https://img.shields.io/badge/agents-Claude%20%C2%B7%20Codex%20%C2%B7%20Gemini%20%C2%B7%20Cursor-c084fc">
   <a href="https://github.com/iha2/superlite-cloud/actions/workflows/tests.yml"><img alt="Tests" src="https://github.com/iha2/superlite-cloud/actions/workflows/tests.yml/badge.svg"></a>
+  <a href="https://www.tensorblock.co/mcp/servers/github-iha2-superlite-cloud-763bc14a"><img src="https://mcp-index.tensorblock.co/v1/servers/github-iha2-superlite-cloud-763bc14a/badge.svg" alt="Indexed on TensorBlock MCP Index" /></a>
 </p>
 
 ---
