@@ -17,8 +17,8 @@ STYLE_NOTE = (
     "or next steps for a simple question; details only when asked for or when leaving them out would mislead. Always "
     "say what failed, what was skipped and what needs a decision. This covers replies only: plans, specs, code, tests "
     "and docs stay complete, and a closing line you were told to use stays exact. Before your first reply, check the "
-    "repository root for AGENTS.md, CLAUDE.md and GEMINI.md: an answering style set explicitly there, or in the run's "
-    "request, replaces this one.")
+    "repository for AGENTS.md, CLAUDE.md, .claude/CLAUDE.md, GEMINI.md and .cursor/rules: an answering style set "
+    "explicitly there, or in the run's request, replaces this one.")
 
 
 def _json(line: str) -> dict | None:

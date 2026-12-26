@@ -186,7 +186,7 @@ stateDiagram-v2
 - Each frame is `id: <n>`, `event: <kind>`, `data: <json>`; the data always carries `run: <name>` first. (src: src/slcloud/stream.py:49-53)
 - A `: keep-alive` comment is sent after 15 quiet seconds. (src: src/slcloud/stream.py:31, 55-57)
 - Event kinds: `status` (`{to}`), `text`, `tool`, `file`, `result` (`{text}`), `nudge` (`{by, text}`), `notice` (`{text}`), `rename` (`{from, to, why}`), `handback` (`{text}`), `given` (`{from, to, to_email, name}`). (src: src/slcloud/engine.py:68-70; src/slcloud/capture.py:20, 68; src/slcloud/worker.py:137, 172, 251, 259, 273; src/slcloud/runs.py:83)
-- `text`, `tool` and `file` events carry a running `step` number (1, 2, 3, ...); `text` is cut to 200 characters, other fields to 500; paths under `/work/` are shown relative (`/work/api.py` shows `api.py`). (src: src/slcloud/capture.py:11, 15-18, 57, 84-86)
+- `text`, `tool` and `file` events carry a running `step` number (1, 2, 3, ...); `text` is stored whole, `thinking` is cut to 4000 characters, other fields to 500; paths under `/work/` are shown relative (`/work/api.py` shows `api.py`). (src: src/slcloud/capture.py:11, 15-18, 57, 84-86)
 - Text events are throttled to one per 0.25 seconds and held back if the tail might be the start of a secret. (src: src/slcloud/capture.py:28, 36-48, 80)
 - The stream ends after the first terminal `status` event, once the remaining events are flushed. (src: src/slcloud/stream.py:43-47, 52-53)
 - The stream also ends if the member is locked or removed, or the run is no longer visible. (src: src/slcloud/stream.py:83-91)

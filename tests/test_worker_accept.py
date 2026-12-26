@@ -12,6 +12,7 @@ import pytest
 from slcloud import files, reopen, worker
 from slcloud.drivers.base import Driver
 from slcloud.drivers.claude import ClaudeDriver
+from slcloud.drivers.base import STYLE_NOTE
 from slcloud.drivers.codex import CodexDriver
 from slcloud.drivers.cursor import CursorDriver
 from slcloud.drivers.gemini import GeminiDriver
@@ -314,6 +315,7 @@ def test_a_first_request_the_agent_never_took_is_sent_again(fake, agent):
     sent = fake.again()  # claude's session file is not there, so it gets the brief, which quotes both
     assert sent.count("Fix the login redirect") == 1 and sent.index("Fix the login redirect") < sent.rindex("go on")
     assert sent.count("superlite-cli preview") == 1  # for claude this is the brief of a lost session
+    assert sent.count(STYLE_NOTE) == (0 if agent == "claude" else 1)  # claude has it in its system prompt
 
 
 @pytest.mark.parametrize("agent", AGENTS)
@@ -343,9 +345,10 @@ def test_a_rebuilt_session_cut_before_its_brief_is_sent_the_brief_again(fake, ag
     th = fake.start(fake.task, "init")  # rebuilt: a new session, which gets no further than opening
     fake.marked_wait()
     assert fake.prompts()[-1].count("superlite-cli preview") == 1  # the rebuild's brief
+    assert fake.prompts()[-1].count(STYLE_NOTE) == 1
     fake.stop(th)
     sent = fake.again()
-    assert sent.count("superlite-cli preview") == 1
+    assert sent.count("superlite-cli preview") == 1 and sent.count(STYLE_NOTE) == 1
     in_order(sent, "Fix the login redirect", "use postgres", "add tests", "go on")
     assert reopen.INTRO_KEPT in sent
     assert ("rebuilt from the base" in sent) is (source == "base")

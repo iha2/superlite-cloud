@@ -210,7 +210,8 @@ def test_note_human():
 
 
 def test_style_note_is_laconic_unless_the_repo_overrides_it():
-    for s in ("be laconic", "AGENTS.md", "CLAUDE.md", "GEMINI.md", "explicitly", "what failed"):
+    for s in ("be laconic", "AGENTS.md", "CLAUDE.md", "GEMINI.md", ".cursor/rules", "explicitly", "what failed",
+              "plans, specs, code, tests and docs stay complete", "a closing line you were told to use stays exact"):
         assert s in STYLE_NOTE
 
 

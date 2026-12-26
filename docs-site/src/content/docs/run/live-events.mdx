@@ -41,7 +41,7 @@ Every event has an id, a kind and a JSON body. The worker turns agent output int
 | `handback` | `text` |
 | `given` | `from`, `to`, `to_email`, `name` |
 
-Steps count 1, 2, 3 and so on. Text is cut to 200 characters, other fields to 500, and paths under `/work/` show relative, so `/work/api.py` reads `api.py`. Text is throttled to one event per quarter second and held back while its tail could be the start of a secret.
+Steps count 1, 2, 3 and so on. Replies (`text`) are stored whole, `thinking` is cut to 4000 characters and other fields to 500, and paths under `/work/` show relative, so `/work/api.py` reads `api.py`. Text is throttled to one event per quarter second and held back while its tail could be the start of a secret.
 
 ### Resume and replay
 
