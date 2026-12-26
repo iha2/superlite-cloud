@@ -1,8 +1,11 @@
 import json
 
+import pytest
 import test_worker as tw
 from test_worker import env, submit  # noqa: F401 - fixture
 from slcloud import previews, worker
+from slcloud.drivers import get_driver
+from slcloud.drivers.base import STYLE_NOTE
 
 FAKE = tw.FAKE_CLAUDE.replace(
     'open("out.txt", "a")',
@@ -80,6 +83,13 @@ def test_preview_env_and_prompt_hint(env, monkeypatch):
     assert url == f"http://{{id}}-{{port}}.preview.localhost:8787/".replace("{id}", t.id.removeprefix("t_"))
     assert worker._PREVIEW_HINT.strip() == ("To share a running server for testing, run "
         "`superlite-cli preview <port> [label]` after it listens on 0.0.0.0.")
+
+
+@pytest.mark.parametrize("agent", ["claude", "codex", "gemini", "cursor"])
+def test_every_agent_gets_the_style_note_exactly_once(agent):
+    argv = get_driver("claude", lambda a: None).argv("x") if agent == "claude" else []
+    given = worker._opening_hint(agent) + " ".join(argv)
+    assert given.count(STYLE_NOTE) == 1 and worker._PREVIEW_HINT in given
 
 
 class Plain:

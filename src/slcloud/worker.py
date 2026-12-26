@@ -28,7 +28,7 @@ from slcloud import reopen
 from slcloud.adapters import PLAN_MARKER, get_adapter, is_question, redact
 from slcloud.capture import Capture
 from slcloud.drivers import get_driver
-from slcloud.drivers.base import usage_of
+from slcloud.drivers.base import STYLE_NOTE, usage_of
 from slcloud.engine import CONTINUE, Superseded, owns
 from slcloud.errors import BadTransition, Rejected
 from slcloud.sandbox import Job, Mount, remove_state, state_root
@@ -927,6 +927,11 @@ class _Watchdog:
 
 _PREVIEW_HINT = ("\n\nTo share a running server for testing, run `superlite-cli preview <port> [label]` "
                  "after it listens on 0.0.0.0.")
+
+
+def _opening_hint(agent: str) -> str:
+    """What the worker adds to a new session's prompt. Claude has the style note in its system prompt."""
+    return _PREVIEW_HINT if agent == "claude" else f"{_PREVIEW_HINT}\n\n{STYLE_NOTE}"
 
 
 def _announce(task, deps: Deps, ev: dict, secrets: list[str] = ()) -> None:
@@ -1862,7 +1867,7 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
             # either: both get the brief.
             if not alive or unprompted:
                 brief = reopen.brief(task, eng.events(task.id), prompt, plans, intro=reopen.INTRO_KEPT)
-                prompt = f"{_PREVIEW_HINT.lstrip()}\n\n{brief}"  # ahead of it: the instruction stays last
+                prompt = f"{_opening_hint(task.agent).lstrip()}\n\n{brief}"  # ahead of it: the instruction stays last
             if not alive:
                 # --resume of a session the agent no longer has exits at once: start a fresh session
                 # in the kept checkout from the brief instead.
@@ -1873,7 +1878,7 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
                     if ours:  # a new session again: until its agent has the brief, it has no request
                         eng.store._db.execute("UPDATE tasks SET unprompted=1 WHERE id=?", (task.id,))
         else:
-            prompt, session = task.prompt + _PREVIEW_HINT, None
+            prompt, session = task.prompt + _opening_hint(task.agent), None
             plans: list[str] = []
             added = (task.answer or "").replace(CONTINUE, "").strip()  # a crash note says nothing here
             if half and added and not rebuild:  # the first clone was cut short: keep the added text
@@ -1947,7 +1952,7 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
                 os.remove(_cloning_path(deps, task.id))
             if rebuild:
                 brief = reopen.brief(task, eng.events(task.id), task.answer or "", plans)
-                prompt = f"{_PREVIEW_HINT.lstrip()}\n\n{brief}"
+                prompt = f"{_opening_hint(task.agent).lstrip()}\n\n{brief}"
 
         # None = unknown: a resumed attempt with no record never adopts the branch
         before: str | None = _load_branch_before(deps, task.id)

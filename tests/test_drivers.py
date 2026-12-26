@@ -4,6 +4,7 @@ import pytest
 
 from slcloud.adapters import PLAN_MARKER
 from slcloud.drivers import get_driver
+from slcloud.drivers.base import STYLE_NOTE
 from slcloud.drivers.claude import ClaudeDriver
 
 
@@ -188,7 +189,7 @@ _AI_NOTE = (
     "on that branch. Never create, enter or switch to a git worktree or another session (no `session create`, no "
     "`--worktree`), because only /work is handed back. Whenever superlite asks you to ensure or create a session, "
     "run `session ensure --slug login-fix` in /work instead. Leave your changes in /work; the run commits and "
-    "hands them back.")
+    "hands them back.") + " " + STYLE_NOTE
 
 
 def test_note_ai_unchanged():
@@ -201,10 +202,16 @@ def test_note_human():
     from slcloud.drivers.claude import headless_note
     n = headless_note("login-fix", "/work", "human")
     assert "nobody can answer questions mid-run" not in n
-    assert _AI_NOTE.split("The superlite session", 1)[1] in n
+    assert _AI_NOTE.split("The superlite session", 1)[1].removesuffix(STYLE_NOTE) in n
+    assert n.count(STYLE_NOTE) == 1
     for s in ("A human answers questions", "Reply to answer", "never use AskUserQuestion",
               "superlite-cli orchestrator set human"):
         assert s in n
+
+
+def test_style_note_is_laconic_unless_the_repo_overrides_it():
+    for s in ("be laconic", "AGENTS.md", "CLAUDE.md", "GEMINI.md", "explicitly", "what failed"):
+        assert s in STYLE_NOTE
 
 
 def test_ask_user_question_disallowed():
