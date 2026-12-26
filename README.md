@@ -13,6 +13,7 @@
   <img alt="self-hosted" src="https://img.shields.io/badge/self--hosted-Docker%20Compose-2dd4bf">
   <img alt="agents" src="https://img.shields.io/badge/agents-Claude%20%C2%B7%20Codex%20%C2%B7%20Gemini%20%C2%B7%20Cursor-c084fc">
   <a href="https://github.com/iha2/superlite-cloud/actions/workflows/tests.yml"><img alt="Tests" src="https://github.com/iha2/superlite-cloud/actions/workflows/tests.yml/badge.svg"></a>
+  <a href="https://github.com/iha2/superlite-cloud/actions/workflows/plugin-scanner.yml"><img alt="HOL Guard Scanner" src="https://github.com/iha2/superlite-cloud/actions/workflows/plugin-scanner.yml/badge.svg"></a>
 </p>
 
 ---
@@ -144,6 +145,25 @@ Requirements: Docker with Compose, and a git repository your tasks can clone.
    ```sh
    slcloud sync
    ```
+
+## Connect over MCP
+
+The server is a remote MCP server at `/mcp` (streamable HTTP). It works with Claude Code, Codex, Gemini CLI and Cursor. Every request needs your token. `slcloud connect <agent>` prints these filled in with your address and token:
+
+```sh
+# Claude Code
+claude mcp add --transport http slcloud http://localhost:8787/mcp --header "Authorization: Bearer $SLCLOUD_TOKEN"
+
+# Gemini CLI
+gemini mcp add --transport http slcloud http://localhost:8787/mcp --header "Authorization: Bearer $SLCLOUD_TOKEN"
+
+# Codex (reads the token from SLCLOUD_TOKEN)
+codex mcp add slcloud --url http://localhost:8787/mcp --bearer-token-env-var SLCLOUD_TOKEN
+```
+
+For Cursor, add the JSON that `slcloud connect cursor` prints to `.cursor/mcp.json`.
+
+Your agent can then submit a task, answer its questions and fetch the result. See [every MCP tool](https://iha2.github.io/superlite-cloud/reference/mcp/).
 
 ## Server commands
 
