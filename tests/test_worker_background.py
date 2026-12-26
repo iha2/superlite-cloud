@@ -257,13 +257,25 @@ def test_what_counts_as_unfinished_background_work(events, unfinished):
     assert track(*events).unfinished is unfinished
 
 
-def test_a_subagents_task_resumed_by_the_main_session_is_reported_there():
+@pytest.mark.parametrize("depth", [{}, {"spawn_depth": 2}])
+@pytest.mark.parametrize("answered_first", [False, True])
+def test_a_subagents_task_resumed_by_the_main_session_is_reported_there(depth, answered_first):
     nested = {"type": "assistant", "parent_tool_use_id": "toolu_0", "message": {"content": [
         {"type": "tool_use", "id": "toolu_1", "name": "Agent", "input": {}}]}}
     top = {"type": "assistant", "message": {"content": [
         {"type": "tool_use", "id": "toolu_2", "name": "SendMessage", "input": {}}]}}
-    again = task("task_started", tool_use_id="toolu_2", is_backgrounded=True)
-    assert track(TURN, nested, START, ENDED, top, again, RESULT, ENDED).unfinished is True
+    told = [{"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_2"}]}}]
+    again = task("task_started", tool_use_id="toolu_2", is_backgrounded=True, **depth)
+    events = [TURN, nested, {**START, **depth}, ENDED, top, *(told if answered_first else []), again, RESULT, ENDED]
+    assert track(*events).unfinished is True
+
+
+@pytest.mark.parametrize("tool", [{"tool_use_id": "toolu_2"}, {}])
+def test_a_subagents_task_it_resumes_itself_stays_its_own(tool):
+    calls = [{"type": "assistant", "parent_tool_use_id": "toolu_0", "message": {"content": [
+        {"type": "tool_use", "id": i, "name": "Agent", "input": {}}]}} for i in ("toolu_1", "toolu_2")]
+    again = task("task_started", is_backgrounded=True, **tool)
+    assert track(TURN, *calls, START, ENDED, again, ENDED, RESULT).unfinished is False
 
 
 def test_a_late_answer_about_an_ended_call_does_not_hold_its_resumed_task():
@@ -276,6 +288,41 @@ def test_a_late_answer_about_an_ended_call_does_not_hold_its_resumed_task():
                                                         "response": {"backgrounded": True}}}):
         d.observe(json.dumps(e))
     assert d.events(json.dumps(RESULT)) == [{"kind": "status", "status": "done"}]
+
+
+USE = {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {}}]}}
+USE_2 = {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_2", "name": "Bash", "input": {}}]}}
+AGAIN = task("task_started", tool_use_id="toolu_2", is_backgrounded=False)
+
+
+def answer(rid, moved):
+    return {"type": "control_response", "response": {"request_id": rid, "subtype": "success",
+                                                     "response": {"backgrounded": moved}}}
+
+
+def moving(*events):
+    """A driver that asked claude to move toolu_1 (r1) and toolu_2 (r2), fed `events` after the first start."""
+    d = track(TURN, USE, FRONT)
+    d._asked.update(r1="toolu_1", r2="toolu_2")
+    for e in events:
+        d.observe(json.dumps(e))
+    return d
+
+
+def test_a_late_refusal_about_an_ended_call_frees_the_resumed_task():
+    d = moving(MOVED, ENDED, USE_2, AGAIN, answer("r1", False))
+    assert d.events(json.dumps(RESULT)) == [{"kind": "status", "status": "done"}]
+
+
+def test_a_late_refusal_about_an_ended_call_keeps_the_resumed_tasks_own_hold():
+    d = moving(ENDED, USE_2, AGAIN, answer("r2", True), answer("r1", False))
+    assert d.events(json.dumps(RESULT)) == []  # toolu_2 was moved and still runs
+
+
+@pytest.mark.parametrize("tool", [{"tool_use_id": "toolu_2"}, {}, {"tool_use_id": ["x"]}])
+def test_a_second_start_of_a_call_still_running_keeps_its_hold(tool):
+    d = moving(task("task_started", is_backgrounded=True, **tool), answer("r1", True))
+    assert d.events(json.dumps(RESULT)) == []
 
 
 def test_a_limit_while_a_moved_call_runs_fails(env):

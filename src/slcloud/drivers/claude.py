@@ -89,6 +89,7 @@ class ClaudeDriver(Driver):
         self._moved: dict[str, tuple[str, float]] = {}  # background request id -> (tool name, started)
         self._refused: set[str] = set()  # tool_use ids whose background request claude refused
         self._held: set[str] = set()  # task ids a nudge moved to the background, still running
+        self._past_calls: set[str] = set()  # tool_use ids whose task was resumed since: a late answer never holds it
         self._owed: set[str] = set()  # moved tasks that ended; claude still owes the turn reporting it
         self._done: set[str] = set()  # task ids that ended
         self._turn_owed: set[str] = set()  # what was owed when the current turn started
@@ -98,6 +99,7 @@ class ClaudeDriver(Driver):
         # stays here even if that turn used its result: the stream does not tell, and claude may still
         # start a turn for it.
         self._unreported: set[str] = set()
+        self._own_tools: set[str] = set()  # tool_use ids of the main session's calls, answered ones too
         self._nested_tools: set[str] = set()  # tool_use ids of subagents' own calls
         self._nested: set[str] = set()  # their task ids: they report to the subagent, in no turn of ours
         self._reporting: set[str] = set()  # what was unreported when the current turn started
@@ -195,6 +197,7 @@ class ClaudeDriver(Driver):
                 for b in blocks:
                     if isinstance(b, dict) and b.get("type") == "tool_use" and isinstance(b.get("id"), str):
                         self._tools[b["id"]] = (str(b.get("name") or "tool"), self._clock())
+                        self._own_tools.add(b["id"])
             elif kind == "assistant":
                 self._nested_tools.update(b["id"] for b in blocks if isinstance(b, dict)
                                           and b.get("type") == "tool_use" and isinstance(b.get("id"), str))
@@ -208,11 +211,14 @@ class ClaudeDriver(Driver):
                             self._drop_tool(b.get("tool_use_id"))
             elif kind == "system" and sub == "task_started":
                 tid, tool = e.get("task_id"), e.get("tool_use_id")
-                self._done.discard(tid)  # a resumed task keeps its id, but not the call that started it before
-                for t in [t for t, x in self._task_of.items() if x == tid and t != tool]:
-                    del self._task_of[t]
-                self._nested.discard(tid)
-                if isinstance(tid, str) and tool not in self._tools \
+                tool = tool if isinstance(tool, str) else None
+                if tid in self._done:  # a resumed task keeps its id, but not the call that started it before
+                    self._done.discard(tid)
+                    self._past_calls.update(t for t, x in self._task_of.items() if x == tid and t != tool)
+                    self._past_calls.discard(tool)
+                if tool is not None:  # else nothing says that its owner changed
+                    self._nested.discard(tid)
+                if isinstance(tid, str) and tool not in self._own_tools \
                         and (tool in self._nested_tools or _count(e.get("spawn_depth")) > 1):
                     self._nested.add(tid)
                 # Claude sets the flag for shells and subagents; a monitor or workflow has none.
@@ -244,11 +250,12 @@ class ClaudeDriver(Driver):
                     # Refused or failed: drop a hold an earlier task_updated added for this request,
                     # and never add one from a later update.
                     self._refused.add(tool_id)
-                    self._held.discard(self._task_of.get(tool_id))
+                    if tool_id not in self._past_calls:
+                        self._held.discard(self._task_of.get(tool_id))
                     self._owed.discard(self._task_of.get(tool_id))
                 elif tool_id:
                     task = self._task_of.get(tool_id)
-                    if task and task not in self._done:
+                    if task and task not in self._done and tool_id not in self._past_calls:
                         self._tasks.pop(task, None)
                         self._held.add(task)
                     name, started = self._moved.get(resp.get("request_id"), ("tool", self._clock()))
