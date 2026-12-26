@@ -88,10 +88,9 @@ class ClaudeDriver(Driver):
         self._asked: dict[str, str] = {}  # background request id -> tool_use id
         self._moved: dict[str, tuple[str, float]] = {}  # background request id -> (tool name, started)
         self._refused: set[str] = set()  # tool_use ids whose background request claude refused
-        self._held: set[str] = set()  # task ids a nudge moved to the background, still running
+        self._held: set[str] = set()  # calls (tool_use ids) a nudge moved to the background, still running
         self._past_calls: set[str] = set()  # tool_use ids whose task was resumed since: a late answer never holds it
-        self._owed: set[str] = set()  # moved tasks that ended; claude still owes the turn reporting it
-        self._owed_for: dict[str, str] = {}  # owed task id -> the call that was moved
+        self._owed: set[str] = set()  # moved calls that ended; claude still owes the turn reporting it
         self._done: set[str] = set()  # task ids that ended
         self._turn_owed: set[str] = set()  # what was owed when the current turn started
         self._in_turn = False
@@ -172,9 +171,8 @@ class ClaudeDriver(Driver):
                         for r, _ in lines[i:]:
                             tool_id = self._asked.pop(r, None)
                             self._moved.pop(r, None)
-                            task = self._task_of.get(tool_id)
-                            self._held.discard(task)  # a hold claude's update added meanwhile
-                            self._owed.discard(task)
+                            self._held.discard(tool_id)  # a hold claude's update added meanwhile
+                            self._owed.discard(tool_id)
                     raise
 
     def _track(self, e: dict) -> None:
@@ -238,7 +236,7 @@ class ClaudeDriver(Driver):
                     tool = self._tasks.pop(tid, None)
                     if tool is not None and tool in self._asked.values() and tool not in self._refused \
                             and tid not in self._done:
-                        self._held.add(tid)  # claude may say so before its control_response
+                        self._held.add(tool)  # claude may say so before its control_response
                 if patch.get("status") in ("completed", "failed", "killed", "stopped"):
                     self._ended(tid)
             elif kind == "system" and sub == "task_notification":
@@ -251,15 +249,13 @@ class ClaudeDriver(Driver):
                     # Refused or failed: drop a hold an earlier task_updated added for this request,
                     # and never add one from a later update.
                     self._refused.add(tool_id)
-                    if tool_id not in self._past_calls:
-                        self._held.discard(self._task_of.get(tool_id))
-                    if self._owed_for.get(self._task_of.get(tool_id), tool_id) == tool_id:
-                        self._owed.discard(self._task_of.get(tool_id))
+                    self._held.discard(tool_id)
+                    self._owed.discard(tool_id)
                 elif tool_id:
                     task = self._task_of.get(tool_id)
                     if task and task not in self._done and tool_id not in self._past_calls:
                         self._tasks.pop(task, None)
-                        self._held.add(task)
+                        self._held.add(tool_id)
                     name, started = self._moved.get(resp.get("request_id"), ("tool", self._clock()))
                     notice = f"a nudge moved a {_took(self._clock() - started)} {name} call to the background"
             elif kind == "result":
@@ -302,11 +298,9 @@ class ClaudeDriver(Driver):
             if task_id not in self._nested:
                 self._unreported.add(task_id)
                 self._reporting.discard(task_id)  # it ran again: the current turn reports its first end
-        if task_id in self._held:
-            self._held.discard(task_id)
-            self._owed.add(task_id)
-            self._owed_for.update((x, t) for t, x in self._task_of.items()
-                                  if x == task_id and t not in self._past_calls)
+        ended = {t for t in self._held if self._task_of.get(t) == task_id}
+        self._held -= ended
+        self._owed |= ended
 
     def _drop_tool(self, tool_id) -> None:
         self._tools.pop(tool_id, None)
