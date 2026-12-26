@@ -85,8 +85,10 @@ services:
     # Time to stop the live agents and mark their runs before the worker is killed.
     stop_grace_period: 30s
 
-# Sandbox containers started by the worker join this fixed-name network (--network slcloud-sandbox).
 networks:
+  # Declared because podman-compose refuses a service that lists `default` otherwise.
+  default: {}
+  # Sandbox containers started by the worker join this fixed-name network (--network slcloud-sandbox).
   slcloud-sandbox:
     name: slcloud-sandbox
     ipam:

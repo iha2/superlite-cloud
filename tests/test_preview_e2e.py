@@ -85,9 +85,10 @@ def upstream():
 class Browser:
     """httpx client that connects to loopback, keeps host-only cookies per host and follows redirects."""
 
-    def __init__(self, port, blocked=()):
+    def __init__(self, port, blocked=(), local=None):
         self.port, self.jar, self.blocked, self.visited = port, {}, set(blocked), []
-        self.c = httpx.Client(follow_redirects=False)
+        # local: the client's own address, so a request can come from an address other than the server's
+        self.c = httpx.Client(follow_redirects=False, transport=httpx.HTTPTransport(local_address=local))
 
     def get(self, url, follow=True):
         for _ in range(12):
@@ -281,11 +282,12 @@ def test_stopped_after_row_cleared(env):
     assert b.get(f"{env.main}/web/api/runs/chris/demo").json()["previews"][0]["live"] is False
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="binds 127.0.0.2, which only Linux routes by default")
 def test_sandbox_subnet_client_refused(tmp_path, monkeypatch, upstream):
     app, store, t, port, (srv, th) = _make(tmp_path, monkeypatch, upstream, subnet="127.0.0.0/8")
     try:
         previews.record_sandbox(store, t.id, "slcloud-up")
-        b = Browser(port)
+        b = Browser(port, local="127.0.0.2")  # not 127.0.0.1: a connection from the server's own address is let through
         assert b.get(f"http://{t.id.removeprefix('t_')}-3000.preview.localhost:{port}/").status_code == 403
         assert b.get(f"http://localhost:{port}/web/api/runs").status_code == 403
     finally:
