@@ -75,8 +75,9 @@ def own_plans(cache, task_id: str, base: str, sha: str, recorded: list[str] | No
     `sha`, for when the branches have moved on. Without a `fresh` fetch of them it does so only when they
     already hold `sha`, as they may be behind what the agent merged.
 
-    Limits, where history cannot tell the run's commits from the base's: a commit the agent pushed
-    straight to the base before it was recorded counts as the base's; and a commit recorded with nothing
+    Limits, where history cannot tell the run's commits from the base's: a commit that
+    reached the base before any gate or hand back recorded it (pushed there by the agent, or its pull
+    request merged and the base merged back) counts as the base's; and a commit recorded with nothing
     kept (before `record` existed, or with origin down) that the base's first-parent line holds is
     compared at the clone-time pin, which lists too much rather than too little."""
     if recorded is not None and not _has(cache, artifact_base_ref(task_id)):

@@ -586,6 +586,9 @@ def _keep_final(task, deps: Deps, cache, hb, box: dict) -> None:
         with cache.lock(), repocache.late():  # the record of work handed back, even as the worker stops
             if not _current(deps, task, box):  # it can have ended while this waited for the cache
                 return
+            before = files._ref_sha(cache, files.final_ref(task.id))
+            if before and before != hb.sha:  # a reopened run: what it finished with is still its own work
+                files._git(cache, ["update-ref", files.artifact_ref(task.id, before), before], check=False)
             repocache.run(["git", "-C", cache.path, "update-ref", files.final_ref(task.id), hb.sha],
                           capture_output=True, timeout=60, check=True)
             base = files.artifact_merge_base(cache, task.id, task.base, hb.sha)

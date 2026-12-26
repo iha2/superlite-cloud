@@ -1,6 +1,7 @@
 """A run whose agent merges newer base commits into its branch lists only its own plans."""
 import os
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 from test_worker import env, git  # noqa: F401  (env is a fixture)
@@ -238,6 +239,58 @@ def test_a_timeout_before_the_history_walk_keeps_the_recorded_plans(penv, monkey
 
     monkeypatch.setattr(files, "_git", slow)
     assert _paths(penv, task) == [PLAN]
+
+
+def _forget_saved(cache, task):
+    """Leave the refs as a version before this rule left them."""
+    refs = files._git(cache, ["for-each-ref", "--format=%(refname)", f"refs/artifacts/{task.id}/"]).stdout.split()
+    for ref in refs:
+        if ref != files.artifact_base_ref(task.id):
+            cache.drop_ref(ref)
+
+
+def test_a_run_finished_earlier_keeps_its_plans_when_reopened_after_its_pr(penv, monkeypatch):  # noqa: F811
+    from test_worker import submit
+    task = submit(penv, "build the login fix")
+    done = worker.run_task(task, penv.deps)
+    assert done.status == "done", done.error
+    cache, sha, seed = cache_of(penv, task), done.result["sha"], penv.tmp / "seed"
+    _forget_saved(cache, task)
+    _merge_pr(penv, cache, sha, "squash")
+    git("checkout", "-q", "-b", "again", sha, cwd=seed)  # reopened: the agent merges main and goes on
+    git("merge", "-q", "--no-edit", "main", cwd=seed)
+    git("commit", "-q", "--allow-empty", "-m", "more", cwd=seed)
+    git("push", "-q", penv.origin, "again", cwd=seed)
+    with cache.lock():
+        cache.fetch()
+    monkeypatch.setattr(worker, "_current", lambda *a: True)
+    again = SimpleNamespace(sha=cache.tip("again"), branch="again", pushed=True, bundle="")
+    worker._keep_final(done, penv.deps, cache, again, {"fetched": True})
+    assert files._ref_sha(cache, files.final_ref(task.id)) == again.sha
+    assert runviews._plans_of(cache, done, again.sha) == [PLAN]
+
+
+def test_limit_a_plan_pushed_straight_to_the_base_counts_as_the_bases(penv):  # noqa: F811
+    task = gated(penv)
+    run_dir = os.path.join(penv.deps.settings.work_dir, task.id)
+    with open(os.path.join(run_dir, "docs/plans/2026-12-25-direct.md"), "w") as f:
+        f.write("# direct\n")
+    git("add", "-A", cwd=run_dir)
+    git("commit", "-q", "-m", "direct", cwd=run_dir)
+    git("push", "-q", penv.origin, "HEAD:main", cwd=run_dir)
+    _step(penv, task, "plan more", "waiting")
+    assert _paths(penv, task) == [PLAN]
+
+
+def test_limit_an_old_row_stays_as_it_is_after_a_fast_forward_merge(merged):
+    env, task, cache = merged  # noqa: F811
+    sha = filestore.get(env.store, task.id)["sha"]
+    _forget_saved(cache, task)
+    filestore.set_gate_sha(env.store, task.id, sha, [OTHER, PLAN])
+    _merge_pr(env, cache, sha, "fast-forward")
+    with cache.lock():
+        cache.fetch()
+    assert _paths(env, task) == [OTHER, PLAN]
 
 
 @pytest.mark.parametrize("error", [RuntimeError("git rev-list failed"), subprocess.TimeoutExpired("git", 120)])
