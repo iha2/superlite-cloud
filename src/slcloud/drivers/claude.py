@@ -208,8 +208,12 @@ class ClaudeDriver(Driver):
                             self._drop_tool(b.get("tool_use_id"))
             elif kind == "system" and sub == "task_started":
                 tid, tool = e.get("task_id"), e.get("tool_use_id")
-                self._done.discard(tid)  # a resumed task keeps its id
-                if isinstance(tid, str) and (tool in self._nested_tools or _count(e.get("spawn_depth")) > 1):
+                self._done.discard(tid)  # a resumed task keeps its id, but not the call that started it before
+                for t in [t for t, x in self._task_of.items() if x == tid and t != tool]:
+                    del self._task_of[t]
+                self._nested.discard(tid)
+                if isinstance(tid, str) and tool not in self._tools \
+                        and (tool in self._nested_tools or _count(e.get("spawn_depth")) > 1):
                     self._nested.add(tid)
                 # Claude sets the flag for shells and subagents; a monitor or workflow has none.
                 if isinstance(tid, str) and e.get("is_backgrounded") is not False:
