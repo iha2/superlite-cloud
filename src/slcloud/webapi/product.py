@@ -35,7 +35,8 @@ def _repo_json(r: dict) -> dict:
             "live_runs": r.get("live_runs") or 0, "last_run": r.get("last_run"),
             "read": bool(r["read_ok"]) if r.get("read_ok") is not None else None,
             "push": bool(r["push_ok"]) if r.get("push_ok") is not None else None,
-            "error": r.get("error"), "source": r.get("source", "added")}
+            "error": r.get("error"), "source": r.get("source", "added"),
+            "start_branch": r.get("start_branch")}
 
 
 def _key_json(k: dict, member: bool = False) -> dict:
@@ -117,6 +118,27 @@ def register(router, deps: dict) -> None:
             raise ApiError(404, "not found")
         return await run_in_threadpool(m.recheck, store, who.workspace, match[0]["url"])
 
+    @router.put("/repos/{name:path}/start-branch")
+    @mapped
+    async def set_start_branch(request: Request, name: str) -> dict:
+        who = need_admin(request)
+        b = await _body(request)
+        branch = b.get("branch")
+        if "branch" not in b or not (branch is None or isinstance(branch, str)):
+            raise ApiError(400, "branch must be a name, or null to clear it")
+        m = _mod("repos")
+
+        def find() -> dict:
+            for r in m.list_repos(store, who.workspace):
+                if r.get("source", "added") == "added" and repo_name(r["url"]) == name:
+                    return r
+            raise ApiError(404, "not found")
+
+        url = find()["url"]
+        m.set_start_branch(store, who.workspace, url, (branch or "").strip() or None)
+        audit(store, who.member, who.workspace, "repo.start_branch", url)
+        return {"repo": _repo_json(find())}
+
     @router.delete("/repos/{name:path}")
     @mapped
     async def repos_remove(request: Request, name: str):
@@ -173,8 +195,11 @@ def register(router, deps: dict) -> None:
             raise ApiError(400, "url must be http(s)")
         if not secret:
             raise ApiError(400, "secret required")
-        events = [e for e in (b.get("events") if isinstance(b.get("events"), list) else [])
-                  if e in ("started", "waiting", "done", "failed")]
+        named = b.get("events")
+        events = [e for e in (named if isinstance(named, list) else [])
+                  if e in ("started", "waiting", "complete", "done", "failed")]
+        if named not in (None, []) and not events:  # [] is stored as "every event"
+            raise ApiError(400, "unknown events")
         hid = "wh_" + secrets.token_hex(6)
         import json
         open_, params = unpurged(who.workspace)

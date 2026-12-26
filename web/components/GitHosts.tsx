@@ -24,7 +24,7 @@ const HINTS: Record<string, string> = {
 const ERRORS: Record<string, string> = {
   access_denied: "GitHub access was denied",
   exchange_failed: "GitHub sign-in failed, try again",
-  rejected: "GitHub rejected the new credential",
+  rejected: "GitHub connection not saved: the credential must be able to push to your repos. Check its access, then connect again",
 };
 
 export function GitHosts({ connected = null, error: urlError = null }: { connected?: string | null; error?: string | null }) {

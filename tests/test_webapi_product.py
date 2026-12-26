@@ -1,4 +1,5 @@
 """Product routes over fake domain modules that return exactly the plan's examples."""
+import json
 import sys
 from types import SimpleNamespace
 
@@ -170,6 +171,17 @@ def test_admin_flow_and_shapes(env):
     s = c.get("/web/api/stats?range=7d").json()
     assert s["runs"] == 1 and s["done"] == 1 and s["by_agent"][0]["agent"] == "claude"
     assert c.get("/web/api/stats?range=1y").status_code == 400
+
+
+@pytest.mark.parametrize("sent,stored", [(["complete"], ["run.complete"]), ([], []), (None, []),
+                                         (["bogus"], None), ("done", None)])
+def test_webhook_events_are_never_widened(env, sent, stored):
+    c, store = session(env, "ada"), env[2]
+    body = {"url": "https://x.example/h", "secret": "s", **({} if sent is None else {"events": sent})}
+    r = c.post("/web/api/webhooks", json=body, headers=ORIGIN)
+    assert r.status_code == (400 if stored is None else 200)
+    rows = store.query("SELECT events FROM webhooks")
+    assert [json.loads(x["events"]) for x in rows] == ([] if stored is None else [stored])
 
 
 def test_new_run_needs_email():

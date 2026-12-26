@@ -1,0 +1,209 @@
+"""What superlite's own records prove about a build. The agent's words are not read.
+
+The checkout is written by an untrusted agent: records are read through `read_record` only."""
+from __future__ import annotations
+
+import json
+import os
+import stat
+from contextlib import suppress
+from pathlib import Path
+
+DOCS = (".md", ".mdx", ".txt", ".rst")
+REVIEWERS = ("final-reviewer", "package-reviewer")
+RECORD_CAP = 2 * 1024 * 1024
+SKEW_S = 60  # a review is timed by the container's clock, `since` by the host's
+REOPENED = "A draft pull request is open because the work is not proven finished."
+_RUNS, _SUMMARIES = 50, 200
+_CLI = "bash /opt/superlite/skills/swarm/scripts/superlite-cli"
+
+
+def open_dir(root: str, parts: tuple[str, ...], create: bool = False) -> int:
+    """A descriptor of root/parts, no part below root a symlink. Raises OSError; the caller closes it."""
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts:
+            if part in ("", ".", "..") or "/" in part:
+                raise OSError("unsafe path")
+            if create:
+                with suppress(FileExistsError):
+                    os.mkdir(part, dir_fd=fd)
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+    except (OSError, ValueError) as e:
+        os.close(fd)
+        raise OSError("unsafe or missing folder") from e
+    return fd
+
+
+def list_records(root: str, rel: str) -> list[str]:
+    """The names in root/rel, sorted; [] when it is missing or reached through a symlink."""
+    try:
+        fd = open_dir(root, tuple(rel.split("/")))
+    except OSError:
+        return []
+    try:
+        return sorted(os.listdir(fd))
+    except OSError:
+        return []
+    finally:
+        os.close(fd)
+
+
+def _read(root: str, rel: str, cap: int) -> tuple[str, float] | None:
+    *dirs, name = rel.split("/")
+    try:
+        parent = open_dir(root, tuple(dirs))
+    except OSError:
+        return None
+    try:
+        if name in ("", ".", ".."):
+            return None
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        try:  # checked before fdopen, which leaves the descriptor open when it refuses a folder
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > cap:
+                return None
+            with os.fdopen(fd, "rb", closefd=False) as f:
+                data = f.read(cap + 1)
+        finally:
+            os.close(fd)
+        return (data.decode("utf-8", "replace"), st.st_mtime) if len(data) <= cap else None
+    except (OSError, ValueError):
+        return None
+    finally:
+        os.close(parent)
+
+
+def read_record(root: str, rel: str, cap: int) -> str | None:
+    """The text of the regular file root/rel; None when it is missing, over `cap` bytes, not a regular file, or
+    any part of `rel` is a symlink. Never blocks."""
+    got = _read(root, rel, cap)
+    return None if got is None else got[0]
+
+
+def _json(text: str) -> object:
+    try:
+        return json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+
+
+def _folders(root: str) -> list[str]:
+    return [".superlite", *(f".superlite/runs/{n}" for n in list_records(root, ".superlite/runs")[-_RUNS:])]
+
+
+def _last_edit(root: str, names: list[str]) -> float:
+    """When the code last changed. A deleted file counts through its folder; nothing outside root is looked at."""
+    latest = 0.0
+    for name in names:
+        parts = Path(name).parts
+        if not parts or os.path.isabs(name) or ".." in parts:
+            continue
+        path = Path(root)
+        try:
+            at = path.stat().st_mtime if len(parts) == 1 else 0.0
+            for part in parts:
+                st = os.lstat(path / part)
+                path, at = path / part, st.st_mtime
+                if not stat.S_ISDIR(st.st_mode):
+                    break
+        except (FileNotFoundError, NotADirectoryError):
+            with suppress(OSError):
+                at = os.lstat(path).st_mtime
+        except (OSError, ValueError):
+            continue
+        latest = max(latest, at)
+    return latest
+
+
+def _newest_tests(root: str) -> tuple[float, dict] | None:
+    """(mtime, summary) of the newest full or affected run."""
+    best = None
+    for folder in _folders(root):
+        runs = [n for n in list_records(root, f"{folder}/tests/runs") if n.endswith(".json")][-_SUMMARIES:]
+        for rel in ["tests/summary.json", *(f"tests/runs/{n}" for n in runs)]:
+            got = _read(root, f"{folder}/{rel}", RECORD_CAP)
+            s = got and _json(got[0])
+            if (isinstance(s, dict) and type(s.get("failed")) is int and s.get("mode") in ("full", "affected")
+                    and (best is None or got[1] >= best[0])):
+                best = (got[1], s)
+    return best
+
+
+def _last_review(root: str, since: float) -> tuple[float, str] | None:
+    """(epoch seconds, last words) of the newest reviewer stop of this attempt."""
+    best = None
+    for folder in _folders(root):
+        for line in (read_record(root, f"{folder}/metrics.jsonl", RECORD_CAP) or "").split("\n"):
+            e = _json(line)
+            if not isinstance(e, dict) or e.get("ev") != "stop" or not isinstance(e.get("t"), (int, float)) \
+                    or not 0 <= e["t"] < 1e15:
+                continue
+            at = e["t"] / 1000
+            if str(e.get("type", "")).rsplit(":", 1)[-1] in REVIEWERS and at >= since - SKEW_S:
+                if best is None or at >= best[0]:
+                    best = (at, str(e.get("last", "")))
+    return best
+
+
+def _tests_gap(tests: tuple[float, dict] | None, edited: float) -> str:
+    if tests is None:
+        return "no test run is recorded"
+    at, s = tests
+    failures = s.get("failures") if isinstance(s.get("failures"), list) else []
+    if s["failed"]:
+        return f"the last test run has {s['failed']} failing: {'; '.join(map(str, failures))[:200]}"
+    if at < edited:
+        return "code changed after the last test run"
+    # nothing selected for real changes is green, as run_tests says
+    empty = s.get("mode") == "affected" and s.get("selected") == [] and s.get("reason") == "" and s.get("changed_count")
+    if not (s.get("passed") or s.get("skipped") or empty):
+        return "the last test run ran no tests"
+    return ""
+
+
+def missing(run_dir: str, names: list[str], since: float, *, reviews: bool = True) -> list[str]:
+    """What is not proven, as sentences for the agent and the user; [] when the finish is honest."""
+    code = [n for n in names if not n.lower().endswith(DOCS) and not n.startswith(".superlite/")]
+    if not code:
+        return []
+    tests = _newest_tests(run_dir)
+    failures = tests[1].get("failures") if tests else None
+    # run_tests' own words for it; a failing test that only mentions them is not the same
+    no_command = (isinstance(failures, list) and not tests[1].get("passed")
+                  and any(str(f).startswith("no test command found") for f in failures))
+    gap = "" if no_command else _tests_gap(tests, _last_edit(run_dir, code))
+    out = [gap] if gap else []
+    if reviews:
+        review = _last_review(run_dir, since)
+        if review is None:
+            out.append("no final review is recorded")
+        elif "CHANGES_REQUESTED" in review[1] and not no_command and not gap and tests[0] < review[0]:
+            out.append("the reviewer asked for changes and no green test run came after it")
+    return out
+
+
+def reminder(gaps: list[str]) -> str:
+    """Tells the agent what is not proven and how to close each gap."""
+    lines = ["Not finished yet. superlite's own records do not show:", *(f"- {g}" for g in gaps), "",
+             "Close each gap, in this order:"]
+    if any("review" in g and "asked for changes" not in g for g in gaps):
+        lines += [
+            f"- Review: if .superlite/orchestrator.json does not exist, run `{_CLI} orchestrator set ai` first, "
+            "or the review is not recorded (never change an existing one). Then run a `superlite:final-reviewer` "
+            "subagent on your changes and fix what it finds."]
+    if any("asked for changes" in g for g in gaps):
+        lines.append("- Fix what the reviewer asked for.")
+    lines += [
+        f"- Tests, after your last code change: `{_CLI} run_tests --affected --base <base>`, where <base> is the "
+        "commit this work started from. Wait for it and fix every failure.", "",
+        "Only these records count; saying it is done does not."]
+    return "\n".join(lines)
+
+
+def reopen_text(gaps: list[str]) -> str:
+    """The instruction for the one automatic reopen, read by a fresh session."""
+    return (f"{REOPENED} The changes are already in this "
+            "checkout: finish them, do not start over.\n\n" + reminder(gaps))

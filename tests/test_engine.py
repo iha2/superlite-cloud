@@ -33,7 +33,7 @@ def test_submit_public(eng):
     d = t.public()
     assert t.id.startswith("t_") and len(t.id) == 14
     assert set(d) == {"id", "name", "owner", "repo", "prompt", "agent", "base", "status", "plan",
-                      "result", "error", "created", "updated", "orchestrator", "waiting_on"}
+                      "result", "error", "created", "updated", "orchestrator", "waiting_on", "phase", "needs_you"}
     assert {k: d[k] for k in ("repo", "prompt", "agent", "base", "status", "plan", "result", "error")} == {
         "repo": "https://g/r", "prompt": "add x", "agent": "claude", "base": "HEAD",
         "status": "queued", "plan": None, "result": None, "error": None}

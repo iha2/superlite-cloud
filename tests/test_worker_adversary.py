@@ -1,0 +1,215 @@
+"""After its pull request opens, a run is done only once adversary finished a pass on it."""
+import json
+import os
+import shutil
+import subprocess
+import textwrap
+import threading
+import time
+
+import pytest
+
+from slcloud import worker
+from test_githost_e2e import PR_URL, TOKEN, e2e  # noqa: F401 - fixture
+from test_worker import env, git, submit  # noqa: F401 - fixtures and helpers of the worker tests
+from test_worker_finish import AGENT, Host, again, go, notices, plan, row
+
+# The build follows test_worker_finish's plan; the pass takes its actions from review.json (the last repeats).
+REVIEW = textwrap.dedent('''
+    import json, os, re, subprocess, sys, time
+    tmp = {tmp!r}
+    line = sys.stdin.readline()
+    text = json.loads(line)["message"]["content"]
+    if "superlite:adversary" not in text:
+        import io
+        sys.stdin = io.StringIO(line)
+        exec({build!r})
+        sys.exit(0)
+    log = os.path.join(tmp, "review.log")
+    with open(log, "a") as f:
+        f.write(json.dumps({{"argv": sys.argv[1:], "prompt": text}}) + "\\n")
+    steps = json.load(open(os.path.join(tmp, "review.json")))
+    actions = steps[min(len(open(log).readlines()), len(steps)) - 1]
+    def say(o):
+        print(json.dumps(o), flush=True)
+    say({{"type": "assistant", "session_id": "s_adv", "message": {{"content": [{{"type": "text", "text": "ok"}}]}}}})
+    if "die" in actions:
+        sys.exit(3)
+    if "sleep" in actions:
+        open(os.path.join(tmp, "asleep"), "w").close()
+        time.sleep(60)
+    if "fix" in actions:
+        open("fix.txt", "a").write("fixed\\n")
+        subprocess.run(["git", "add", "-A", "fix.txt"], check=True)
+        subprocess.run(["git", "commit", "-qm", "adversary fix"], check=True)
+    if "list" in actions:
+        head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        items = [{{"id": "C1", "state": "fixed", "head": head}}]
+        if "needs" in actions:
+            items.append({{"id": "P1", "state": "needs me"}})
+        header = {{"repo": "acme/web", "pr": 7, "head": head, "synced_at": time.time(), "rows": len(items),
+                  "checks": {{"lint": "fail"}}}}
+        os.makedirs(".superlite/adversary", exist_ok=True)
+        rows = ["# list <!-- %s -->" % json.dumps(header)]
+        rows += ["- [x] item <!-- %s -->" % json.dumps(i) for i in items]
+        open(".superlite/adversary/github.com-acme__web-7.md", "w").write("\\n".join(rows) + "\\n")
+    say({{"type": "result", "session_id": "s_adv", "result": "Plan ready. Reply approve to start",
+         "is_error": False}})
+''')
+
+WAKE = "New on the pull request: comment by rev. Make one more pass."
+
+
+@pytest.fixture
+def run(e2e):  # noqa: F811
+    st = e2e.deps.settings
+    st.require_pr, st.adversary, st.retain_hours = True, True, 12
+    e2e.http = e2e.deps.githost_http = Host()
+    e2e.creds.save(e2e.chris, "github", TOKEN, "ada@x.io")
+    claude = e2e.tmp / "bin" / "claude"
+    head = claude.read_text().split("\n", 1)[0]
+    build = AGENT.format(tmp=str(e2e.tmp))
+    claude.write_text(head + REVIEW.format(tmp=str(e2e.tmp), build=build))
+    plan(e2e, ["code", "proof"])
+    review(e2e, ["fix", "list"])
+    return e2e
+
+
+def review(env, *steps):  # noqa: F811
+    (env.tmp / "review.json").write_text(json.dumps(list(steps)))
+
+
+def passes(env):  # noqa: F811
+    path = env.tmp / "review.log"
+    return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+
+
+def builds(env):  # noqa: F811
+    return len((env.tmp / "calls.log").read_text().splitlines())
+
+
+def tip(env, branch):  # noqa: F811
+    return subprocess.run(["git", "-C", env.origin, "rev-parse", branch], capture_output=True,
+                          text=True, check=True).stdout.strip()
+
+
+def log_of(env, branch):  # noqa: F811
+    return subprocess.run(["git", "-C", env.origin, "log", "--format=%s", branch], capture_output=True,
+                          text=True, check=True).stdout
+
+
+def wake(env, task_id):  # noqa: F811
+    env.eng.reopen(task_id, "server", WAKE, phase="complete")
+
+
+def test_complete_then_done(run):
+    t, r = go(run)
+    assert r.status == "done", r.error
+    assert r.result["pr_url"] == PR_URL and r.result["sha"] == tip(run, r.result["branch"])
+    assert "adversary fix" in log_of(run, r.result["branch"])
+    events = [e["data"].get("phase") for e in run.eng.events(t.id) if e["kind"] == "status"]
+    assert "complete" in events
+    pr = row(run, t.id, "pull_requests", "task")
+    assert pr["head"] == r.result["sha"] and pr["synced_at"] and "C1" in pr["checklist"]
+    assert json.loads(pr["seen_checks"]) == [f"{pr['head']}:lint"]
+
+
+def test_needs_you_saved(run):
+    review(run, ["list", "needs"])
+    t, r = go(run)
+    assert r.status == "done", r.error
+    assert row(run, t.id)["needs_you"] == 1
+
+
+def test_one_retry_then_failed_pr_kept(run):
+    review(run, ["die"], ["fix"])
+    t, r = go(run)
+    assert r.status == "failed"
+    assert r.error.startswith("adversary did not finish: ") and r.error.endswith("The pull request stays open")
+    assert len(passes(run)) == 2 and "did not finish: agent failed (exit 3)" in passes(run)[1]["prompt"]
+    assert r.result["pr_url"] == PR_URL and "adversary fix" in log_of(run, r.result["branch"])
+    assert r.result["sha"] == tip(run, r.result["branch"]) and row(run, t.id, "pull_requests", "task")
+    run.eng.reopen(t.id, run.chris, "go on")  # nothing new to build: the missing pass runs
+    review(run, ["list"])
+    plan(run, [])
+    r2 = again(run, t.id)
+    assert r2.status == "done", r2.error
+    assert len(passes(run)) == 3
+
+
+def test_adversary_session_is_not_the_runs_session(run):
+    t, r = go(run)
+    assert r.status == "done", r.error
+    assert row(run, t.id)["session"] == "s_abc" and "--resume" not in passes(run)[0]["argv"]
+
+
+def test_crash_in_complete_resumes_the_pass_only(run):
+    review(run, ["list"])
+    t, r = go(run)
+    run.store.exec("UPDATE tasks SET status='running', phase='complete', worker='w9' WHERE id=?", (t.id,))
+    assert run.eng.recover(t.id, "w9", None) == "queued"
+    r2 = again(run, t.id)
+    assert r2.status == "done", r2.error
+    assert builds(run) == 1 and len(passes(run)) == 2 and "Why now" not in passes(run)[1]["prompt"]
+
+
+def test_wake_after_the_checkout_expired(run):
+    t, r = go(run)
+    shutil.rmtree(os.path.join(run.deps.settings.work_dir, t.id))
+    review(run, ["list"])
+    wake(run, t.id)
+    r2 = again(run, t.id)
+    assert r2.status == "done", r2.error
+    assert builds(run) == 1 and f"Why now: {WAKE}" in passes(run)[-1]["prompt"]
+    assert r2.result["sha"] == r.result["sha"] and row(run, t.id)["session"] == "s_abc"
+
+
+def test_someone_pushed_to_the_pr_branch(run):
+    t, r = go(run)
+    other = run.tmp / "other"
+    git("clone", "-q", "-b", r.result["branch"], run.origin, str(other))
+    (other / "theirs.txt").write_text("theirs\n")
+    git("add", "-A", cwd=other)
+    git("commit", "-q", "-m", "theirs", cwd=other)
+    git("push", "-q", "origin", "HEAD", cwd=other)
+    wake(run, t.id)
+    r2 = again(run, t.id)
+    assert r2.status == "done", r2.error
+    assert log_of(run, r.result["branch"]).splitlines()[:2] == ["adversary fix", "theirs"]
+
+
+def test_adversary_off_done_when_pr_opens(run):
+    run.deps.settings.adversary = False
+    _, r = go(run)
+    assert r.status == "done", r.error
+    assert passes(run) == []
+
+
+@pytest.mark.parametrize("action", ["cancel", "stop"])
+def test_cancel_during_the_pass(run, action):
+    review(run, ["sleep"])
+    t = submit(run, "Fix the login redirect")
+    th = threading.Thread(target=worker.run_task, args=(t, run.deps))
+    th.start()
+    end = time.monotonic() + 30
+    while time.monotonic() < end and not (run.tmp / "asleep").exists():
+        time.sleep(0.02)
+    if action == "cancel":
+        run.eng.cancel("w1", t.id)
+    else:
+        worker.stop_attempts(run.deps)
+    th.join(30)
+    assert not th.is_alive() and len(passes(run)) == 1
+    assert row(run, t.id)["status"] == ("cancelled" if action == "cancel" else "failed")
+    assert row(run, t.id, "pull_requests", "task")["state"] == "open"
+
+
+def test_merged_pr_is_done_without_a_retry(run):
+    review(run, [])
+    run.http.__class__ = type("Merged", (Host,), {"__call__": lambda self, m, u, h, b: (
+        (200, {"head": {"sha": "x"}, "state": "closed", "merged": True}) if u.endswith("/pulls/7")
+        else (200, {}) if "per_page" in u else Host.__call__(self, m, u, h, b))})
+    t, r = go(run)
+    assert r.status == "done", r.error
+    assert passes(run) == [] and row(run, t.id, "pull_requests", "task")["state"] == "merged"
+    assert "The pull request was merged; nothing more to check." in notices(run, t.id)

@@ -16,7 +16,8 @@ import { Link } from "@astryxdesign/core/Link";
 import { Markdown } from "@astryxdesign/core/Markdown";
 import { Tab, TabList } from "@astryxdesign/core/TabList";
 import { AppShell } from "@/components/AppShell";
-import { RunFeed } from "@/components/RunFeed";
+import { RunFeed, safePrUrl } from "@/components/RunFeed";
+import { runHint, runLabel } from "@/components/RunsTable";
 import { SharingPanel } from "@/components/SharingPanel";
 import { FilesPanel } from "@/components/FilesPanel";
 import { GiveDialog } from "@/components/GiveDialog";
@@ -265,7 +266,9 @@ export function RunView({ ws }: { ws?: string }) {
         <Stack direction="horizontal" gap={2} align="center" justify="between" data-testid="run-header">
           <Stack direction="horizontal" gap={2} align="center">
             <Heading level={1}>{run.name}</Heading>
-            <Badge label={run.status} className={styles.square} />
+            <span title={runHint(run)}>
+              <Badge label={runLabel(run)} className={styles.square} />
+            </span>
           </Stack>
           {canManage ? (
             <Stack direction="horizontal" gap={2} align="center" data-testid="run-header-actions">
@@ -301,7 +304,10 @@ export function RunView({ ws }: { ws?: string }) {
             <Stack gap={4}>
               {run.doing ? <Text>{run.doing}</Text> : null}
               {run.error ? <Banner status="error" title={run.error} /> : null}
-              {run.status === "done" && run.result?.fetch ? (
+              {safePrUrl(run.result?.pr_url) ? (
+                <Link href={run.result?.pr_url} target="_blank" rel="noopener noreferrer">Pull request</Link>
+              ) : null}
+              {(run.status === "done" || run.status === "failed") && run.result?.fetch ? (
                 <Stack gap={1}>
                   <Text type="label">Result</Text>
                   <Text type="code">{run.result.fetch}</Text>

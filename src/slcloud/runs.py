@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 from . import members, names
 from .capture import rel
+from .engine import phase_of  # noqa: F401 - the one rule for a row's phase, shared with Task.public
 from .errors import NotFound
 
 if TYPE_CHECKING:
@@ -15,6 +16,7 @@ if TYPE_CHECKING:
     from slcloud.store import Store
 
 DEAD = "('done','failed','cancelled')"
+ADVERSARY_DOING = "PR open, adversary working"
 
 
 class NoSuchMember(Exception):
@@ -207,7 +209,7 @@ def _doing(kind: str, data: dict) -> str | None:
 def live_runs(store: Store, who: Principal) -> list[dict]:
     """The caller's non-terminal runs; step and doing come from the newest captured event that has a step."""
     rows = store.query(
-        f"SELECT id, name, status, agent FROM tasks WHERE workspace=? AND owner=? AND status NOT IN {DEAD} "
+        f"SELECT id, name, status, agent, phase, needs_you FROM tasks WHERE workspace=? AND owner=? AND status NOT IN {DEAD} "
         "ORDER BY created DESC, rowid DESC", (who.workspace, who.member))
     out = []
     for r in rows:
@@ -224,5 +226,9 @@ def live_runs(store: Store, who: Principal) -> list[dict]:
                 if ev["kind"] == "agent" and doing is None:
                     continue
                 break
-        out.append({"name": r["name"], "status": r["status"], "step": step, "doing": doing, "agent": r["agent"]})
+        phase = phase_of(r)
+        if r["status"] == "running" and phase == "complete":
+            doing = ADVERSARY_DOING
+        out.append({"name": r["name"], "status": r["status"], "phase": phase, "needs_you": r["needs_you"] or 0,
+                    "step": step, "doing": doing, "agent": r["agent"]})
     return out

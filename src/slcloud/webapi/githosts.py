@@ -15,6 +15,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from slcloud import webauth
 from slcloud.errors import Rejected
+from slcloud.githost_routes import connected
 from slcloud.vault import mask
 
 from .common import ApiError, audit, deps_of, err, need_session
@@ -60,7 +61,8 @@ def _creds(request: Request):
         from slcloud import githosts, hostapi
         http = d.get("http") or hostapi.urllib_http
         d["gitcreds"] = githosts.GitCreds(d["store"], d["vault"],
-                                          lambda host, token, email: hostapi.validate(host, token, email, http))
+                                          lambda host, token, email: hostapi.validate(host, token, email, http),
+                                          access=githosts.repo_access(d["store"], http))
     return d["gitcreds"]
 
 
@@ -140,7 +142,7 @@ def put_host(request: Request, host: str, body: dict = Depends(_json_object)):
                              "message": mask(str(e), [token])}, headers={"Cache-Control": "no-store"})
     audit(deps_of(request)["store"], who.member, who.workspace, "git-host.set", host)
     return JSONResponse({"host": host, "login": r["login"], "last4": r["last4"], "works": True,
-                         "message": f"connected as {r['login']}"}, headers={"Cache-Control": "no-store"})
+                         "message": connected(r)}, headers={"Cache-Control": "no-store"})
 
 
 @router.delete("/git-hosts/{host}")

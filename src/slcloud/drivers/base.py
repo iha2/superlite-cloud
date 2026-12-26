@@ -149,6 +149,18 @@ class Driver:
         self.proc.write(self.user_line(text))
         return "delivered"
 
+    def running_background(self) -> list[tuple[str, str]]:
+        """The agent's own background work still running: (task id, label)."""
+        return []
+
+    def server_message(self, text: str) -> None:
+        """A message from the server itself, not a person's nudge."""
+        if self.proc is not None and not self.stopped:
+            self.proc.write(self.user_line(text))
+
+    def stop_task(self, task_id: str) -> None:
+        """Ask the agent to stop one background task."""
+
     def stop(self) -> None:
         self.stopped = True
         if self.proc is not None:

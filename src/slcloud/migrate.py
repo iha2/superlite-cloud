@@ -36,6 +36,9 @@ TABLES = {
                        "last4 TEXT, login TEXT, name TEXT, email TEXT, source TEXT, expires_at TEXT, set_at TEXT, "
                        "PRIMARY KEY(member, host))",
     "sandboxes": "sandboxes(task TEXT PRIMARY KEY, container TEXT NOT NULL, started TEXT NOT NULL)",
+    "pull_requests": "pull_requests(task TEXT PRIMARY KEY, host TEXT, number INTEGER, url TEXT, state TEXT, "
+                     "draft INTEGER NOT NULL DEFAULT 0, head TEXT, opened TEXT, checked TEXT, synced_at REAL, "
+                     "seen_checks TEXT, wakes INTEGER NOT NULL DEFAULT 0, checklist TEXT)",
 }
 
 # name -> definition; created after the tables (reported with them as "tables")
@@ -73,7 +76,10 @@ OLD_COLUMNS = [("tasks", "orchestrator", "TEXT"), ("tasks", "waiting_on", "TEXT"
                # 1 while a nudge marked delivered has not been shown to have reached its agent
                ("nudges", "unacked", "INTEGER NOT NULL DEFAULT 0"),
                # set once a purge of the workspace has begun: it cannot be restored or given new runs
-               ("workspaces", "purging", "TEXT")]
+               ("workspaces", "purging", "TEXT"),
+               ("tasks", "phase", "TEXT"), ("tasks", "needs_you", "INTEGER NOT NULL DEFAULT 0"),
+               ("tasks", "auto_reopens", "INTEGER NOT NULL DEFAULT 0"), ("tasks", "proof_since", "TEXT"),
+               ("repos", "start_branch", "TEXT")]
 PENDING_MOVES = "cache_moves.pending"  # meta key: raw-URL caches still to carry to their canonical path
 
 
@@ -136,10 +142,10 @@ def apply(store: Store, data_dir: str, version: str, *, schema: str = "") -> lis
                 _backup(store, data_dir, version)
             for sql in missing_base:
                 db.execute(sql)
-            for t, col, typ in old_missing:
-                db.execute(f"ALTER TABLE {t} ADD COLUMN {col} {typ}")
             for t in missing_tables:
                 db.execute(f"CREATE TABLE IF NOT EXISTS {TABLES[t]}")
+            for t, col, typ in old_missing:  # after the tables: some belong to one
+                db.execute(f"ALTER TABLE {t} ADD COLUMN {col} {typ}")
             for i in missing_idx:
                 db.execute(f"CREATE INDEX IF NOT EXISTS {INDEXES[i]}")
             if missing_tables or missing_base or missing_idx:

@@ -15,7 +15,7 @@
 - New gates act only when `settings.require_pr` is true (`getattr(settings, "require_pr", False)`); `load_settings` always sets it true and no env switches it off. Existing tests stay as they are and must pass.
 - User-facing text: short, plain, says what is wrong and how to fix it. Never a token in text, logs, events or exceptions (`vault.mask`).
 - HTTP goes through the injected `http(method, url, headers, body) -> (status, data)`; it raises `errors.Rejected` when the host is unreachable. No test touches the network.
-- Python: `/Users/iheatuwogu/Projects/supers/superlite-cloud/.venv/bin/python -m pytest <files>`. Never touch Docker, `~/.slcloud`, or `git stash`.
+- Python: `.venv/bin/python -m pytest <files>` (this worktree has its own). Never touch Docker, `~/.slcloud`, or `git stash`.
 - Match the style of the file you edit; type hints; line length up to 120.
 
 ```mermaid
@@ -174,7 +174,7 @@ e.g. token_access(store, "w1", cred, http) -> (False, "This token can read acme/
 **Tests:** fast
 **Model:** sonnet
 **Est. time:** 4 min
-**Consumes:** pullrequest.read_pr(cred: RunCred, repo_url: str, number: int, since: float, http: Callable) -> dict (T6) · Engine.reopen(task_id: str, member: str, text: str, *, phase: str | None = None, auto: bool = False) -> Task (T1)
+**Consumes:** Engine.reopen(task_id: str, member: str, text: str, *, phase: str | None = None, auto: bool = False) -> Task (T1)
 **Produces:** prwatch.sweep(engine: Engine, vault: Vault, http: Callable, now: float, *, limit: int = 20) -> int
 **Review Focus:** `test_owner_comment_wakes_in_phase_complete`; `test_stranger_and_own_marked_reply_do_not`; `test_reviewer_trigger_comment_does_not`: a bare "@codex review"; `test_failed_check_wakes_once_per_head`; `test_merged_closed_and_14_days_stop`; `test_ten_wakes_then_says_so`; `test_only_done_runs`: a running or failed run is not woken; `test_two_workers_check_a_pr_once`; `test_unreadable_pr_kept_and_tried_later`; `test_comment_already_on_the_checklist_does_not_wake`
 **Notes:** read `.superlite/specs/tasks.md`, section T7, first: it is binding.
@@ -201,19 +201,19 @@ e.g. token_access(store, "w1", cred, http) -> (False, "This token can read acme/
 **Tests:** fast
 **Model:** sonnet
 **Est. time:** 6 min
-**Consumes:** Engine.save_result(task_id: str, result: dict, *, attempt: tuple | None = None) -> bool (T1) · BackgroundWait.tick() -> None (T2) · proof.missing(run_dir: str, names: list[str], since: float, *, reviews: bool = True) -> list[str] (T3) · baseline.for_run(store: Store, vault: Vault, task: Task, *, adversary: bool, http: Callable) -> list[Problem] (T4) · pullrequest.hand_off(cred: RunCred | None, host: str | None, handle: str, repo_url: str, branch: str, base: str, pushed: bool, push_msg: str, http: Callable, worker_pushed: bool = True, *, gaps: list[str] = ()) -> HandOff (T6)
+**Consumes:** baseline.for_run(store: Store, vault: Vault, task: Task, *, adversary: bool, http: Callable) -> list[Problem] (T4)
 **Produces:** worker._agent_turns(task: Task, deps: Deps, box: dict, *, prompt: str, session: str | None, remember: bool = True) -> Turns
 **Review Focus:** `test_blocked_start_never_runs_the_agent`; `test_unreachable_retries_then_fails`; `test_reminded_then_proven`; `test_draft_and_one_reopen_then_failed`; `test_changed_nothing_is_done_without_pr`; `test_nudge_with_no_new_commit_keeps_the_pr`; `test_refused_pr_fails_keeps_fetch_and_a_nudge_finishes`; `test_push_refused_fails`; `test_cancel_and_stop_during_a_reminder`; `test_usage_adds_up_over_processes`; `test_without_require_pr_nothing_changes`
 **Notes:** read `.superlite/specs/tasks.md`, section T9, first: it is binding.
 
 ### T10 worker: adversary phase · Complexity 8 · Est. context 75k
-**Owns:** src/slcloud/worker.py, tests/test_worker_adversary.py, tests/test_worker_upkeep.py
+**Owns:** src/slcloud/worker.py, tests/test_worker_adversary.py, tests/test_worker_upkeep.py, tests/test_worker_upkeep.py
 **Components:** 1
 **LOC owned:** 260
 **Tests:** fast
 **Model:** sonnet
 **Est. time:** 5.5 min
-**Consumes:** worker._agent_turns(task: Task, deps: Deps, box: dict, *, prompt: str, session: str | None, remember: bool = True) -> Turns (T9) · prwatch.sweep(engine: Engine, vault: Vault, http: Callable, now: float, *, limit: int = 20) -> int (T7) · adversary.read(run_dir: str, pr_url: str, head: str) -> Verdict (T8)
+**Consumes:** nothing
 **Produces:** worker.upkeep(deps: Deps) -> None
 **Review Focus:** `test_complete_then_done`; `test_needs_you_saved`; `test_one_retry_then_failed_pr_kept`; `test_adversary_session_is_not_the_runs_session`; `test_crash_in_complete_resumes_the_pass_only`; `test_wake_after_the_checkout_expired`; `test_someone_pushed_to_the_pr_branch`; `test_adversary_off_done_when_pr_opens`; `test_cancel_during_the_pass`; `test_slot_free_while_watching`; `test_sweep_never_blocks_upkeep`
 **Notes:** read `.superlite/specs/tasks.md`, section T10, first: it is binding.
@@ -221,7 +221,7 @@ e.g. token_access(store, "w1", cred, http) -> (False, "This token can read acme/
 ## Surfaces
 
 ### T11 submit surfaces · Complexity 5 · Est. context 48k
-**Owns:** src/slcloud/api.py, src/slcloud/mcp_server.py, src/slcloud/webapi/runs.py, src/slcloud/webapi/common.py, src/slcloud/webapi/product.py, tests/test_submit_baseline.py
+**Owns:** src/slcloud/api.py, src/slcloud/mcp_server.py, src/slcloud/webapi/runs.py, src/slcloud/webapi/common.py, src/slcloud/webapi/product.py, tests/test_submit_baseline.py, tests/test_webapi_product.py
 **Components:** 1
 **LOC owned:** 180
 **Tests:** fast
@@ -233,7 +233,7 @@ e.g. token_access(store, "w1", cred, http) -> (False, "This token can read acme/
 **Notes:** read `.superlite/specs/tasks.md`, section T11, first: it is binding.
 
 ### T12 views and streams · Complexity 5 · Est. context 45k
-**Owns:** src/slcloud/runviews.py, src/slcloud/runs.py, src/slcloud/stream.py, src/slcloud/webhooks.py, src/slcloud/metrics.py, tests/test_phase_views.py
+**Owns:** src/slcloud/runviews.py, src/slcloud/runs.py, src/slcloud/stream.py, src/slcloud/webhooks.py, src/slcloud/metrics.py, tests/test_phase_views.py, tests/test_runviews.py, tests/test_runs.py, tests/test_api_runs_pane.py, tests/test_stream_web.py, tests/test_stream.py, tests/test_api.py, tests/test_webhooks_admin.py, tests/test_metrics.py
 **Components:** 1
 **LOC owned:** 130
 **Tests:** fast
@@ -258,7 +258,7 @@ e.g. phase_of({"status": "running", "phase": "complete"}) -> "complete"
 **Notes:** read `.superlite/specs/tasks.md`, section T13, first: it is binding.
 
 ### T14 web: start form and repos · Complexity 4 · Est. context 42k
-**Owns:** web/app/runs/new/page.tsx, web/lib/apiRuns.ts, web/lib/apiWorkspace.ts, web/app/repos/page.tsx, web/app/repos/[...name]/page.tsx, web/components/GitHosts.tsx, web/tests/start-check.test.tsx, web/tests/newrun-repos.test.tsx
+**Owns:** web/app/runs/new/page.tsx, web/lib/apiRuns.ts, web/lib/apiWorkspace.ts, web/app/repos/page.tsx, web/app/repos/[...name]/page.tsx, web/components/GitHosts.tsx, web/tests/start-check.test.tsx, web/tests/newrun-repos.test.tsx, web/tests/pr10-r1-d-pages.test.tsx, web/tests/round6-network.test.tsx
 **Components:** 1
 **LOC owned:** 170
 **Tests:** fast
@@ -285,10 +285,10 @@ e.g. phase_of({"status": "running", "phase": "complete"}) -> "complete"
 **Owns:** tests/test_done_means_done_e2e.py
 **Components:** 1
 **LOC owned:** 180
-**Tests:** slow
+**Tests:** fast
 **Model:** sonnet
 **Est. time:** 6 min
-**Consumes:** worker.upkeep(deps: Deps) -> None (T10) · runs.phase_of(row: dict) -> str | None (T12)
+**Consumes:** nothing
 **Produces:** nothing
 **Review Focus:** one test per acceptance check of the feature plan, by its words, through the real API app, engine, worker, git and a fake claude and fake host, with `require_pr=True`; `test_load_settings_turns_the_gates_on` and the supervisor's Deps get those settings
 **Notes:** read `.superlite/specs/tasks.md`, section T16, first: it is binding.

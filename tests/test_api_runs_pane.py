@@ -194,7 +194,8 @@ def test_events_first_frames(ending):
     assert [i for i, _ in got][-2:] == [a, b]
     last = dict(got[-1][1])
     assert last.pop("updated") and last == {"run": "chriss", "ref": "chris/chriss", "owner_handle": "chris",
-                                            "started_by": "chris", "to": "done", "status": "done", "waiting_on": None}
+                                            "started_by": "chris", "to": "done", "status": "done", "waiting_on": None,
+                                            "phase": "done", "needs_you": 0}
     assert all(d["run"] != "theirs" for _, _, d in parse(r.text))  # never another workspace
 
 

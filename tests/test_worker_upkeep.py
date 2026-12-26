@@ -585,3 +585,42 @@ def test_an_ended_runs_cleanup_spares_a_newer_pause(penv, monkeypatch, asked_aga
     row = filestore.get(penv.store, t.id)
     assert row is not None and row["sha"] == sha_of(cache_of(penv, t).path, files.gate_ref(t.id))
     assert worker.publish_pending(penv.deps) is asked_again
+
+
+def watching(env, monkeypatch, sweep):
+    env.deps.settings.require_pr = True
+    monkeypatch.setattr(worker, "_cleanup", lambda d: None)
+    monkeypatch.setattr(worker.prwatch, "sweep", sweep)
+
+
+def test_sweep_never_blocks_upkeep(env, monkeypatch):
+    now, release, looks = [1000.0], threading.Event(), []
+    env.deps.clock = lambda: now[0]
+    watching(env, monkeypatch, lambda *a: (looks.append(a[-1]), release.wait(30)))
+    worker.upkeep(env.deps)
+    now[0] += 120
+    worker.upkeep(env.deps)  # the first look still runs: no second one beside it
+    assert env.deps.watcher.is_alive()
+    release.set()
+    env.deps.watcher.join(30)
+    worker.upkeep(env.deps)
+    env.deps.watcher.join(30)
+    assert looks == [1000.0, 1120.0]
+
+
+def test_slot_free_while_watching(env, monkeypatch):
+    release = threading.Event()
+    watching(env, monkeypatch, lambda *a: release.wait(30))
+    env.deps.settings.require_pr = True
+    env.eng.submit("w1", env.remote, "x", "claude", "main", owner=env.chris)
+    claimed = []
+    monkeypatch.setattr(worker, "run_task", lambda t, d: claimed.append(t.id))
+    assert worker.loop_once(env.deps) is True and claimed and env.deps.watcher.is_alive()
+    release.set()
+
+
+def test_no_look_with_adversary_off(env, monkeypatch):
+    watching(env, monkeypatch, lambda *a: pytest.fail("not called"))
+    env.deps.settings.adversary = False
+    worker.upkeep(env.deps)
+    assert env.deps.watcher is None

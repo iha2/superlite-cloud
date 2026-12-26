@@ -19,9 +19,12 @@ import { AppShell } from "@/components/AppShell";
 import { useMe } from "@/lib/useMe";
 import { runsApi } from "@/lib/apiRuns";
 import { wsApi } from "@/lib/apiWorkspace";
-import type { Repo } from "@/lib/types";
+import type { Repo, RunCheck } from "@/lib/types";
 
 const AGENTS = ["claude", "codex"];
+const CHECK_DELAY = 400;
+const startOf = (r?: Repo) => r?.start_branch ?? r?.default_branch ?? "";
+const sentence = (s: string) => `${s.replace(/[.\s]+$/, "")}.`;
 
 export default function NewRunPage() {
   const router = useRouter();
@@ -37,6 +40,9 @@ export default function NewRunPage() {
   const [tab, setTab] = useState<"write" | "preview">("write");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // The last finished check, tagged with the inputs it was for: an answer for other inputs never counts.
+  const [checked, setChecked] = useState<{ key: string; result?: RunCheck; failed?: string } | null>(null);
+  const [retry, setRetry] = useState(0);
 
   useEffect(() => {
     const wanted = new URLSearchParams(window.location.search).get("repo");
@@ -46,7 +52,7 @@ export default function NewRunPage() {
         ?? (wanted ? undefined : list[0]);
       if (pick) {
         setRepo(pick.url);
-        setBase(pick.default_branch ?? "");
+        setBase(startOf(pick));
       }
     });
   }, []);
@@ -54,21 +60,43 @@ export default function NewRunPage() {
   function pickRepo(v: string | null) {
     setRepo(v ?? undefined);
     setTyped("");
-    const r = repos.find((x) => x.url === v);
-    setBase(r?.default_branch ?? "");
+    setBase(startOf(repos.find((x) => x.url === v)));
   }
 
   function typeRepo(v: string) {
     setTyped(v);
     const known = repos.find((x) => x.url === v.trim());
-    if (known) setBase(known.default_branch ?? "");
+    if (known) setBase(startOf(known));
   }
 
   // A pasted URL wins over the picker; the server accepts any valid git URL, listed or not.
   const url = typed.trim() || repo;
 
+  const branch = base.trim();
+  const key = url ? JSON.stringify([url, agent, branch, retry]) : "";
+  useEffect(() => {
+    if (!key) return;
+    let stale = false;
+    const [repo, agent, base] = JSON.parse(key) as [string, string, string];
+    const timer = setTimeout(async () => {
+      try {
+        const result = await runsApi.check({ repo, agent, base });
+        if (!stale) setChecked({ key, result });
+      } catch (e) {
+        if (!stale) setChecked({ key, failed: e instanceof Error ? e.message : "could not check" });
+      }
+    }, CHECK_DELAY);
+    return () => {
+      stale = true;
+      clearTimeout(timer);
+    };
+  }, [key]);
+  const current = checked?.key === key ? checked : null;
+  const clear = !!current?.result && !current.result.problems.some((p) => p.blocks);
+  const ready = !!url && !!branch && !!prompt.trim() && clear && !busy;
+
   async function start() {
-    if (!url || !base.trim() || !prompt.trim() || busy) return;
+    if (!url || !ready) return;
     setBusy(true);
     setError(null);
     const res = await runsApi.create({
@@ -123,6 +151,17 @@ export default function NewRunPage() {
           />
           <TextInput label="Name" isOptional value={name} onChange={setName} />
         </HStack>
+        {url && !current && <Text color="secondary">Checking that this run can open a pull request...</Text>}
+        {current?.failed && (
+          <HStack gap={3} align="center">
+            <Banner status="error" title={current.failed} />
+            <Button label="Check again" onClick={() => setRetry((n) => n + 1)} />
+          </HStack>
+        )}
+        {current?.result?.problems.map((p) => (
+          <Banner key={p.code + p.what} status={p.blocks ? "error" : "warning"}
+            title={`${sentence(p.what)} ${sentence(p.fix)}`} />
+        ))}
         <RadioList
           label="Orchestrator"
           value={orchestrator}
@@ -146,7 +185,7 @@ export default function NewRunPage() {
           <Button
             label="Start run"
             variant="primary"
-            isDisabled={!url || !base.trim() || !prompt.trim() || busy}
+            isDisabled={!ready}
             clickAction={start}
           />
         </HStack>

@@ -10,7 +10,7 @@ const FINAL: Status[] = ["done", "failed", "cancelled"];
 export const KINDS = [
   "status", "text", "thinking", "tool", "file", "agent",
   "plan", "published", "nudge", "notice", "result", "question", "rename", "handback", "given",
-  "answer", "approve", "error", "share", "message", "preview",
+  "answer", "approve", "error", "share", "message", "preview", "pr",
 ];
 
 // The workspace stream only announces status changes, so progress inside a running run (step, doing,
@@ -76,9 +76,13 @@ export function useRuns(scope: "team" | "mine" | "shared"): {
         }
         if (known.has(ev.ref)) {
           // Show the new status at once, then replace the whole row: updated, step and doing changed too.
+          // An older server sends no phase or needs_you; the row then keeps what it has.
+          const change: Partial<RunSummary> = { status: ev.to };
+          if (ev.phase !== undefined) change.phase = ev.phase;
+          if (ev.needs_you !== undefined) change.needs_you = ev.needs_you;
           setRuns((cur) =>
             cur.filter((r) => r.ref === ev.ref).length === 1
-              ? cur.map((r) => (r.ref === ev.ref ? { ...r, status: ev.to } : r))
+              ? cur.map((r) => (r.ref === ev.ref ? { ...r, ...change } : r))
               : cur,
           );
         }

@@ -102,6 +102,8 @@ class ClaudeDriver(Driver):
         self._nested: set[str] = set()  # their task ids: they report to the subagent, in no turn of ours
         self._reporting: set[str] = set()  # what was unreported when the current turn started
         self._req = 0
+        self._labels: dict[str, str] = {}  # task id -> claude's description of it
+        self._listed: set[str] = set()  # the last background_tasks_changed list
         self.on_resume: Callable[[int], None] | None = None  # nudges the agent read, oldest first
         self.on_notice: Callable[[str], None] | None = None
 
@@ -114,6 +116,54 @@ class ClaudeDriver(Driver):
     def unfinished(self) -> bool:
         with self._lock:
             return bool(self._background or self._unreported)
+
+    def running_background(self) -> list[tuple[str, str]]:
+        with self._lock:
+            return [(t, self._labels.get(t, t)) for t in sorted(self._background)]
+
+    def server_message(self, text: str) -> None:
+        if self.proc is None or self.stopped:
+            return
+        entry = (text, False)
+        with self._lock:
+            self._sent.append(entry)  # before the write, so its echo always finds it
+        try:
+            with self._wlock:
+                self.proc.write(self.user_line(text))
+        except BaseException:
+            with self._lock:
+                if entry in self._sent:
+                    self._sent.remove(entry)
+            raise
+
+    def stop_task(self, task_id: str) -> None:
+        if self.proc is None or self.stopped:
+            return
+        with self._lock:
+            self._req += 1
+            rid = f"slcloud_stop_{self._req}"
+        line = json.dumps({"type": "control_request", "request_id": rid, "request": {
+            "subtype": "stop_task", "task_id": task_id}}, separators=(",", ":")) + "\n"
+        with self._wlock:
+            self.proc.write(line)
+
+    def _label(self, task: dict) -> None:
+        tid, text = task.get("task_id"), task.get("description")
+        if isinstance(tid, str) and isinstance(text, str) and text.strip():
+            self._labels[tid] = " ".join(text.split())[:80]
+
+    def _changed(self, tasks) -> None:
+        """claude's list of what runs in the background: add what it names, end what it dropped."""
+        listed = set()
+        for t in tasks if isinstance(tasks, list) else []:
+            if isinstance(t, dict) and isinstance(t.get("task_id"), str):
+                listed.add(t["task_id"])
+                self._label(t)
+        for tid in self._listed - listed:
+            if tid in self._background:
+                self._ended(tid)
+        self._background |= listed - self._done
+        self._listed = listed
 
     def start(self, prompt: str) -> None:
         with self._lock:
@@ -184,6 +234,8 @@ class ClaudeDriver(Driver):
             if not self._in_turn and ((kind == "assistant" and top) or (kind == "system" and sub == "init")):
                 self._in_turn, self._turn_owed = True, set(self._owed)  # a turn starts
                 self._reporting = set(self._unreported)
+            if kind == "system" and sub == "task_started":
+                self._label(e)
             msg = e.get("message") if isinstance(e.get("message"), dict) else {}
             blocks = msg.get("content") if isinstance(msg.get("content"), list) else []
             # Its own message, or a turn that ended well, shows the prompt was taken even by a claude
@@ -230,6 +282,8 @@ class ClaudeDriver(Driver):
                         self._held.add(tid)  # claude may say so before its control_response
                 if patch.get("status") in ("completed", "failed", "killed", "stopped"):
                     self._ended(tid)
+            elif kind == "system" and sub == "background_tasks_changed":
+                self._changed(e.get("tasks"))
             elif kind == "system" and sub == "task_notification":
                 self._ended(e.get("task_id"))
             elif kind == "control_response":

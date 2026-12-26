@@ -65,7 +65,8 @@ def test_killed_between_turns_fails(env):
 
 def test_nudge_while_lingering_stays_queued(env):
     closed = env.tmp / "stdin-closed"
-    set_claude(env, FIRST + AUDIT + WAIT + "while sys.stdin.readline():\n    pass\n"
+    set_claude(env, FIRST + AUDIT + WAIT + "task('task_notification', status='completed')\n" + SECOND
+                            + "while sys.stdin.readline():\n    pass\n"
                             f"open({str(closed)!r}, 'w').close()\n"
                             "time.sleep(1.5)\n" + SECOND)
     t = submit(env, "Fix the login redirect")
@@ -163,10 +164,11 @@ def test_run_cap_in_a_later_turn_fails(env):
 
 
 def test_a_limit_between_turns_keeps_the_result_and_says_so(env):
-    env.deps.settings.run_idle_minutes = 0.02  # 1.2 s
+    env.deps.settings.run_max_hours = 0.0005  # 1.8 s; waiting is not idle, so only the run cap hits
     t, r = run(env, "time.sleep(30)\n")
     assert r.status == "done", r.error
-    assert ("notice", "background work was stopped: no output for 0.02 min") in texts(env, t.id)
+    why = "background work was stopped: hit the 0.0005 h run cap"
+    assert ("notice", why) in texts(env, t.id)
 
 
 def test_subagent_output_between_turns_is_not_a_new_turn(env):
@@ -260,3 +262,47 @@ def test_what_counts_as_unfinished_background_work(events, unfinished):
 def test_nested_subagents_leave_nothing_unfinished():
     lines = (Path(__file__).parent / "fixtures" / "claude_stream_nested.jsonl").read_text().splitlines()
     assert track(*lines).unfinished is False
+
+
+DONE_TASK = "task('task_notification', status='completed')\n"
+
+
+def test_stdin_stays_open_while_background_work_runs(env):
+    t, r = run(env, "import select\n"
+                    "time.sleep(0.5)\n"
+                    "assert not select.select([sys.stdin], [], [], 0)[0], 'stdin was closed'\n"
+               + DONE_TASK + SECOND)
+    assert r.status == "done", r.error
+    assert ("result", "all good") in texts(env, t.id)
+
+
+def test_waiting_is_not_idle(env):
+    env.deps.settings.run_idle_minutes = 0.02  # 1.2 s
+    t, r = run(env, "time.sleep(3)\n" + DONE_TASK + SECOND)
+    assert r.status == "done", r.error
+    assert ("result", "all good") in texts(env, t.id)
+
+
+@pytest.mark.parametrize("setting, told", [("background_remind_minutes", "still waiting for background work"),
+                                          ("background_max_hours", "stopped background work after")])
+def test_a_long_wait_tells_the_agent(env, setting, told):
+    setattr(env.deps.settings, setting, 0.02 if setting.endswith("minutes") else 0.0003)  # about 1 s
+    t, r = run(env, "while True:\n"
+                    "    got = json.loads(sys.stdin.readline())\n"
+                    "    if got['type'] == 'user':\n"
+                    "        break\n" + DONE_TASK + SECOND)
+    assert r.status == "done", r.error
+    assert ("result", "all good") in texts(env, t.id)
+    assert any(kind == "notice" and text.startswith(told) for kind, text in texts(env, t.id))
+
+
+@pytest.mark.parametrize("answer, waiting_on", [("Plan ready. Reply approve to start", "plan"),
+                                               ("Web or mobile?\\nReply to answer", "question")])
+def test_a_plan_or_question_pauses_at_once_with_work_still_running(env, monkeypatch, answer, waiting_on):
+    monkeypatch.setattr(worker, "_PAUSE_GRACE", 0.5)
+    set_claude(env, FIRST + AUDIT + f"result('{answer}')\n" + "time.sleep(60)\n")
+    env.eng.submit("w1", env.remote, "plan it", "claude", "main", owner=env.chris, orchestrator="human")
+    began = time.monotonic()
+    r = worker.run_task(env.eng.claim(), env.deps)
+    assert time.monotonic() - began < 30
+    assert (r.status, r.waiting_on) == ("waiting", waiting_on), r.error

@@ -30,6 +30,10 @@ export type RunSummary = {
   status: Status;
   step: string;
   doing: string;
+  /** What a running or done run is in: "building", "complete", "done". Absent on an older server. */
+  phase?: string | null;
+  /** Questions adversary left for a person on the PR. */
+  needs_you?: number;
   created: string;
   updated: string;
   access: Access;
@@ -45,7 +49,7 @@ export type RunPreview = { port: number; label: string; url: string; live: boole
 export type RunDetail = RunSummary & {
   prompt?: string;
   plan?: string | null;
-  result?: { fetch?: string; author?: string; committer?: string; pr_note?: string } | null;
+  result?: { fetch?: string; author?: string; committer?: string; pr_note?: string; pr_url?: string } | null;
   error?: string | null;
   orchestrator?: "ai" | "human";
   waiting_on?: "plan" | "question" | null;
@@ -65,6 +69,8 @@ export type StatusEvent = {
   ref: string;
   owner_handle: string;
   to: Status;
+  phase?: string | null;
+  needs_you?: number;
 };
 
 export type Token = {
@@ -115,7 +121,14 @@ export type Repo = {
   error: string | null;
   /** "history" repos are only known from past runs; they were never added by hand. */
   source?: "added" | "history";
+  /** Where a run starts when it names no branch; null or absent means default_branch. */
+  start_branch?: string | null;
 };
+
+/** One thing that stands between a run and its pull request. */
+export type Problem = { code: string; what: string; fix: string; blocks: boolean };
+
+export type RunCheck = { base: string; problems: Problem[] };
 
 export type RepoCheck = {
   read: boolean;
@@ -143,7 +156,7 @@ export type GitHost = {
 
 export type GitHostSaved = { host: string; login: string | null; last4: string | null; works: boolean; message: string };
 
-export type WebhookEvent = "started" | "waiting" | "done" | "failed";
+export type WebhookEvent = "started" | "waiting" | "complete" | "done" | "failed";
 
 export type Webhook = {
   id: string;

@@ -23,9 +23,10 @@ ALLOWED = {
     "failed": set(),
     "cancelled": set(),
 }
-FIELDS = {"session", "plan", "answer", "result", "error", "dir", "waiting_on", "retain_until"}
+FIELDS = {"session", "plan", "answer", "result", "error", "dir", "waiting_on", "retain_until",
+          "needs_you", "phase"}
 PUBLIC = ("id", "name", "owner", "repo", "prompt", "agent", "base", "status", "plan", "result", "error", "created", "updated",
-          "orchestrator", "waiting_on")
+          "orchestrator", "waiting_on", "phase", "needs_you")
 MAX_CONTINUES = 2  # crashes a run is continued after; the next one fails it
 CRASHED = "the worker crashed 3 times during this run; nudge it to continue"
 CONTINUE = "the worker crashed during this run; continue where you left off"
@@ -54,6 +55,15 @@ def _bad_row(e: Exception) -> bool:
     return isinstance(e, (ValueError, TypeError, RecursionError))
 
 
+def phase_of(row: dict) -> str | None:
+    """The phase to show for a run's row. Queued shows one only for a finished build ("complete");
+    a row from before phases is read from its status."""
+    status, phase = row["status"], row.get("phase")
+    if status == "queued":
+        return phase if phase == "complete" else None
+    return phase or {"running": "building", "done": "done"}.get(status)
+
+
 @dataclass
 class Task:
     id: str
@@ -78,6 +88,10 @@ class Task:
     started_by: str | None = None  # not in PUBLIC: /api shapes are frozen
     reopens: int = 0  # not in PUBLIC
     retain_until: str | None = None  # not in PUBLIC
+    phase: str | None = None
+    needs_you: int = 0
+    auto_reopens: int = 0  # not in PUBLIC
+    proof_since: str | None = None  # not in PUBLIC
 
     @classmethod
     def from_row(cls, r: dict) -> "Task":
@@ -86,11 +100,13 @@ class Task:
                    r["session"], r["plan"], r["answer"], json.loads(res) if res else None,
                    r["error"], r["created"], r["updated"], r["name"], r["owner"], r.get("dir"),
                    r.get("orchestrator") or "ai", r.get("waiting_on"), r.get("started_by"),
-                   r.get("reopens") or 0, r.get("retain_until"))
+                   r.get("reopens") or 0, r.get("retain_until"), r.get("phase"), r.get("needs_you") or 0,
+                   r.get("auto_reopens") or 0, r.get("proof_since"))
 
     def public(self) -> dict:
         out = {k: getattr(self, k) for k in PUBLIC}
         out["repo"] = repos.display_url(out["repo"])
+        out["phase"] = phase_of(out)
         return out
 
 
@@ -256,11 +272,13 @@ class Engine:
                     broken = f"this run's saved data could not be read ({type(e).__name__})"
                 if broken:
                     status = "failed"
-                    db.execute("UPDATE tasks SET status='failed', error=?, updated=? WHERE id=?",
+                    db.execute("UPDATE tasks SET status='failed', phase=NULL, error=?, updated=? WHERE id=?",
                                (broken, now, tid))
                 else:
                     status = "running"
-                    db.execute("UPDATE tasks SET status='running', worker=?, updated=? WHERE id=?",
+                    db.execute("UPDATE tasks SET status='running', worker=?, updated=?, "
+                               "phase=CASE WHEN phase='complete' THEN phase ELSE 'building' END, "
+                               "needs_you=CASE WHEN phase='complete' THEN needs_you ELSE 0 END WHERE id=?",
                                (self.worker_id, now, tid))
                 db.execute("INSERT INTO events(task,kind,data,at) VALUES(?,?,?,?)",
                            (tid, "status", json.dumps({"to": status}), now))
@@ -303,7 +321,8 @@ class Engine:
             now = _now()
             if row["recoveries"] >= MAX_CONTINUES:
                 status, note = "failed", CRASHED
-                db.execute("UPDATE tasks SET status='failed', error=?, waiting_on=NULL, retain_until=?, "
+                db.execute("UPDATE tasks SET status='failed', phase=NULL, error=?, waiting_on=NULL, "
+                           "retain_until=?, "
                            "updated=? WHERE id=?", (CRASHED, retain_until, now, task_id))
             else:
                 status, note = "queued", "the worker crashed during this run; it is queued to continue"
@@ -350,6 +369,8 @@ class Engine:
                     before(db)
                 if status != "waiting" and "waiting_on" not in fields:
                     fields["waiting_on"] = None  # leaving waiting clears what it waited on
+                if status in ("done", "failed", "cancelled"):
+                    fields["phase"] = "done" if status == "done" else None
                 if "result" in fields and fields["result"] is not None:
                     fields["result"] = json.dumps(fields["result"])
                 cols = ["status=?", "updated=?"] + [f"{k}=?" for k in fields]
@@ -368,12 +389,43 @@ class Engine:
                 raise
         return task, cur.status
 
-    def reopen(self, task_id: str, member: str, text: str) -> Task:
+    def set_phase(self, task_id: str, phase: str, *, attempt: tuple | None = None) -> bool:
+        """Move a running run to another phase; False if it is not running or `attempt` lost it."""
+        with self._write() as db:
+            if attempt is not None and not owns(self.store, task_id, attempt):
+                return False
+            now = _now()
+            if not db.execute("UPDATE tasks SET phase=?, updated=? WHERE id=? AND status='running'",
+                              (phase, now, task_id)).rowcount:
+                return False
+            db.execute("INSERT INTO events(task,kind,data,at) VALUES(?,?,?,?)",
+                       (task_id, "status", json.dumps({"to": "running", "phase": phase}), now))
+            task = self._load(task_id)
+        self._fire(task)
+        return True
+
+    def save_result(self, task_id: str, result: dict, *, attempt: tuple | None = None) -> bool:
+        """Keep a running run's result so far; False if it is not running or `attempt` lost it."""
+        with self._write() as db:
+            if attempt is not None and not owns(self.store, task_id, attempt):
+                return False
+            return bool(db.execute("UPDATE tasks SET result=?, updated=? WHERE id=? AND status='running'",
+                                   (json.dumps(result), _now(), task_id)).rowcount)
+
+    def reopen(self, task_id: str, member: str, text: str, *, phase: str | None = None,
+               auto: bool = False) -> Task:
         """Put a done or failed run back in the queue with `text` as its next instruction, after any
         answer or instruction that no agent has received yet.
 
         Compare-and-set on the status, so of two concurrent reopens exactly one wins. Cancelled
-        runs are final."""
+        runs are final.
+
+        `auto` is the server's own retry: it is counted and keeps proof_since. phase="complete" is a
+        wake of a finished build and keeps both. Any other reopen starts them afresh."""
+        if auto:
+            marks = ", auto_reopens=auto_reopens+1"
+        else:
+            marks = "" if phase == "complete" else ", auto_reopens=0, proof_since=NULL"
         with self.store._lock:
             db = self.store._db
             db.execute("BEGIN IMMEDIATE")
@@ -393,8 +445,9 @@ class Engine:
                     owed = (cur.answer or "").replace(CONTINUE, "").strip()  # a crash note says nothing now
                 n = db.execute(
                     "UPDATE tasks SET status='queued', answer=?, error=NULL, waiting_on=NULL, retain_until=NULL, "
-                    "reopens=COALESCE(reopens,0)+1, recoveries=0, undelivered=1, updated=? WHERE id=? AND status=?",
-                    (f"{owed}\n\n{text}" if owed else text, now, task_id, cur.status)).rowcount
+                    f"reopens=COALESCE(reopens,0)+1, recoveries=0, undelivered=1, phase=?, updated=?{marks} "
+                    "WHERE id=? AND status=?",
+                    (f"{owed}\n\n{text}" if owed else text, phase, now, task_id, cur.status)).rowcount
                 if not n:
                     raise BadTransition(f"{cur.name} has ended")
                 db.execute("INSERT INTO events(task,kind,data,at) VALUES(?,?,?,?)",

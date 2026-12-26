@@ -46,7 +46,7 @@ def test_summary_has_no_prompt(env):
     d = runviews.view_run(st, who["pat"], "chris/login_fix")
     assert d["access"] == "none"
     assert set(d) == {"id", "name", "ref", "owner_handle", "started_by", "repo", "agent", "status", "step",
-                      "doing", "created", "updated", "access"}
+                      "doing", "created", "updated", "access", "phase", "needs_you"}
     assert d["ref"] == "chris/login_fix" and d["owner_handle"] == "chris" and d["started_by"] == "chris"
     assert "secret" not in json.dumps(d) and "THE PLAN" not in json.dumps(d)
     # by id too, and a view share opens the detail

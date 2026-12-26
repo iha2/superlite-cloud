@@ -1,0 +1,209 @@
+import json
+import os
+import time
+
+from slcloud import proof
+
+SINCE = 1000.0
+NOW = time.time()
+
+
+def put(root, rel, text="x", at=None):
+    p = root / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text)
+    if at is not None:
+        os.utime(p, (at, at))
+    return p
+
+
+def rec(root, at=NOW, rel=".superlite/tests/summary.json", **over):
+    data = {"passed": 3, "failed": 0, "skipped": 0, "mode": "affected", "failures": [], **over}
+    return put(root, rel, json.dumps(data), at)
+
+
+def review(root, t=NOW, last="Verdict: APPROVED", kind="superlite:final-reviewer",
+           rel=".superlite/metrics.jsonl"):
+    line = json.dumps({"ev": "stop", "t": int(t * 1000), "type": kind, "last": last})
+    p = root / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with open(p, "a") as f:
+        f.write(line + "\n")
+
+
+def gaps(root, names=("a.py",), **kw):
+    return proof.missing(str(root), list(names), SINCE, **kw)
+
+
+def code(root, at=NOW - 100):
+    put(root, "a.py", at=at)
+
+
+def test_green_and_reviewed(tmp_path):
+    code(tmp_path)
+    rec(tmp_path)
+    review(tmp_path)
+    assert gaps(tmp_path) == []
+
+
+def test_nothing_recorded(tmp_path):
+    code(tmp_path)
+    assert gaps(tmp_path) == ["no test run is recorded", "no final review is recorded"]
+
+
+def test_red_suite(tmp_path):
+    code(tmp_path)
+    rec(tmp_path, failed=2, failures=["t.py::test_a: boom"])
+    review(tmp_path)
+    assert gaps(tmp_path) == ["the last test run has 2 failing: t.py::test_a: boom"]
+
+
+def test_fast_run_does_not_count(tmp_path):
+    code(tmp_path)
+    rec(tmp_path, mode="fast")
+    assert gaps(tmp_path, reviews=False) == ["no test run is recorded"]
+
+
+def test_empty_affected_with_no_changes_does_not_count(tmp_path):
+    code(tmp_path)
+    rec(tmp_path, passed=0, selected=[], reason="", changed_count=0)
+    assert gaps(tmp_path, reviews=False) == ["the last test run ran no tests"]
+    rec(tmp_path, passed=0, selected=[], reason="", changed_count=1)
+    assert gaps(tmp_path, reviews=False) == []
+
+
+def test_code_changed_after_tests(tmp_path):
+    code(tmp_path, at=NOW + 50)
+    rec(tmp_path)
+    review(tmp_path)
+    assert gaps(tmp_path) == ["code changed after the last test run"]
+
+
+def test_deleted_file_counts_through_its_folder(tmp_path):
+    (tmp_path / "d").mkdir()
+    os.utime(tmp_path / "d", (NOW + 50, NOW + 50))
+    rec(tmp_path)
+    assert gaps(tmp_path, ["d/gone.py"], reviews=False) == ["code changed after the last test run"]
+
+
+def test_paths_out_of_run_dir_not_followed(tmp_path):
+    root = tmp_path / "r"
+    root.mkdir()
+    out = put(tmp_path, "out/a.py", at=NOW + 500)
+    os.symlink(out.parent, root / "link")
+    os.utime(root / "link", (NOW - 100, NOW - 100), follow_symlinks=False)
+    os.utime(root, (NOW - 100, NOW - 100))
+    rec(root)
+    os.utime(root, (NOW - 100, NOW - 100))
+    assert proof.missing(str(root), ["link/a.py", "../out/a.py", str(out)], SINCE, reviews=False) == []
+
+
+def test_docs_only_exempt(tmp_path):
+    assert gaps(tmp_path, ["README.md", "docs/x.RST", ".superlite/plan.json"]) == []
+
+
+def test_no_test_command_needs_review_only(tmp_path):
+    code(tmp_path)
+    rec(tmp_path, passed=0, failed=1, mode="full", failures=["no test command found: add x"])
+    assert gaps(tmp_path) == ["no final review is recorded"]
+    review(tmp_path)
+    assert gaps(tmp_path) == []
+
+
+def test_review_before_since_does_not_count(tmp_path):
+    code(tmp_path)
+    rec(tmp_path)
+    review(tmp_path, t=SINCE - 120)
+    review(tmp_path, kind="general-purpose")
+    assert gaps(tmp_path) == ["no final review is recorded"]
+    assert gaps(tmp_path, reviews=False) == []
+
+
+def test_changes_requested_needs_later_tests(tmp_path):
+    code(tmp_path)
+    rec(tmp_path, at=NOW - 20)
+    review(tmp_path, t=NOW - 10, last="Verdict: CHANGES_REQUESTED a.py:1 - x", kind="package-reviewer")
+    assert gaps(tmp_path) == ["the reviewer asked for changes and no green test run came after it"]
+    rec(tmp_path, at=NOW)
+    assert gaps(tmp_path) == []
+
+
+def test_symlink_fifo_and_huge_files_ignored(tmp_path):
+    code(tmp_path)
+    good = rec(tmp_path, rel="elsewhere/summary.json")
+    d = tmp_path / ".superlite" / "tests" / "runs"
+    d.mkdir(parents=True)
+    os.symlink(good, d / "link.json")
+    os.mkfifo(d / "fifo.json")
+    put(tmp_path, ".superlite/tests/summary.json", good.read_text() + " " * (2 * 1024 * 1024), NOW)
+    os.mkfifo(tmp_path / ".superlite" / "metrics.jsonl")
+    assert gaps(tmp_path) == ["no test run is recorded", "no final review is recorded"]
+
+
+def test_symlinked_folder_under_superlite_ignored(tmp_path):
+    code(tmp_path)
+    rec(tmp_path, rel="other/tests/summary.json")
+    os.symlink(tmp_path / "other", tmp_path / ".superlite")
+    assert gaps(tmp_path, reviews=False) == ["no test run is recorded"]
+
+
+def test_read_record(tmp_path):
+    put(tmp_path, "d/f", "hi")
+    assert proof.read_record(str(tmp_path), "d/f", 10) == "hi"
+    assert proof.read_record(str(tmp_path), "d/f", 1) is None
+    assert proof.read_record(str(tmp_path), "../d/f", 10) is None
+    assert proof.read_record(str(tmp_path), "d", 10) is None
+
+
+def test_archived_run_folder(tmp_path):
+    code(tmp_path)
+    rec(tmp_path, rel=".superlite/runs/20260101-x/tests/summary.json")
+    review(tmp_path, rel=".superlite/runs/20260101-x/metrics.jsonl")
+    assert gaps(tmp_path) == []
+
+
+def test_bad_json(tmp_path):
+    code(tmp_path)
+    put(tmp_path, ".superlite/tests/summary.json", "{nope")
+    put(tmp_path, ".superlite/tests/runs/a.json", "[" * 100000)
+    put(tmp_path, ".superlite/tests/runs/b.json", json.dumps({"failed": "x", "mode": "full"}))
+    put(tmp_path, ".superlite/metrics.jsonl",
+        "nope\n[1]\n" + json.dumps({"ev": "stop", "type": "final-reviewer", "t": "x"}) + "\n")
+    assert gaps(tmp_path) == ["no test run is recorded", "no final review is recorded"]
+
+
+def test_reminder_and_reopen_text():
+    g = ["no test run is recorded", "no final review is recorded"]
+    text = proof.reminder(g)
+    for part in (*g, "run_tests --affected --base <base>", "superlite:final-reviewer", "orchestrator set ai",
+                 ".superlite/orchestrator.json"):
+        assert part in text
+    again = proof.reopen_text(g)
+    assert "draft pull request" in again and all(x in again for x in g)
+
+
+def test_container_clock_a_little_behind_still_counts(tmp_path):
+    code(tmp_path)
+    rec(tmp_path)
+    review(tmp_path, t=SINCE - 20)
+    assert gaps(tmp_path) == []
+
+
+def test_failure_that_mentions_no_test_command_is_still_red(tmp_path):
+    code(tmp_path)
+    rec(tmp_path, failed=1, failures=["t.py::test_a: no test command in output"])
+    review(tmp_path)
+    assert gaps(tmp_path)[0].startswith("the last test run has 1 failing")
+
+
+def test_absurd_stop_time_and_folder_records_do_not_break_or_leak(tmp_path):
+    code(tmp_path)
+    (tmp_path / ".superlite" / "tests" / "summary.json").mkdir(parents=True)
+    put(tmp_path, ".superlite/metrics.jsonl",
+        '{"ev": "stop", "type": "final-reviewer", "t": %s}\n' % ("9" * 400))
+    before = os.dup(0)
+    os.close(before)
+    assert gaps(tmp_path) == ["no test run is recorded", "no final review is recorded"]
+    after = os.dup(0)
+    os.close(after)
+    assert before == after

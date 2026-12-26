@@ -9,8 +9,9 @@ from fastapi import Request
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 
-from slcloud import accounts
+from slcloud import accounts, errors, hostapi, repos
 from slcloud.auth import Principal
+from slcloud.vault import Vault
 from slcloud.webauth import cookie_name, request_sid
 
 COOKIE = "sid"
@@ -20,13 +21,43 @@ UNSAFE = frozenset({"POST", "PUT", "DELETE", "PATCH"})
 class ApiError(Exception):
     """Raised anywhere in a route; the route class turns it into `{"error": text}`."""
 
-    def __init__(self, status: int, text: str):
+    def __init__(self, status: int, text: str, extra: dict | None = None):
         super().__init__(text)
-        self.status, self.text = status, text
+        self.status, self.text, self.extra = status, text, extra or {}
 
 
-def err(status: int, text: str) -> JSONResponse:
-    return JSONResponse({"error": text}, status_code=status, headers={"Cache-Control": "no-store"})
+def err(status: int, text: str, extra: dict | None = None) -> JSONResponse:
+    return JSONResponse({"error": text, **(extra or {})}, status_code=status, headers={"Cache-Control": "no-store"})
+
+
+def problems_of(e: Exception) -> dict:
+    """The `problems` part of an error answer for a refused submit; nothing for any other error."""
+    found = getattr(e, "problems", None)
+    return {"problems": [{"code": p.code, "what": p.what, "fix": p.fix} for p in found]} if found else {}
+
+
+def check_base(store, vault, settings, http, ws: str, member: str, repo: str, agent: str,
+               base: str) -> tuple[str, list]:
+    """(the base branch a new run would get, what stops or endangers it). Reads only; call off the event loop.
+    Without require_pr there is nothing to check and only the repo's starting branch applies."""
+    if not getattr(settings, "require_pr", False):
+        if base in ("", "HEAD") and isinstance(repo, str):
+            key = repos._key(repos.expand_shorthand(repo))
+            for r in store.query("SELECT * FROM repos WHERE workspace=?", (ws,)):
+                if repos._key(r["url"]) == key:
+                    return r.get("start_branch") or base, []
+        return base, []
+    from slcloud import baseline
+    return baseline.for_submit(store, vault or Vault(store, settings.master_key), ws, member, repo, agent, base,
+                               adversary=getattr(settings, "adversary", True), http=http or hostapi.urllib_http)
+
+
+def resolve_base(store, vault, settings, http, ws: str, member: str, repo: str, agent: str, base: str) -> str:
+    """The base engine.submit gets; raises errors.Blocked with every problem when one of them blocks."""
+    name, problems = check_base(store, vault, settings, http, ws, member, repo, agent, base)
+    if any(p.blocks for p in problems):
+        raise errors.Blocked(problems)
+    return name
 
 
 class JsonRoute(APIRoute):
@@ -37,7 +68,7 @@ class JsonRoute(APIRoute):
             try:
                 resp = await inner(request)
             except ApiError as e:
-                resp = err(e.status, e.text)
+                resp = err(e.status, e.text, e.extra)
             reissue_host_cookie(request, resp)
             return resp
 

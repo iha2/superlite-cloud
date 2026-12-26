@@ -9,6 +9,7 @@ import dataclasses
 import errno
 import fcntl
 import inspect
+import json
 import logging
 import os
 import re
@@ -22,17 +23,19 @@ from typing import Any, Callable
 
 from urllib.parse import urlsplit
 
-from slcloud import files, filestore, gitops, names, previews, recovery, repocache, repos
+from slcloud import adversary, baseline, files, filestore, gitops, hostapi, names, previews, proof, prwatch
+from slcloud import pullrequest, recovery, repocache, repos
 from slcloud import rebuild as rebuild_mod
 from slcloud import reopen
 from slcloud.adapters import PLAN_MARKER, get_adapter, is_question, redact
 from slcloud.capture import Capture
 from slcloud.drivers import get_driver
 from slcloud.drivers.base import usage_of
-from slcloud.engine import CONTINUE, Superseded, owns
+from slcloud.engine import CONTINUE, Superseded, Task, owns
 from slcloud.errors import BadTransition, Rejected
 from slcloud.sandbox import Job, Mount, remove_state, state_root
 from slcloud.vault import mask
+from slcloud.waiting import BackgroundWait
 
 PLAN_MARK = PLAN_MARKER
 _log = logging.getLogger(__name__)
@@ -47,6 +50,11 @@ _LEFTOVER_PAUSE = 0.5  # the first pause between those tries; it doubles each ti
 _LEFTOVER = ("this run's previous sandbox could not be removed, so nothing was started; "
              "nudge it to try again")
 _PREFIX = "superlite/sessions/"
+_UNREACHABLE_PAUSE = 30.0  # seconds between tries to reach the git host before a start
+_UNREACHABLE_WAIT = 600.0  # seconds of those tries before the run fails
+_PAUSE_GRACE = 10.0  # seconds an agent that asks gets to exit while its background work runs
+_REMINDERS = 2  # times an agent is told what is not proven, before the PR opens as a draft
+_WAKE = "New on the pull request:"  # how prwatch starts the instruction of a wake
 
 
 def _safe_remove(work_dir: str, tid) -> None:
@@ -178,6 +186,9 @@ class Deps:
     closed: threading.Event = field(default_factory=threading.Event)
     attempts: dict = field(default_factory=dict)  # task id -> (task, box) of every live run_task
     signalled: Callable[[], bool] | None = None  # set by serve: has a stop signal arrived?
+    watch_every: float = 60.0  # seconds between looks at the open pull requests
+    last_watch: float | None = None
+    watcher: Any = None  # the thread of the look that is running, or ran last
 
 
 def answer_for(answer: str, edited: list[str]) -> str:
@@ -471,7 +482,7 @@ def stop_arrived(deps: Deps) -> bool:
     return deps.closed.is_set() or bool(deps.signalled and deps.signalled())
 
 
-def _fail(task, deps: Deps, message: str, secrets: list[str] | None = None, box: dict | None = None):
+def _fail(task, deps: Deps, message: str, secrets: list[str] | None = None, box: dict | None = None, **fields):
     if _cancelled(task, deps):
         return _gone(task, deps)
     # Once the worker is stopping the STOPPED record is stop_attempts' to write: a run's own failure
@@ -481,7 +492,7 @@ def _fail(task, deps: Deps, message: str, secrets: list[str] | None = None, box:
         deps.closed.wait(_CLOSE_WAIT)
         return _gone(task, deps)
     text = mask(message, secrets or [])
-    return _end(task, deps, "failed", box, error=text[-2000:])
+    return _end(task, deps, "failed", box, error=text[-2000:], **fields)
 
 
 def _accepted(box: dict) -> bool:
@@ -506,6 +517,8 @@ def _end(task, deps: Deps, status: str, box: dict | None, **fields):
             fields["session"] = getattr(driver, "session", None) or task.session
         elif fields.get("error") != STOPPED:  # a stop is no launch failure: the row's session stays
             fields["session"] = None
+    if "session" in box:  # the build's session: a later process that is not remembered never replaces it
+        fields["session"] = box["session"]
     hours = getattr(deps.settings, "retain_hours", 12)
     # A stopped run and one blocked by a leftover sandbox were promised a nudge: kept even with
     # retention off.
@@ -633,7 +646,8 @@ def _retain(task, deps: Deps, status: str | None, box: dict, gen: int | None = N
         return False
     try:
         until = (datetime.fromtimestamp(deps.clock(), timezone.utc) + timedelta(hours=hours)).isoformat()
-        session = getattr(box.get("driver"), "session", None) if box.get("started") else None
+        last = getattr(box.get("driver"), "session", None) if box.get("started") else None
+        session = box["session"] if "session" in box else last
         n = deps.engine.store.exec(
             "UPDATE tasks SET session=COALESCE(?, session), retain_until=? "
             "WHERE id=? AND status IN ('done','failed') AND COALESCE(reopens,0)=COALESCE(?, COALESCE(reopens,0))",
@@ -646,7 +660,7 @@ def _retain(task, deps: Deps, status: str | None, box: dict, gen: int | None = N
 def _forget_unstarted(task, deps: Deps, status: str | None, box: dict, gen: int | None = None) -> None:
     """An attempt whose agent never ran (exec or launch failure) has no real session: drop the one
     the row holds, so the next attempt does not --resume a session the agent never wrote."""
-    if status not in ("done", "failed") or "driver" not in box or box.get("started"):
+    if status not in ("done", "failed") or "driver" not in box or box.get("started") or "session" in box:
         return
     try:
         deps.engine.store.exec("UPDATE tasks SET session=NULL WHERE id=? AND status IN ('done','failed') "
@@ -867,6 +881,19 @@ def _run_attempt(task, deps: Deps, box: dict):
                                          or _stopped(deps, task.id))
         if not left:
             _finish(task, deps, run_dir, status, keep, box)
+            if status == "failed" and box.get("reopen") and not deps.closed.is_set():
+                _reopen_unproven(task, deps, box["reopen"])
+
+
+def _reopen_unproven(task, deps: Deps, text: str) -> None:
+    """The one automatic reopen of a run that is not proven finished, in a fresh session."""
+    try:
+        # Only while the row is still this attempt's: a person's own nudge wins.
+        if deps.engine.store.exec("UPDATE tasks SET session=NULL WHERE id=? AND status='failed' "
+                                  "AND COALESCE(reopens,0)=?", (task.id, getattr(task, "reopens", 0) or 0)):
+            deps.engine.reopen(task.id, "server", text, auto=True)
+    except Exception:  # noqa: BLE001 - the run stays failed, with its draft PR; a nudge reopens it
+        _log.warning("Unable to reopen run %s", task.id, exc_info=True)
 
 
 def _finish(task, deps: Deps, run_dir: str, status: str | None, keep: bool, box: dict) -> None:
@@ -1274,7 +1301,7 @@ def git_identity(deps: Deps, task, token_dir: str | None = None):
     credential for the repo's host when they have one. A credential's token is written to
     <token_dir>/git-token (file 0400), token_dir being the attempt's dir (a fresh one when not
     given); the caller removes it."""
-    from slcloud import hostapi, sandboxgit
+    from slcloud import sandboxgit
     from slcloud.githosts import GitCreds
     rows = deps.engine.store.query(
         "SELECT m.id, m.handle, COALESCE(m.email, CASE WHEN m.removed=1 THEN m.removed_email END) AS email "
@@ -1774,10 +1801,550 @@ def _owns_pushed_branch(cache, run_dir: str, branch: str, before: str | None, ba
     return bool(base) and tip != base and _is_ancestor(cache.path, base, tip)
 
 
+@dataclass
+class Turns:
+    """What one agent process left: `early` is returned as is by the caller (the run ended), else its turns
+    ended well with `res`."""
+    early: Any = None
+    res: Any = None
+    driver: Any = None
+    error: str = ""  # why a process that is not remembered failed; the run has not ended
+
+
+def _next_process(task, deps: Deps, box: dict, remember: bool) -> None:
+    """Before an attempt's next agent process: keep the last one's usage, and the build's session when the
+    next one is not remembered."""
+    last = box.get("driver")
+    if not remember and "session" not in box:
+        box["session"] = (getattr(last, "session", None) if box.get("started") else None) or task.session
+    if last is None or box.get("usage_saved"):
+        return
+    usage, total = usage_of(last), getattr(last, "process_cost", None)
+    if usage is not None and total is not None:
+        usage["process_cost"] = total
+    with _writing(deps, task, box) as ours:
+        if ours:
+            from slcloud import metrics
+            metrics.save_usage(deps.engine.store, task.id, usage, db=deps.engine.store._db)
+            box["usage_saved"] = True
+
+
+def _agent_turns(task: Task, deps: Deps, box: dict, *, prompt: str, session: str | None,
+                 remember: bool = True) -> Turns:
+    """Run one agent process to its end, in the attempt's sandbox (box["sandbox"], box["secrets"]).
+    `remember=False`: its session is not the run's and is never saved."""
+    eng, st = deps.engine, deps.settings
+    sb, secrets = box["sandbox"], box["secrets"]
+    if _cancelled(task, deps):
+        return Turns(_gone(task, deps))
+    _require(deps, task, box)
+    _next_process(task, deps, box, remember)
+
+    def bad(message: str, hide: list[str] | None = None) -> Turns:
+        """This process failed. The build's ends the run; another one's caller decides."""
+        if remember or stop_arrived(deps):
+            return Turns(_fail(task, deps, message, hide, box=box))
+        return Turns(error=mask(message, secrets))
+    cap = Capture(task.id, eng.add_live_event, secrets, deps.clock)
+    # Every agent job this attempt launches, and a kill that outlives them: a job started after the
+    # kill (a slow launch, a later turn) is killed as it appears, before any stdin write.
+    jobs, jobs_lock, killing = [], threading.Lock(), threading.Event()
+
+    def start_job(command):
+        p = sb.start(command)
+        with jobs_lock:
+            jobs.append(p)
+            if killing.is_set():
+                p.kill()
+        return p
+
+    def kill_all() -> None:
+        with jobs_lock:
+            killing.set()
+            for p in jobs:
+                p.kill()
+        _kill(driver)
+
+    saved_session = None
+
+    def save_session() -> None:
+        # As soon as the driver reports it, so a run whose worker dies can still resume it.
+        nonlocal saved_session
+        got = getattr(driver, "session", None)
+        if not remember or not got or got == saved_session or not box.get("started"):
+            return
+        try:
+            eng.store.exec("UPDATE tasks SET session=? WHERE id=? AND status='running' AND worker IS ? "
+                           "AND COALESCE(reopens,0)=?",
+                           (got, task.id, eng.worker_id, getattr(task, "reopens", 0) or 0))
+            saved_session = got
+        except Exception:  # noqa: BLE001 - saved again at the end of the attempt
+            pass
+
+    delivered = False
+
+    def save_delivered() -> None:
+        # As soon as the agent has the prompt, so a run cut later does not send it twice; a write
+        # that fails here is made again with the attempt's own status change.
+        nonlocal delivered
+        if delivered or not remember or not _accepted(box):
+            return
+        try:
+            eng.store.exec("UPDATE tasks SET undelivered=0, unprompted=0 "
+                           "WHERE id=? AND status='running' AND worker IS ? AND COALESCE(reopens,0)=?",
+                           (task.id, eng.worker_id, getattr(task, "reopens", 0) or 0))
+            delivered = True
+        except Exception:  # noqa: BLE001 - saved again at the end of the attempt
+            pass
+
+    driver = get_driver(task.agent, start_job, session, slug=names.slug(task.name),
+                        workdir=sb.workdir)
+    box["driver"] = driver
+    box["usage_saved"] = False
+    box["kill"] = kill_all
+    if session:
+        driver.resume_cost = _resume_cost(deps, task)
+    driver.orchestrator = (getattr(task, "orchestrator", None) if remember else None) or "ai"
+    if hasattr(driver, "background_after"):
+        driver.background_after = _num(getattr(st, "nudge_background_seconds", 30))
+    # The limits and cancellation hold from launch: start() writes the prompt (it can block on a full
+    # pipe) and may wait for a handshake, and agent jobs have no timeout of their own.
+    dog = _Watchdog(st, kill_all)
+    dog._start = box.setdefault("began", dog._start)  # the run cap is the attempt's, over every process
+    stop, cancel, watching = threading.Event(), threading.Event(), threading.Event()
+
+    def watch_cancel() -> None:
+        # Its own thread for the whole attempt: a nudge write blocked on a full pipe holds the
+        # pump, so the pump's own cancel check alone could miss a cancel.
+        while not watching.wait(deps.poll):
+            if _cancelled(task, deps):
+                cancel.set()
+                kill_all()
+                return
+
+    threading.Thread(target=watch_cancel, daemon=True).start()
+    try:
+        driver.start(prompt)
+    except BaseException:
+        watching.set()
+        dog.stop()
+        kill_all()  # a failed handshake must not leave the sandbox running
+        if cancel.is_set() or _cancelled(task, deps):
+            return Turns(_gone(task, deps))
+        if dog.why:
+            return bad(dog.why)
+        if not remember:
+            return bad("the agent could not be started")
+        raise
+    if driver.handshake:
+        box["started"] = True
+        save_session()
+    pump = threading.Thread(target=_pump_nudges, args=(task, deps, driver, stop, secrets, cancel),
+                            daemon=True)
+    pump.start()
+
+    def say(text: str) -> None:
+        eng.add_live_event(task.id, "notice", {"text": redact(mask(text, secrets))})
+
+    # Claude starts new turns for its own background work: the run is not over while that runs.
+    wait = BackgroundWait(driver, kill_all, say, remind_s=_num(getattr(st, "background_remind_minutes", 15)) * 60,
+                          limit_s=_num(getattr(st, "background_max_hours", 2)) * 3600) if driver.lingers else None
+    ticking = threading.Event()
+
+    def tend() -> None:
+        while not ticking.wait(min(1.0, max(0.05, deps.poll))):
+            try:
+                wait.tick()
+                if wait.waiting:
+                    dog.seen()  # waiting is not idle
+            except Exception:  # noqa: BLE001 - the next tick tries again
+                _log.warning("background wait of %s failed", task.id, exc_info=True)
+
+    if wait is not None:
+        threading.Thread(target=tend, daemon=True).start()
+    end, asked = None, False
+    try:  # the limits hold through teardown too: agent jobs have no timeout of their own
+        try:
+            for line in driver.lines():
+                box["started"] = True  # the agent ran: its session is real
+                save_delivered()
+                dog.seen()
+                events = list(driver.events(line))
+                save_session()
+                turn_over = False
+                for ev in events:
+                    if _turn_end(ev) == "done":
+                        box["accepted"] = turn_over = True
+                    end = _turn_end(ev) or end
+                    if _turn_end(ev) is None:
+                        cap.feed(ev)
+                        _announce(task, deps, ev, secrets)
+                if wait is not None:
+                    wait.line()
+                if end and driver.lingers and driver.in_turn:
+                    end = None  # a later turn started: the last result is not the outcome
+                if cancel.is_set() or end == "error" or (end and not driver.lingers):
+                    break
+                if turn_over and end and wait is not None:
+                    if remember and driver.running_background() and _asks(driver):
+                        asked = True  # a plan or question pauses at once: nothing is waited for
+                        _stop_background(driver)
+                        break
+                    wait.turn_ended()  # closes the agent's input once nothing of its own runs
+        finally:
+            stop.set()
+            pump.join(5)
+            if _cancelled(task, deps):
+                cancel.set()
+                _kill(driver)
+            else:
+                cap.flush()
+                driver.stop()
+        proc = getattr(driver, "proc", None)
+        late = threading.Timer(_PAUSE_GRACE, kill_all) if asked else None
+        if late is not None:
+            ticking.set()
+            late.start()
+        try:
+            r = proc.wait() if proc is not None else None
+        finally:
+            if late is not None:
+                late.cancel()
+    finally:
+        ticking.set()
+        watching.set()
+        dog.stop()
+    if not remember:
+        driver.process_cost = None  # no later attempt resumes this process
+    sb.clear()  # the turn's container is gone; the preview is stopped
+    if cancel.is_set() or _cancelled(task, deps):
+        return Turns(_gone(task, deps))
+    if dog.why and end is None:  # a hang after the result only cost the teardown: the result stands
+        return bad(dog.why)
+    if r is not None and r.timed_out:
+        return bad("timed out")
+    res = driver.result()
+    # Died between turns, not by our own kill, with background work cut off: the last result was
+    # an interim one.
+    died = bool(end == "done" and not asked and driver.unfinished and r is not None and r.code != 0
+                and not killing.is_set())
+    if end is None or died:
+        interim = driver.lingers and res.ok  # an earlier turn's answer, not why the agent died
+        return bad(_exit_reason(r, None if interim else res.text), secrets)
+    if dog.why and driver.unfinished:
+        eng.add_live_event(task.id, "notice", {"text": f"background work was stopped: {dog.why}"})
+    if end == "error" or not res.ok:
+        return bad(res.text or _exit_reason(r), secrets)
+    return Turns(None, res, driver)
+
+
+def _asks(driver) -> bool:
+    """The last turn ended on a plan or a question."""
+    res = driver.result()
+    return bool(res.plan or PLAN_MARK in (res.text or "")
+                or driver.orchestrator == "human" and is_question(res.text or ""))
+
+
+def _stop_background(driver) -> None:
+    for task_id, _ in driver.running_background():
+        try:
+            driver.stop_task(task_id)
+        except (OSError, ValueError):  # the pipe to the agent is gone
+            return
+
+
+def _paused(task, deps: Deps, box: dict, turns: Turns, cache, sb, name: str, who: dict, final: str):
+    """The run as it waits on the plan or question its turns ended with, else None."""
+    eng, secrets, res, driver = deps.engine, box["secrets"], turns.res, turns.driver
+    if res.plan or PLAN_MARK in (res.text or ""):
+        eng.add_live_event(task.id, "result", {"text": final})
+        _gate(task, deps, cache, sb, "superlite/sessions/" + names.slug(name), who, box)
+        return _pause(task, deps, box, session=driver.session or res.session,
+                      plan=mask(res.plan or res.text, secrets), waiting_on="plan")
+    if driver.orchestrator == "human" and is_question(res.text or ""):
+        lines = (res.text or "").strip().splitlines()
+        ask = mask("\n".join(lines[:-1]).strip(), secrets)  # text minus the marker line
+        eng.add_live_event(task.id, "question", {"run": task.name, "text": ask})
+        eng.add_live_event(task.id, "result", {"text": final})
+        return _pause(task, deps, box, session=driver.session or res.session, waiting_on="question")
+    return None
+
+
+def _baseline(task, deps: Deps, run_dir: str, box: dict):
+    """Refuse to start a run that could not be pushed. None to go on, else the run as this leaves it."""
+    if os.path.isdir(run_dir):
+        box["keep"] = True  # an earlier attempt's checkout stays for the nudge
+    try:
+        _check_repo(deps, task)
+    except Rejected as e:
+        return _fail(task, deps, str(e), box=box)
+    http = getattr(deps, "githost_http", None) or hostapi.urllib_http
+    end, told = time.monotonic() + _UNREACHABLE_WAIT, False
+    while True:
+        problems = baseline.for_run(deps.engine.store, deps.vault, task,
+                                    adversary=getattr(deps.settings, "adversary", True), http=http)
+        blocking = [p for p in problems if p.blocks]
+        if not blocking:
+            box.pop("keep", None)
+            return None
+        if any(p.code != "unreachable" for p in blocking) or time.monotonic() >= end:
+            break
+        if not told:
+            told = True
+            deps.engine.add_live_event(task.id, "notice", {
+                "text": "the git host could not be reached; trying again"})
+        wake = time.monotonic() + _UNREACHABLE_PAUSE
+        while (rest := wake - time.monotonic()) > 0:
+            if deps.closed.wait(min(rest, deps.poll)) or _cancelled(task, deps) or _superseded(task, deps):
+                return _gone(task, deps)
+    text = baseline.text(problems)
+    deps.engine.add_live_event(task.id, "notice", {"text": text})
+    return _fail(task, deps, text, box=box)
+
+
+def _start_proof(task, deps: Deps, box: dict) -> None:
+    """Only records newer than the run's first build start count."""
+    with _writing(deps, task, box) as ours:
+        if ours:
+            deps.engine.store._db.execute("UPDATE tasks SET proof_since=COALESCE(proof_since, ?) WHERE id=?",
+                                          (datetime.now(timezone.utc).isoformat(), task.id))
+
+
+def _run_git(run_dir: str, *args: str, check: bool = True) -> str:
+    p = repocache.run(["git", "-C", run_dir, *args], capture_output=True, text=True, timeout=60)
+    if check and p.returncode != 0:
+        raise RuntimeError(f"git {args[0]} failed: {p.stderr.strip()[:300]}")
+    return p.stdout.strip() if p.returncode == 0 else ""
+
+
+def _head_and_base(cache, run_dir: str, task, name: str) -> tuple[str, str]:
+    """(the commit the hand back would take, the commit the run started from)."""
+    head = (_run_git(run_dir, "rev-parse", "--verify", "-q", f"refs/heads/{_PREFIX}{names.slug(name)}^{{commit}}",
+                     check=False) or _run_git(run_dir, "rev-parse", "--verify", "HEAD^{commit}"))
+    base = files._git(cache, ["rev-parse", "--verify", "-q", files.artifact_base_ref(task.id)],
+                      check=False).stdout.strip()
+    return head, base or _run_git(run_dir, "merge-base", cache.tip(task.base) or task.base, head)
+
+
+def _nothing_to_hand_off(task, deps: Deps, box: dict, run_dir: str, head: str, base: str, final: str,
+                         review: Callable[[dict], Any] | None = None):
+    """The run as done when it changed nothing, or nothing since its pull request; else None.
+    `review` runs the adversary pass, for a pull request that never had one."""
+    if head == base or _is_ancestor(run_dir, head, base):
+        box["changed"] = 0
+        result, note = {"changed": 0}, "changed nothing, so there is no pull request"
+    else:
+        rows = deps.engine.store.query("SELECT url, head, draft, synced_at FROM pull_requests WHERE task=?",
+                                       (task.id,))
+        # A draft is not proven finished: it is judged again.
+        if not rows or rows[0]["head"] != head or rows[0]["draft"]:
+            return None
+        result = {**(task.result if isinstance(task.result, dict) else {}), "pr_url": rows[0]["url"]}
+        note = "nothing new since the pull request"
+    deps.engine.add_live_event(task.id, "notice", {"text": note})
+    deps.engine.add_live_event(task.id, "result", {"text": final})
+    if review is not None and "pr_url" in result and rows[0]["synced_at"] is None and result.get("branch"):
+        return review(result)
+    return _end(task, deps, "done", box, result=result)
+
+
+def _gaps(task, deps: Deps, run_dir: str, base: str, head: str) -> list[str]:
+    changed = _run_git(run_dir, "diff", "--name-only", "--no-renames", "--no-ext-diff", "-z", base, head)
+    row = deps.engine.store.query("SELECT proof_since FROM tasks WHERE id=?", (task.id,))[0]
+    since = datetime.fromisoformat(row["proof_since"]).timestamp() if row["proof_since"] else 0.0
+    return proof.missing(run_dir, [n for n in changed.split("\0") if n], since, reviews=task.agent == "claude")
+
+
+def _proof_hint(agent: str) -> str:
+    """The rules, told before the agent has to be reminded of them."""
+    review = " and a final review (a `superlite:final-reviewer` subagent)" if agent == "claude" else ""
+    return ("\n\nThis run counts as finished only when superlite has recorded a green test run "
+            "(`superlite-cli run_tests --affected --base <the commit you started from>`) after your last code change"
+            f"{review}. The server pushes the branch and opens the pull request.")
+
+
+def _finish_pr(task, deps: Deps, box: dict, out, hb, host: str | None, gaps: list[str], result: dict,
+               secrets: list[str], review: Callable[[dict], Any] | None = None):
+    """With require_pr: failed without an open, proven pull request, else done after its `review`."""
+    pr = getattr(out, "pr", None)
+    if getattr(out, "failed", None) or pr is None:
+        why = getattr(out, "failed", None) or "no pull request was opened; nudge this run to try again"
+        return _fail(task, deps, why, secrets, box=box, result=result)
+    with _writing(deps, task, box) as ours:
+        if not ours:
+            raise Superseded(f"run {task.id} moved on")
+        deps.engine.store._db.execute(
+            "INSERT INTO pull_requests(task, host, number, url, state, draft, head, opened) "
+            "VALUES(?,?,?,?,'open',?,?,?) ON CONFLICT(task) DO UPDATE SET host=excluded.host, "
+            "number=excluded.number, url=excluded.url, state='open', draft=excluded.draft, head=excluded.head",
+            (task.id, host, pr.number, pr.url, int(bool(gaps)), hb.sha, datetime.now(timezone.utc).isoformat()))
+    if not gaps:
+        return review(result) if review is not None else _end(task, deps, "done", box, result=result)
+    if not deps.engine.store.query("SELECT auto_reopens FROM tasks WHERE id=?", (task.id,))[0]["auto_reopens"]:
+        box["reopen"], box["keep"] = proof.reopen_text(gaps), True
+    draft = "draft " if out.draft else ""
+    return _fail(task, deps, f"not proven finished: {'; '.join(gaps)}; {draft}PR {pr.url} is open", secrets,
+                 box=box, result=result)
+
+
+# The checkout's origin is the local cache: adversary finds the repo through its branch's remote.
+_PR_REMOTE = ('{ git remote set-url pr "$1" 2>/dev/null || git remote add pr "$1"; } && '
+              'git config "branch.$2.remote" pr && git config "branch.$2.merge" "refs/heads/$2" && '
+              'git config "branch.$2.pushRemote" pr && git checkout -q "$2" && mkdir -p .git/info && '
+              # a rebuilt checkout: what adversary keeps there is never committed
+              '{ grep -qxF .superlite/ .git/info/exclude 2>/dev/null || echo .superlite/ >>.git/info/exclude; }')
+# Take what others pushed to the PR branch; a checkout that diverged from it is left as it is.
+_PR_CATCH_UP = ('git fetch -q "$1" "refs/heads/$2" && git update-ref "refs/remotes/pr/$2" FETCH_HEAD && '
+                '{ git merge -q --ff-only FETCH_HEAD || true; }')
+# Commits made off the branch (a detached HEAD) still go to it.
+_ON_BRANCH = ('if git merge-base --is-ancestor "refs/heads/$1" HEAD; then git update-ref "refs/heads/$1" HEAD; fi')
+
+
+def _pr_closed(task, deps: Deps, cred, number: int) -> str:
+    """"merged" or "closed" once the pull request is; "" while open or when the host cannot say."""
+    http = getattr(deps, "githost_http", None) or hostapi.urllib_http
+    try:
+        state = pullrequest.read_pr(cred, task.repo, number, time.time(), http)["state"]
+    except Exception:  # noqa: BLE001 - unknown: the pass finds out
+        return ""
+    return "" if state == "open" else state
+
+
+def _push_leftovers(task, deps: Deps, box: dict, cache, sb, run_dir: str, branch: str,
+                    push_env: dict | None) -> tuple[str, bool]:
+    """Push what the checkout holds beyond the PR branch with the member's credential, never forced.
+    (The branch's newest commit on origin, False when commits of the checkout are not on it.)"""
+    sb.sh(["sh", "-c", _ON_BRANCH, "sh", branch])
+    ref = f"refs/runs/{task.id}"
+    guarded = _PushGuard(cache, lambda: _require(deps, task, box),
+                         lambda r, b: _record_push(deps, cache, task.id, r, b))
+    with cache.lock():
+        _require(deps, task, box)
+        cache.fetch()
+        tip = cache.tip(branch)
+        try:
+            sha = cache.fetch_from(run_dir, branch, into=ref)
+            if not tip:
+                return "", False
+            if _is_ancestor(cache.path, sha, tip):
+                return tip, True
+            if push_env and _is_ancestor(cache.path, tip, sha) and guarded.push(ref, branch, tip, env=push_env):
+                return sha, True
+            return tip, False
+        finally:
+            cache.drop_ref(ref)
+
+
+def _adversary(task, deps: Deps, box: dict, run_dir: str, cache, sb, cred, tokdir: str, result: dict,
+               commit: Callable[[], None], why: str = ""):
+    """Run adversary on the run's open pull request: done once its checklist proves the pass, else failed
+    with the pull request kept."""
+    eng, secrets = deps.engine, box["secrets"]
+    pr = eng.store.query("SELECT url, number, checklist FROM pull_requests WHERE task=?", (task.id,))[0]
+    url, branch, attempt = pr["url"], result["branch"], box.get("attempt")
+    if not (eng.save_result(task.id, result, attempt=attempt)  # first: a crash keeps the PR link
+            and eng.set_phase(task.id, "complete", attempt=attempt)):
+        if _cancelled(task, deps):
+            return _gone(task, deps)
+        raise Superseded(f"run {task.id} moved on")
+
+    def failed(reason: str):
+        box["keep"] = True
+        return _fail(task, deps, f"adversary did not finish: {reason}. The pull request stays open", secrets,
+                     box=box, result=result)
+
+    def over(state: str):
+        with _writing(deps, task, box) as ours:
+            if ours:
+                eng.store._db.execute("UPDATE pull_requests SET state=? WHERE task=?", (state, task.id))
+        eng.add_live_event(task.id, "notice", {"text": f"The pull request was {state}; nothing more to check."})
+        return _end(task, deps, "done", box, result=result)
+
+    try:
+        if cred is None:
+            return failed("there is no credential for the repo's host; connect it in Settings \u2192 Git hosts")
+        state = _pr_closed(task, deps, cred, pr["number"])
+        if state:
+            return over(state)
+        from slcloud import sandboxgit
+        push_url = hostapi.push_url(task.repo)
+        push_env = sandboxgit.git_env(cred, cred.name or cred.login, cred.email or "",
+                                      os.path.join(tokdir, "git-token"), push_url)
+        sb.sh(["sh", "-c", _PR_REMOTE, "sh", push_url, branch])
+        with cache.lock():
+            cache.fetch()
+        try:
+            sb.sh(["sh", "-c", _PR_CATCH_UP, "sh", cache.path, branch])
+        except RuntimeError:
+            eng.add_live_event(task.id, "notice", {"text": "could not read the pull request branch"})
+        if pr["checklist"]:
+            adversary.restore(run_dir, url, pr["checklist"])
+        plans = (filestore.get(eng.store, task.id) or {}).get("plans") or []
+        started, again = time.time(), ""
+        for last in (False, True):
+            turns = _agent_turns(task, deps, box, session=None, remember=False,
+                                 prompt=adversary.prompt(task, url, plans, again=again, why=why))
+            if turns.early is not None:
+                return turns.early
+            if _cancelled(task, deps):
+                return _gone(task, deps)
+            commit()
+            tip, pushed = _push_leftovers(task, deps, box, cache, sb, run_dir, branch, push_env)
+            if tip:
+                result = {**result, "sha": tip}
+                _keep_final(task, deps, cache, gitops.HandBack(branch, tip, True, None, result.get("fetch")), box)
+            verdict = adversary.read(run_dir, url, tip)
+            if turns.error:
+                reason = turns.error
+            elif not pushed:
+                reason = "its commits could not be pushed to the pull request branch"
+            elif not verdict.ok:
+                reason = verdict.why
+            elif verdict.synced_at <= started:
+                reason = "the checklist was not read from the pull request in this pass"
+            else:
+                break
+            state = _pr_closed(task, deps, cred, pr["number"])
+            if state:
+                return over(state)
+            if last:
+                return failed(reason)
+            again = mask(reason, secrets)
+            eng.add_live_event(task.id, "notice", {"text": f"adversary did not finish: {again}; trying once more"})
+        with _writing(deps, task, box) as ours:
+            if not ours:
+                raise Superseded(f"run {task.id} moved on")
+            db = eng.store._db
+            row = db.execute("SELECT seen_checks FROM pull_requests WHERE task=?", (task.id,)).fetchone()
+            seen = json.loads(row["seen_checks"] or "[]")
+            seen += [c for c in (f"{tip}:{n}" for n in verdict.failed_checks) if c not in seen]
+            db.execute("UPDATE pull_requests SET checklist=?, synced_at=?, seen_checks=?, head=?, checked=? "
+                       "WHERE task=?", (verdict.text, verdict.synced_at, json.dumps(seen), tip,
+                                        datetime.now(timezone.utc).isoformat(), task.id))
+            db.execute("UPDATE tasks SET needs_you=? WHERE id=?", (verdict.needs_you, task.id))
+        return _end(task, deps, "done", box, result=result)
+    except Superseded:
+        raise
+    except Exception as exc:  # noqa: BLE001 - the PR and the work stay
+        return failed(f"{type(exc).__name__}: {exc}")
+
+
 def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: list[str], tokdir: str):
     eng, st = deps.engine, deps.settings
     box = box if box is not None else {}
+    require_pr = getattr(st, "require_pr", False)
+    review_on = require_pr and getattr(st, "adversary", True)
+    # A finished build (a wake, or a crash during the pass) goes straight to adversary.
+    complete = bool(require_pr and task.phase == "complete" and isinstance(task.result, dict)
+                    and task.result.get("branch")
+                    and eng.store.query("SELECT 1 FROM pull_requests WHERE task=?", (task.id,)))
     try:
+        if complete and not review_on:
+            return _end(task, deps, "done", box, result=task.result)
+        if require_pr:
+            blocked = _baseline(task, deps, run_dir, box)  # before anything is cloned or spent
+            if blocked is not None:
+                return blocked
         try:
             who = starter_env(deps, task)  # before anything is cloned or started
         except Rejected as e:
@@ -1816,7 +2383,7 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
         # A reopened run's kept checkout is reused even when its session was dropped (a launch
         # failure): _session_alive then starts a fresh session there instead of re-cloning.
         half = os.path.exists(_cloning_path(deps, task.id))  # cut short: neither kept nor resumed
-        if (not half and task.answer and (task.session or getattr(task, "reopens", 0) > 0)
+        if (not half and (complete or task.answer and (task.session or getattr(task, "reopens", 0) > 0))
                 and os.path.isdir(os.path.join(run_dir, ".git"))):  # a kept checkout
             locks = _git_locks(run_dir)
             with _writing(deps, task, box) as ours:  # a newer attempt's git may hold the same paths
@@ -1828,15 +2395,20 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
         state = {"name": task.name}
         kept = not half and getattr(task, "reopens", 0) > 0 and os.path.isdir(os.path.join(run_dir, ".git"))
         resuming = not half and bool((task.session or kept) and task.answer) and os.path.isdir(run_dir)
+        if complete:
+            resuming = not half and os.path.isdir(os.path.join(run_dir, ".git"))
         pushed_gate = bool(_published(cache, task.id)) if resuming else False
         if resuming and getattr(task, "reopens", 0) > 0 and isinstance(task.result, dict):
             pushed_gate = pushed_gate or bool(task.result.get("pushed"))  # its own branch is its own
-        rebuild = getattr(task, "reopens", 0) > 0 and not resuming  # a reopened run whose checkout is gone
+        # a reopened or finished run whose checkout is gone
+        rebuild = (complete or getattr(task, "reopens", 0) > 0) and not resuming
         # A first clone that never finished has nothing to rebuild: it is a first start still.
         if (rebuild and half and not task.session and task.result is None
                 and not (os.path.isdir(cache.path) and files._has(cache, files.final_ref(task.id)))):
             rebuild = False
-        if resuming:
+        if resuming and complete:
+            prompt, session = "", None  # the pass builds no prompt, and its gate row keeps the plans
+        elif resuming:
             prompt, session, plans = task.answer, task.session, []
             with cache.lock():
                 _require(deps, task, box)
@@ -1882,6 +2454,8 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
                         eng.store._db.execute("UPDATE tasks SET unprompted=1 WHERE id=?", (task.id,))
         else:
             prompt, session = task.prompt + _PREVIEW_HINT, None
+            if require_pr:
+                prompt += _proof_hint(task.agent)
             plans: list[str] = []
             added = (task.answer or "").replace(CONTINUE, "").strip()  # a crash note says nothing here
             if half and added and not rebuild:  # the first clone was cut short: keep the added text
@@ -1907,7 +2481,7 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
                                    or pushed_gate)
                     plans = list((lost or {}).get("plans") or [])
                     sha, src = rebuild_mod.start_point(cache, task)
-                if lost is not None or _has_run_refs(cache, task.id):
+                if not complete and (lost is not None or _has_run_refs(cache, task.id)):
                     files.drop_refs(cache, task.id)
                     with _writing(deps, task, box) as ours:
                         if ours:
@@ -1956,174 +2530,55 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
             if rebuild:
                 brief = reopen.brief(task, eng.events(task.id), task.answer or "", plans)
                 prompt = f"{_PREVIEW_HINT.lstrip()}\n\n{brief}"
+                if require_pr:
+                    prompt = f"{_proof_hint(task.agent).lstrip()}\n\n{prompt}"
 
         # None = unknown: a resumed attempt with no record never adopts the branch
         before: str | None = _load_branch_before(deps, task.id)
-        if _cancelled(task, deps):
-            return _gone(task, deps)
-        cap = Capture(task.id, eng.add_live_event, secrets, deps.clock)
-        # Every agent job this attempt launches, and a kill that outlives them: a job started after the
-        # kill (a slow launch, a later turn) is killed as it appears, before any stdin write.
-        jobs, jobs_lock, killing = [], threading.Lock(), threading.Event()
+        def commit() -> None:
+            _require(deps, task, box)
+            sb.sh(["sh", "-c", _COMMIT], {**who, "SL_MSG": f"superlite: {state['name']}"})
 
-        def start_job(command):
-            p = sb.start(command)
-            with jobs_lock:
-                jobs.append(p)
-                if killing.is_set():
-                    p.kill()
-            return p
+        box["secrets"] = secrets
 
-        def kill_all() -> None:
-            with jobs_lock:
-                killing.set()
-                for p in jobs:
-                    p.kill()
-            _kill(driver)
+        def review(result: dict, why: str = ""):
+            return _adversary(task, deps, box, run_dir, cache, sb, cred, tokdir, result, commit, why)
 
-        saved_session = None
-
-        def save_session() -> None:
-            # As soon as the driver reports it, so a run whose worker dies can still resume it.
-            nonlocal saved_session
-            got = getattr(driver, "session", None)
-            if not got or got == saved_session or not box.get("started"):
-                return
-            try:
-                eng.store.exec("UPDATE tasks SET session=? WHERE id=? AND status='running' AND worker IS ? "
-                               "AND COALESCE(reopens,0)=?",
-                               (got, task.id, eng.worker_id, getattr(task, "reopens", 0) or 0))
-                saved_session = got
-            except Exception:  # noqa: BLE001 - saved again at the end of the attempt
-                pass
-
-        delivered = False
-
-        def save_delivered() -> None:
-            # As soon as the agent has the prompt, so a run cut later does not send it twice; a write
-            # that fails here is made again with the attempt's own status change.
-            nonlocal delivered
-            if delivered or not _accepted(box):
-                return
-            try:
-                eng.store.exec("UPDATE tasks SET undelivered=0, unprompted=0 "
-                               "WHERE id=? AND status='running' AND worker IS ? AND COALESCE(reopens,0)=?",
-                               (task.id, eng.worker_id, getattr(task, "reopens", 0) or 0))
-                delivered = True
-            except Exception:  # noqa: BLE001 - saved again at the end of the attempt
-                pass
-
-        driver = get_driver(task.agent, start_job, session, slug=names.slug(task.name),
-                            workdir=sb.workdir)
-        box["driver"] = driver
-        box["kill"] = kill_all
-        if session:
-            driver.resume_cost = _resume_cost(deps, task)
-        driver.orchestrator = getattr(task, "orchestrator", None) or "ai"
-        if hasattr(driver, "background_after"):
-            driver.background_after = _num(getattr(st, "nudge_background_seconds", 30))
-        # The limits and cancellation hold from launch: start() writes the prompt (it can block on a full
-        # pipe) and may wait for a handshake, and agent jobs have no timeout of their own.
-        dog = _Watchdog(st, kill_all)
-        stop, cancel, watching = threading.Event(), threading.Event(), threading.Event()
-
-        def watch_cancel() -> None:
-            # Its own thread for the whole attempt: a nudge write blocked on a full pipe holds the
-            # pump, so the pump's own cancel check alone could miss a cancel.
-            while not watching.wait(deps.poll):
-                if _cancelled(task, deps):
-                    cancel.set()
-                    kill_all()
-                    return
-
-        threading.Thread(target=watch_cancel, daemon=True).start()
-        try:
-            driver.start(prompt)
-        except BaseException:
-            watching.set()
-            dog.stop()
-            kill_all()  # a failed handshake must not leave the sandbox running
-            if cancel.is_set() or _cancelled(task, deps):
+        if complete:
+            answer = (task.answer or "").replace(CONTINUE, "").strip()
+            return review(dict(task.result), answer if _WAKE in answer else "")
+        if require_pr:
+            _start_proof(task, deps, box)
+        turns = _agent_turns(task, deps, box, prompt=prompt, session=session)
+        gaps: list[str] = []
+        reminders = 0
+        while True:
+            if turns.early is not None:
+                return turns.early
+            res, driver = turns.res, turns.driver
+            final = mask(res.text or res.plan or "", secrets)
+            paused = _paused(task, deps, box, turns, cache, sb, state["name"], who, final)
+            if paused is not None:
+                return paused
+            if _cancelled(task, deps):
                 return _gone(task, deps)
-            if dog.why:
-                return _fail(task, deps, dog.why, box=box)
-            raise
-        if driver.handshake:
-            box["started"] = True
-            save_session()
-        pump = threading.Thread(target=_pump_nudges, args=(task, deps, driver, stop, secrets, cancel),
-                                daemon=True)
-        pump.start()
-        end = None
-        try:  # the limits hold through teardown too: agent jobs have no timeout of their own
-            try:
-                for line in driver.lines():
-                    box["started"] = True  # the agent ran: its session is real
-                    save_delivered()
-                    dog.seen()
-                    events = list(driver.events(line))
-                    save_session()
-                    for ev in events:
-                        if _turn_end(ev) == "done":
-                            box["accepted"] = True
-                        end = _turn_end(ev) or end
-                        if _turn_end(ev) is None:
-                            cap.feed(ev)
-                            _announce(task, deps, ev, secrets)
-                    if end and driver.lingers and driver.in_turn:
-                        end = None  # a later turn started: the last result is not the outcome
-                    if cancel.is_set() or end == "error" or (end and not driver.lingers):
-                        break
-                    if end and not driver.stopped:
-                        # claude exits once its background work is over; read until then. Its input is
-                        # closed on another thread: a nudge write blocked on a full pipe holds it up.
-                        driver.stopped = True
-                        threading.Thread(target=driver.stop, daemon=True).start()
-            finally:
-                stop.set()
-                pump.join(5)
-                if _cancelled(task, deps):
-                    cancel.set()
-                    _kill(driver)
-                else:
-                    cap.flush()
-                    driver.stop()
-            proc = getattr(driver, "proc", None)
-            r = proc.wait() if proc is not None else None
-        finally:
-            watching.set()
-            dog.stop()
-        sb.clear()  # the turn's container is gone; the preview is stopped
-        if cancel.is_set() or _cancelled(task, deps):
-            return _gone(task, deps)
-        if dog.why and end is None:  # a hang after the result only cost the teardown: the result stands
-            return _fail(task, deps, dog.why, box=box)
-        if r is not None and r.timed_out:
-            return _fail(task, deps, "timed out", box=box)
-        res = driver.result()
-        # Died between turns, not by our own kill, with background work cut off: the last result was
-        # an interim one.
-        died = bool(end == "done" and driver.unfinished and r is not None and r.code != 0
-                    and not killing.is_set())
-        if end is None or died:
-            interim = driver.lingers and res.ok  # an earlier turn's answer, not why the agent died
-            return _fail(task, deps, _exit_reason(r, None if interim else res.text), secrets, box=box)
-        if dog.why and driver.unfinished:
-            eng.add_live_event(task.id, "notice", {"text": f"background work was stopped: {dog.why}"})
-        if end == "error" or not res.ok:
-            return _fail(task, deps, res.text or _exit_reason(r), secrets, box=box)
-        final = mask(res.text or res.plan or "", secrets)
-        if res.plan or PLAN_MARK in (res.text or ""):
-            eng.add_live_event(task.id, "result", {"text": final})
-            _gate(task, deps, cache, sb, "superlite/sessions/" + names.slug(state["name"]), who, box)
-            return _pause(task, deps, box, session=driver.session or res.session,
-                          plan=mask(res.plan or res.text, secrets), waiting_on="plan")
-        if driver.orchestrator == "human" and is_question(res.text or ""):
-            lines = (res.text or "").strip().splitlines()
-            ask = mask("\n".join(lines[:-1]).strip(), secrets)  # text minus the marker line
-            eng.add_live_event(task.id, "question", {"run": task.name, "text": ask})
-            eng.add_live_event(task.id, "result", {"text": final})
-            return _pause(task, deps, box, session=driver.session or res.session, waiting_on="question")
+            if not require_pr:
+                break
+            commit()
+            head, base = _head_and_base(cache, run_dir, task, state["name"])
+            ended = _nothing_to_hand_off(task, deps, box, run_dir, head, base, final,
+                                         review if review_on else None)
+            if ended is not None:
+                return ended
+            gaps = _gaps(task, deps, run_dir, base, head)
+            if not gaps or reminders == _REMINDERS:
+                break
+            reminders += 1
+            eng.add_live_event(task.id, "notice", {"text": mask("not finished yet: " + "; ".join(gaps), secrets)})
+            again, told = driver.session or res.session, proof.reminder(gaps)
+            if not _session_alive(deps, task, run_dir, again):
+                again, told = None, f"{task.prompt}\n\n{told}"
+            turns = _agent_turns(task, deps, box, prompt=told, session=again)
 
         def rename(old: str, new: str) -> str:
             with _writing(deps, task, box) as ours:
@@ -2136,10 +2591,6 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
             eng.add_live_event(task.id, "rename", {"from": old, "to": new, "why": "branch taken on origin"})
             return new
 
-        def commit() -> None:
-            _require(deps, task, box)
-            sb.sh(["sh", "-c", _COMMIT], {**who, "SL_MSG": f"superlite: {state['name']}"})
-
         def log(msg: str) -> None:
             eng.add_live_event(task.id, "notice", {"text": msg})
 
@@ -2149,7 +2600,6 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
         push_env = None
         if cred is not None:
             from slcloud import sandboxgit
-            from slcloud import hostapi
             # the HTTPS push URL: an SSH repo's cache origin would push with the worker's SSH key
             push_env = sandboxgit.git_env(
                 cred, cred.name or cred.login, cred.email or "",
@@ -2207,11 +2657,15 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
         _keep_final(task, deps, cache, hb, box)
         if not _current(deps, task, box):  # right before the pull request
             return abandon()
-        for kind, data in _hand_off(task, deps, cred, host, hb, notes, secrets, member_failed):
+        out = _hand_off(task, deps, cred, host, hb, notes, secrets, member_failed, gaps)
+        for kind, data in out:
             eng.add_live_event(task.id, kind, data)
             if kind == "pr" and data.get("url"):
                 result["pr_url"] = data["url"]
         try:
+            if require_pr:
+                return _finish_pr(task, deps, box, out, hb, host, gaps, result, secrets,
+                                  review if review_on else None)
             return _end(task, deps, "done", box, result=result)
         except Superseded:
             return abandon()
@@ -2223,24 +2677,29 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
 
 
 def _hand_off(task, deps: Deps, cred, host, hb, notes: list[str], secrets: list[str],
-              member_failed: list[str] | None = None):
-    """The PR (or the fallback notice) for a finished run; never fails the run."""
+              member_failed: list[str] | None = None, gaps: list[str] = ()):
+    """The PR (or the fallback notice) for a finished run, as a pullrequest.HandOff; never raises."""
+    def masked(d: dict) -> dict:
+        return {k: mask(v, secrets) if isinstance(v, str) else v for k, v in d.items()}
+
     try:
-        from slcloud import hostapi, pullrequest
-        http = getattr(deps, "githost_http", hostapi.urllib_http)
+        http = getattr(deps, "githost_http", None) or hostapi.urllib_http
         starter = deps.engine.store.query(
             "SELECT COALESCE(started_by, owner) AS m FROM tasks WHERE id=?", (task.id,))
         handle = _handle(deps, starter[0]["m"]) if starter else ""
+        extra = {"gaps": [mask(g, secrets) for g in gaps]} if gaps else {}
         if member_failed:  # member push refused; hb.pushed says whether the worker retry landed
             out = pullrequest.hand_off(cred, host, handle, task.repo, hb.branch, task.base, False,
-                                       member_failed[-1], http, worker_pushed=hb.pushed)
+                                       member_failed[-1], http, worker_pushed=hb.pushed, **extra)
         else:
             out = pullrequest.hand_off(cred, host, handle, task.repo, hb.branch, task.base, hb.pushed,
-                                       notes[-1] if notes and not hb.pushed else "", http)
-        return [(k, {key: mask(v, secrets) if isinstance(v, str) else v for key, v in d.items()})
-                for k, d in out]
-    except Exception as exc:  # noqa: BLE001 - a PR problem must not fail a handed-back run
-        return [("notice", {"text": mask(f"pull request skipped: {type(exc).__name__}", secrets)})]
+                                       notes[-1] if notes and not hb.pushed else "", http, **extra)
+        failed = getattr(out, "failed", None)
+        return pullrequest.HandOff([(k, masked(d)) for k, d in out], mask(failed, secrets) if failed else None,
+                                   getattr(out, "pr", None), getattr(out, "draft", False))
+    except Exception as exc:  # noqa: BLE001 - reported, never raised
+        text = mask(f"pull request skipped: {type(exc).__name__}", secrets)
+        return pullrequest.HandOff([("notice", {"text": text})], f"{text}; nudge this run to try again")
 
 
 def _cleanup(deps: Deps) -> None:
@@ -2337,10 +2796,35 @@ def _sweep_sandboxes(deps: Deps) -> None:
         _log.warning("Unable to clear stale sandbox rows", exc_info=True)
 
 
+def _watch_prs(deps: Deps) -> None:
+    """Look at the open pull requests in a thread of its own, one look at a time: a slow git host never
+    holds up the housekeeping or a run."""
+    st = deps.settings
+    if not (getattr(st, "require_pr", False) and getattr(st, "adversary", True)) or deps.closed.is_set():
+        return
+    if deps.watcher is not None and deps.watcher.is_alive():
+        return
+    now = deps.clock()
+    if deps.last_watch is not None and now - deps.last_watch < deps.watch_every:
+        return
+    deps.last_watch = now
+
+    def look() -> None:
+        try:
+            http = getattr(deps, "githost_http", None) or hostapi.urllib_http
+            prwatch.sweep(deps.engine, deps.vault, http, now)
+        except Exception:  # noqa: BLE001 - tried again on the next look
+            _log.warning("Unable to check the open pull requests", exc_info=True)
+
+    deps.watcher = threading.Thread(target=look, daemon=True)
+    deps.watcher.start()
+
+
 def upkeep(deps: Deps) -> None:
     """The worker's housekeeping, each step on its own timer."""
     if not deps.started:
         _start(deps)
+    _watch_prs(deps)
     _sweep_sandboxes(deps)
     _purge(deps)
     now = deps.clock()

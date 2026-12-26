@@ -52,6 +52,7 @@ const ok = (key: string): unknown => {
   if (key === "GET /web/api/repos") return [{ url: "https://github.com/a/b", name: "a/b", default_branch: "main", live_runs: 0, last_run: null, read: true, push: true, error: null }];
   if (key === "PUT /web/api/me/email") return me;
   if (key === "POST /web/api/runs") return { ref: "chris/new" };
+  if (key === "POST /web/api/runs/check") return { base: "main", problems: [] };
   if (key.startsWith("POST /web/api/runs/") && key.endsWith("/give")) return { ref: "pat/csv_export" };
   if (key === "GET /web/api/runs/chris%2Fcsv_export") return run;
   if (key === "GET /web/api/runs/chris%2Fcsv_export/plan") return { plans: [] };
@@ -118,7 +119,7 @@ describe("round 6: stuck buttons recover after a network rejection", () => {
     wrap(<NewRun />);
     await waitFor(() => expect((screen.getByLabelText(/base branch/i) as HTMLInputElement).value).toBe("main"));
     fireEvent.change(screen.getByLabelText(/prompt/i), { target: { value: "Go" } });
-    fireEvent.click(screen.getByRole("button", { name: "Start run" }));
+    await clickWhenIdle("Start run");
     expect(await screen.findByText(NET)).toBeTruthy();
     await clickWhenIdle("Start run");
     await waitFor(() => expect(push).toHaveBeenCalledWith("/runs/chris%2Fnew"));

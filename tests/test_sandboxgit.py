@@ -186,3 +186,11 @@ def test_no_push_url_no_repo_vars(tmp_path):
     assert not {"GH_REPO", "BKT_WORKSPACE", "BKT_REPO"} & set(env)
     pairs = {env[f"GIT_CONFIG_KEY_{i}"] for i in range(int(env["GIT_CONFIG_COUNT"]))}
     assert "remote.origin.pushurl" not in pairs
+
+
+def test_bitbucket_env(tmp_path):
+    bb = RunCred("bitbucket", TOKEN, "octo", "Octo Cat", "x-bitbucket-api-token-auth", "ada@x.io")
+    p = sandboxgit.write_token_file(str(tmp_path), TOKEN)
+    env = sandboxgit.git_env(bb, "Octo Cat", "ada@x.io", p)
+    assert env["BITBUCKET_TOKEN"] == TOKEN and env["BITBUCKET_EMAIL"] == "ada@x.io"
+    assert "BITBUCKET_TOKEN" not in sandboxgit.git_env(cred(), "Octo Cat", "ada@x.io", p)

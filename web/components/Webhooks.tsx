@@ -14,7 +14,7 @@ import { VStack } from "@astryxdesign/core/VStack";
 import { wsApi } from "@/lib/apiWorkspace";
 import type { Webhook, WebhookEvent } from "@/lib/types";
 
-const EVENTS: WebhookEvent[] = ["started", "waiting", "done", "failed"];
+const EVENTS: WebhookEvent[] = ["started", "waiting", "complete", "done", "failed"];
 
 export function Webhooks() {
   const [hooks, setHooks] = useState<Webhook[]>([]);

@@ -10,6 +10,7 @@ import anyio
 from fastapi import APIRouter, Body, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from .engine import phase_of
 from .errors import BadTransition, Conflict, NotFound
 
 
@@ -178,13 +179,17 @@ def _workspace_lines(store, who, after: int, alive, sleep, keepalive_s: float = 
     last, quiet, handles = after, clock(), {}
     while alive():
         rows = store.query(
-            "SELECT e.id, e.data, t.id AS tid, t.name, t.owner, t.started_by, t.status, t.waiting_on, t.updated FROM events e JOIN tasks t ON t.id=e.task "
+            "SELECT e.id, e.data, t.id AS tid, t.name, t.owner, t.started_by, t.status, t.waiting_on, t.updated, "
+            "t.phase, t.needs_you FROM events e JOIN tasks t ON t.id=e.task "
             "WHERE e.kind='status' AND t.workspace=? AND e.id>? ORDER BY e.id", (who.workspace, last))
         for r in rows:
             try:
-                to = (json.loads(r["data"] or "{}") or {}).get("to")
+                event = json.loads(r["data"] or "{}") or {}
             except ValueError:
-                to = None
+                event = {}
+            to = event.get("to")
+            # the event's own phase, else the row's while the row is still in that status
+            phase = event.get("phase") or (r["phase"] if r["status"] == to else None)
             last = r["id"]
             on = None
             if r["status"] == "waiting":  # detail needs view, like runviews.visible_runs
@@ -196,7 +201,8 @@ def _workspace_lines(store, who, after: int, alive, sleep, keepalive_s: float = 
             owner = _handle(store, r["owner"], handles)
             data = {"run": r["name"], "ref": f"{owner}/{r['name']}", "owner_handle": owner,
                     "started_by": _handle(store, r["started_by"] or r["owner"], handles), "to": to,
-                    "status": to, "waiting_on": on, "updated": r["updated"]}
+                    "status": to, "phase": phase_of({"status": to, "phase": phase}), "needs_you": r["needs_you"] or 0,
+                    "waiting_on": on, "updated": r["updated"]}
             yield f"id: {r['id']}\nevent: status\ndata: {json.dumps(data, separators=(',', ':'))}\n\n"
         if rows:
             quiet = clock()
