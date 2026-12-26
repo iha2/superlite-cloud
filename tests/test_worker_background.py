@@ -259,6 +259,145 @@ def test_what_counts_as_unfinished_background_work(events, unfinished):
     assert track(*events).unfinished is unfinished
 
 
+@pytest.mark.parametrize("depth", [{}, {"spawn_depth": 2}])
+@pytest.mark.parametrize("answered_first", [False, True])
+def test_a_subagents_task_resumed_by_the_main_session_is_reported_there(depth, answered_first):
+    nested = {"type": "assistant", "parent_tool_use_id": "toolu_0", "message": {"content": [
+        {"type": "tool_use", "id": "toolu_1", "name": "Agent", "input": {}}]}}
+    top = {"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "toolu_2", "name": "SendMessage", "input": {}}]}}
+    told = [{"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_2"}]}}]
+    again = task("task_started", tool_use_id="toolu_2", is_backgrounded=True, **depth)
+    events = [TURN, nested, {**START, **depth}, ENDED, top, *(told if answered_first else []), again, RESULT, ENDED]
+    assert track(*events).unfinished is True
+
+
+@pytest.mark.parametrize("tool", [{"tool_use_id": "toolu_2"}, {}])
+def test_a_subagents_task_it_resumes_itself_stays_its_own(tool):
+    calls = [{"type": "assistant", "parent_tool_use_id": "toolu_0", "message": {"content": [
+        {"type": "tool_use", "id": i, "name": "Agent", "input": {}}]}} for i in ("toolu_1", "toolu_2")]
+    again = task("task_started", is_backgrounded=True, **tool)
+    assert track(TURN, *calls, START, ENDED, again, ENDED, RESULT).unfinished is False
+
+
+def test_a_resumed_task_in_the_background_list_has_its_new_owner():
+    nested = {"type": "assistant", "parent_tool_use_id": "toolu_0", "message": {"content": [
+        {"type": "tool_use", "id": "toolu_1", "name": "Agent", "input": {}}]}}
+    listed = {"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_id": "a1"}]}
+    empty = {**listed, "tasks": []}
+    again = task("task_started", tool_use_id="toolu_2", is_backgrounded=True)
+    d = track(TURN, nested, START, listed, empty)
+    assert d.running_background() == [] and not d.unfinished  # the subagent's own
+    for e in (again, listed):
+        d.observe(json.dumps(e))
+    assert [t for t, _ in d.running_background()] == ["a1"]
+    for e in (RESULT, empty):  # only the list says it ended
+        d.observe(json.dumps(e))
+    assert d.running_background() == [] and d.unfinished  # the main session is still owed its turn
+
+
+def test_a_late_answer_about_an_ended_call_does_not_hold_its_resumed_task():
+    use = {"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {}}]}}
+    d = track(TURN, use, FRONT)
+    d._asked["r1"] = "toolu_1"
+    for e in (ENDED, task("task_started", tool_use_id="toolu_2", is_backgrounded=True),
+              {"type": "control_response", "response": {"request_id": "r1", "subtype": "success",
+                                                        "response": {"backgrounded": True}}}):
+        d.observe(json.dumps(e))
+    assert d.events(json.dumps(RESULT)) == [{"kind": "status", "status": "done"}]
+
+
+USE = {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {}}]}}
+USE_2 = {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_2", "name": "Bash", "input": {}}]}}
+AGAIN = task("task_started", tool_use_id="toolu_2", is_backgrounded=False)
+
+
+def answer(rid, moved):
+    return {"type": "control_response", "response": {"request_id": rid, "subtype": "success",
+                                                     "response": {"backgrounded": moved}}}
+
+
+def moving(*events):
+    """A driver that asked claude to move toolu_1 (r1) and toolu_2 (r2), fed `events` after the first start."""
+    d = track(TURN, USE, FRONT)
+    d._asked.update(r1="toolu_1", r2="toolu_2")
+    for e in events:
+        d.observe(json.dumps(e))
+    return d
+
+
+def test_a_late_refusal_about_an_ended_call_frees_the_resumed_task():
+    d = moving(MOVED, ENDED, USE_2, AGAIN, answer("r1", False))
+    assert d.events(json.dumps(RESULT)) == [{"kind": "status", "status": "done"}]
+
+
+def test_a_late_refusal_about_an_ended_call_keeps_the_resumed_tasks_own_hold():
+    d = moving(ENDED, USE_2, AGAIN, answer("r2", True), answer("r1", False))
+    assert d.events(json.dumps(RESULT)) == []  # toolu_2 was moved and still runs
+
+
+def test_a_late_refusal_about_an_ended_call_keeps_the_turn_the_resumed_task_is_owed():
+    d = moving(ENDED, USE_2, AGAIN, answer("r2", True), ENDED, answer("r1", False))
+    assert d.events(json.dumps(RESULT)) == []  # claude still owes the turn that reports toolu_2
+
+
+@pytest.mark.parametrize("nested", [True, False])
+def test_a_second_start_of_a_running_task_keeps_its_owner(nested):
+    sub = {"type": "assistant", "parent_tool_use_id": "toolu_0", "message": {"content": [
+        {"type": "tool_use", "id": "toolu_1" if nested else "toolu_2", "name": "Agent", "input": {}}]}}
+    top = USE_2 if nested else USE
+    again = task("task_started", tool_use_id="toolu_2", is_backgrounded=True)
+    assert track(TURN, sub, top, START, again, RESULT, ENDED).unfinished is not nested
+
+
+def test_a_refusal_frees_the_call_it_names_after_a_second_start():
+    d = moving(MOVED, USE_2, AGAIN, ENDED, answer("r1", False))
+    assert d.events(json.dumps(RESULT)) == [{"kind": "status", "status": "done"}]
+
+
+def test_a_refusal_keeps_the_turn_an_earlier_call_of_the_task_is_owed():
+    d = moving(answer("r1", True), ENDED, USE_2, AGAIN, MOVED, ENDED, answer("r2", False))
+    assert d.events(json.dumps(RESULT)) == []  # claude still owes the turn that reports toolu_1
+
+
+@pytest.mark.parametrize("tool", [{"tool_use_id": "toolu_2"}, {}, {"tool_use_id": ["x"]}])
+def test_a_second_start_of_a_call_still_running_keeps_its_hold(tool):
+    d = moving(task("task_started", is_backgrounded=True, **tool), answer("r1", True))
+    assert d.events(json.dumps(RESULT)) == []
+
+
+def test_a_limit_while_a_moved_call_runs_fails(env):
+    env.deps.settings.run_idle_minutes = 0.03  # 1.8 s
+    env.deps.settings.nudge_background_seconds = 0.01
+    up = env.tmp / "up"
+    set_claude(env, FIRST +
+               "say({'type': 'assistant', 'session_id': 's_1', 'message': {'content': [{'type': 'tool_use',"
+               " 'id': 'toolu_1', 'name': 'Bash', 'input': {'command': 'make'}}]}})\n"
+               "task('task_started', tool_use_id='toolu_1', is_backgrounded=False)\n"
+               f"open({str(up)!r}, 'w').close()\n"
+               "while True:\n"
+               "    m = json.loads(sys.stdin.readline())\n"
+               "    if m['type'] == 'control_request':\n"
+               "        break\n"
+               "say({'type': 'control_response', 'response': {'subtype': 'success',"
+               " 'request_id': m['request_id'], 'response': {'backgrounded': True}}})\n" + WAIT + "time.sleep(30)\n")
+    t = submit(env, "Fix the login redirect")
+
+    def nudge():
+        end = time.monotonic() + 20
+        while time.monotonic() < end and not up.exists():
+            time.sleep(0.02)
+        env.eng.add_nudge(t.id, env.chris, "use v2")
+
+    adder = threading.Thread(target=nudge)
+    adder.start()
+    r = worker.run_task(t, env.deps)
+    adder.join()
+    assert r.status == "failed" and r.error == "no output for 0.03 min"
+    assert any(k == "notice" and "moved a" in str(v) for k, v in texts(env, t.id))
+
+
 def test_nested_subagents_leave_nothing_unfinished():
     lines = (Path(__file__).parent / "fixtures" / "claude_stream_nested.jsonl").read_text().splitlines()
     assert track(*lines).unfinished is False

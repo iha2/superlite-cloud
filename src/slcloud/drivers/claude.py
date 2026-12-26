@@ -11,7 +11,7 @@ from collections.abc import Callable
 
 from slcloud.adapters import CLAUDE_ISOLATION
 from slcloud.drivers.agents import AgentTracker
-from slcloud.drivers.base import Driver, _count, _json
+from slcloud.drivers.base import STYLE_NOTE, Driver, _count, _json
 
 _TARGETS = ("file_path", "path", "command", "pattern", "url", "query")
 NO_WORKTREE_TOOLS = ("EnterWorktree", "ExitWorktree")
@@ -31,7 +31,7 @@ def headless_note(slug: str | None, workdir: str = "/work", orchestrator: str = 
                + ("a human can answer questions between turns. " if orchestrator == "human"
                   else "nobody can answer questions mid-run. "))
     note = _ai_note(slug, workdir, opening)
-    return note + " " + HUMAN_NOTE if orchestrator == "human" else note
+    return " ".join([note, *([HUMAN_NOTE] if orchestrator == "human" else []), STYLE_NOTE])
 
 
 def _ai_note(slug: str | None, workdir: str, opening: str) -> str:
@@ -88,8 +88,10 @@ class ClaudeDriver(Driver):
         self._asked: dict[str, str] = {}  # background request id -> tool_use id
         self._moved: dict[str, tuple[str, float]] = {}  # background request id -> (tool name, started)
         self._refused: set[str] = set()  # tool_use ids whose background request claude refused
-        self._held: set[str] = set()  # task ids a nudge moved to the background, still running
-        self._owed: set[str] = set()  # moved tasks that ended; claude still owes the turn reporting it
+        self._held: set[str] = set()  # calls (tool_use ids) a nudge moved to the background, still running
+        self._past_calls: set[str] = set()  # tool_use ids whose task was resumed since: a late answer never holds it
+        self._owed: set[str] = set()  # moved calls that ended; claude still owes the turn reporting it
+        self._started: set[str] = set()  # task ids seen to start
         self._done: set[str] = set()  # task ids that ended
         self._turn_owed: set[str] = set()  # what was owed when the current turn started
         self._in_turn = False
@@ -98,6 +100,7 @@ class ClaudeDriver(Driver):
         # stays here even if that turn used its result: the stream does not tell, and claude may still
         # start a turn for it.
         self._unreported: set[str] = set()
+        self._own_tools: set[str] = set()  # tool_use ids of the main session's calls, answered ones too
         self._nested_tools: set[str] = set()  # tool_use ids of subagents' own calls
         self._nested: set[str] = set()  # their task ids: they report to the subagent, in no turn of ours
         self._reporting: set[str] = set()  # what was unreported when the current turn started
@@ -219,9 +222,8 @@ class ClaudeDriver(Driver):
                         for r, _ in lines[i:]:
                             tool_id = self._asked.pop(r, None)
                             self._moved.pop(r, None)
-                            task = self._task_of.get(tool_id)
-                            self._held.discard(task)  # a hold claude's update added meanwhile
-                            self._owed.discard(task)
+                            self._held.discard(tool_id)  # a hold claude's update added meanwhile
+                            self._owed.discard(tool_id)
                     raise
 
     def _track(self, e: dict) -> None:
@@ -247,6 +249,7 @@ class ClaudeDriver(Driver):
                 for b in blocks:
                     if isinstance(b, dict) and b.get("type") == "tool_use" and isinstance(b.get("id"), str):
                         self._tools[b["id"]] = (str(b.get("name") or "tool"), self._clock())
+                        self._own_tools.add(b["id"])
             elif kind == "assistant":
                 self._nested_tools.update(b["id"] for b in blocks if isinstance(b, dict)
                                           and b.get("type") == "tool_use" and isinstance(b.get("id"), str))
@@ -260,9 +263,18 @@ class ClaudeDriver(Driver):
                             self._drop_tool(b.get("tool_use_id"))
             elif kind == "system" and sub == "task_started":
                 tid, tool = e.get("task_id"), e.get("tool_use_id")
-                self._done.discard(tid)  # a resumed task keeps its id
-                if isinstance(tid, str) and (tool in self._nested_tools or _count(e.get("spawn_depth")) > 1):
+                tool = tool if isinstance(tool, str) else None
+                new = tid in self._done or tid not in self._started  # not a second start of a running task
+                if tid in self._done:  # a resumed task keeps its id, but not the call that started it before
+                    self._done.discard(tid)
+                    self._past_calls.update(t for t, x in self._task_of.items() if x == tid and t != tool)
+                    self._past_calls.discard(tool)
+                if new and tool is not None:  # else nothing says that its owner changed
+                    self._nested.discard(tid)
+                if new and isinstance(tid, str) and tool not in self._own_tools \
+                        and (tool in self._nested_tools or _count(e.get("spawn_depth")) > 1):
                     self._nested.add(tid)
+                self._started.add(tid)
                 # Claude sets the flag for shells and subagents; a monitor or workflow has none.
                 if isinstance(tid, str) and e.get("is_backgrounded") is not False:
                     self._background.add(tid)
@@ -279,7 +291,7 @@ class ClaudeDriver(Driver):
                     tool = self._tasks.pop(tid, None)
                     if tool is not None and tool in self._asked.values() and tool not in self._refused \
                             and tid not in self._done:
-                        self._held.add(tid)  # claude may say so before its control_response
+                        self._held.add(tool)  # claude may say so before its control_response
                 if patch.get("status") in ("completed", "failed", "killed", "stopped"):
                     self._ended(tid)
             elif kind == "system" and sub == "background_tasks_changed":
@@ -294,13 +306,13 @@ class ClaudeDriver(Driver):
                     # Refused or failed: drop a hold an earlier task_updated added for this request,
                     # and never add one from a later update.
                     self._refused.add(tool_id)
-                    self._held.discard(self._task_of.get(tool_id))
-                    self._owed.discard(self._task_of.get(tool_id))
+                    self._held.discard(tool_id)
+                    self._owed.discard(tool_id)
                 elif tool_id:
                     task = self._task_of.get(tool_id)
-                    if task and task not in self._done:
+                    if task and task not in self._done and tool_id not in self._past_calls:
                         self._tasks.pop(task, None)
-                        self._held.add(task)
+                        self._held.add(tool_id)
                     name, started = self._moved.get(resp.get("request_id"), ("tool", self._clock()))
                     notice = f"a nudge moved a {_took(self._clock() - started)} {name} call to the background"
             elif kind == "result":
@@ -343,9 +355,9 @@ class ClaudeDriver(Driver):
             if task_id not in self._nested:
                 self._unreported.add(task_id)
                 self._reporting.discard(task_id)  # it ran again: the current turn reports its first end
-        if task_id in self._held:
-            self._held.discard(task_id)
-            self._owed.add(task_id)
+        ended = {t for t in self._held if self._task_of.get(t) == task_id}
+        self._held -= ended
+        self._owed |= ended
 
     def _drop_tool(self, tool_id) -> None:
         self._tools.pop(tool_id, None)

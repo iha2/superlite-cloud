@@ -223,6 +223,13 @@ def test_t_prefixed_name_resolves_by_name(env):
         runs.get_run(st, who["chris"], "t_nothing")
 
 
+def test_doing_is_a_one_line_preview_of_a_long_reply():
+    doing = runs._doing("text", {"text": "First line\n\nsecond " + "x" * 50000})
+    assert doing.startswith("First line second xxx") and doing.endswith("\u2026") and len(doing) == runs.DOING_MAX
+    assert runs._doing("text", {"text": "short"}) == "short"
+    assert runs._doing("text", {"text": " \n "}) is None
+
+
 def test_doing_agent():
     assert runs._doing("agent", {"type": "implementer", "task": "T7 · panel"}) == "implementer: T7 · panel"
     assert runs._doing("agent", {}) is None

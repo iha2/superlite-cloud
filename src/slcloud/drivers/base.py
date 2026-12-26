@@ -11,6 +11,15 @@ from slcloud.adapters import AgentResult, _result
 if TYPE_CHECKING:
     from slcloud.sandbox import Proc
 
+# Every run gets this. The agent reads the override itself: not every agent loads the repo's files on its own.
+STYLE_NOTE = (
+    "Answering style for this run: be laconic. Answer in one to three sentences, the answer first; no headers, recaps "
+    "or next steps for a simple question; details only when asked for or when leaving them out would mislead. Always "
+    "say what failed, what was skipped and what needs a decision. This covers replies only: plans, specs, code, tests "
+    "and docs stay complete, and a closing line you were told to use stays exact. Before your first reply, check the "
+    "repository for AGENTS.md, CLAUDE.md, .claude/CLAUDE.md, GEMINI.md and .cursor/rules: an answering style set "
+    "explicitly there, or in the run's request, replaces this one.")
+
 
 def _json(line: str) -> dict | None:
     try:

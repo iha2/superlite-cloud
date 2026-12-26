@@ -270,7 +270,7 @@ e.g. phase_of({"status": "running", "phase": "complete"}) -> "complete"
 **Notes:** read `.superlite/specs/tasks.md`, section T14, first: it is binding.
 
 ### T15 docs · Complexity 2 · Est. context 32k
-**Owns:** docs-site/src/content/docs/run/lifecycle.mdx, docs-site/src/content/docs/run/sandbox-and-keys.mdx, docs-site/src/content/docs/run/live-events.mdx
+**Owns:** docs-site/src/content/docs/run/lifecycle.mdx, docs-site/src/content/docs/run/sandbox-and-keys.mdx, docs-site/src/content/docs/run/live-events.mdx, docs-site/src/content/docs/server/configuration.mdx, docs-site/src/content/docs/reference/rest.md, docs-site/src/content/docs/reference/mcp.md, docs-site/src/content/docs/use/asking.mdx, docs-site/src/content/docs/start/quickstart.mdx, docs-site/src/content/docs/start/introduction.mdx
 **Components:** 1
 **LOC owned:** 120
 **Tests:** fast

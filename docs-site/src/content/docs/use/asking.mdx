@@ -33,7 +33,8 @@ You do not call the server yourself. You tell your agent what you want, and it c
 
 - `repo` and `prompt` are required. A missing one is `400 missing field: <f>`.
 - `agent` is `claude`, `codex`, `gemini` or `cursor`. The default is `claude`.
-- `base` is the git ref the run starts from. The default is `HEAD`. An empty ref, one that starts with `-`, or one with spaces fails the run with `invalid base`.
+- `base` is the branch the run starts from. The default, `HEAD`, means the repo's starting branch, else its default branch.
+- A run that could not be pushed is refused with what is wrong and how to fix it. See [before a run starts](/superlite-cloud/run/lifecycle/#before-a-run-starts).
 - The owner is always you. An `owner` in the body is ignored.
 
 The worker claims the oldest queued run. The agent then plans and ends its turn with the line `Reply approve to start`. The server spots that line, saves the plan, and moves the run to `waiting`. Nothing is built until you answer. The full path of a run is in [the life of a run](/superlite-cloud/run/lifecycle/).
@@ -60,13 +61,14 @@ You approve in one of three ways: the `respond` tool with `approve`, the line `/
    server     the run is queued again; the worker resumes it
    ```
 
-4. **You fetch.** When the run is `done`, ask for `fetch_command`. It returns the git command that fetches the run branch. For a run that is not done it returns `task is not done`.
+4. **You fetch.** When the run is `done`, its pull request is open. To get the branch, ask for `fetch_command`. It returns the git command that fetches the run branch. It also works for a failed run whose work was handed back. Otherwise it returns `task is not done`.
 
 </Steps>
 
 ## Good to know
 
 - A prompt that begins with `-` is passed after `--`, so it cannot act as an option.
+- Agents answer briefly by default. To change that for a repo, set an answering style in its `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` or `.cursor/rules`, or ask for one in the prompt.
 - `cancel_task` stops a run you own. `get_task` and `list_tasks` read its state.
 - Other tools: `list_runs`, `give_run`, `status` and `team_lessons`. They are listed on [the MCP page](/superlite-cloud/reference/mcp/).
 

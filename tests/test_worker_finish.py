@@ -8,6 +8,7 @@ import time
 import pytest
 
 from slcloud import worker
+from slcloud.drivers.base import STYLE_NOTE
 from slcloud.errors import Rejected
 from test_githost_e2e import PR_URL, TOKEN, FakeGitHub, e2e  # noqa: F401 - fixture and fake host
 from test_worker import env, submit, texts  # noqa: F401 - fixtures and helpers of the worker tests
@@ -76,7 +77,7 @@ class Host(FakeGitHub):
 @pytest.fixture
 def run(e2e):  # noqa: F811
     st = e2e.deps.settings
-    st.require_pr, st.adversary, st.retain_hours = True, True, 12
+    st.require_pr, st.adversary, st.retain_hours = True, False, 12
     e2e.http = e2e.deps.githost_http = Host()
     e2e.creds.save(e2e.chris, "github", TOKEN, "ada@x.io")
     claude = e2e.tmp / "bin" / "claude"
@@ -122,6 +123,13 @@ def test_proven_run_is_done_with_its_pr(run):
     pr = row(run, t.id, "pull_requests", "task")
     assert (pr["number"], pr["draft"], pr["state"], pr["head"]) == (7, 0, "open", r.result["sha"])
     assert "final review" in calls(run)[0]["prompt"] and len(calls(run)) == 1
+
+
+def test_the_first_prompt_carries_the_preview_and_proof_rules(run):
+    go(run)
+    call = calls(run)[0]
+    assert call["prompt"].endswith(worker._opening_hint("claude") + worker._proof_hint("claude"))
+    assert STYLE_NOTE in call["argv"][call["argv"].index("--append-system-prompt") + 1]
 
 
 def test_blocked_start_never_runs_the_agent(run):

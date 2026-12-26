@@ -60,11 +60,12 @@ def test_long_message_arrives_whole():
     assert len(ev) == 1 and len(ev[0][2]["text"]) == 3000
 
 
-def test_truncate():
+def test_a_long_reply_is_never_cut():
     c, ev, _ = make()
-    c.feed({"kind": "text", "text": "x" * 5000})
+    text = "x" * 50000 + " the end"
+    c.feed({"kind": "text", "text": text})
     c.flush()
-    assert len(ev[0][2]["text"]) == 4000
+    assert [e[2]["text"] for e in ev] == [text]
 
 
 def test_thinking_event_is_masked_capped_and_separate():
@@ -177,12 +178,12 @@ def test_flush_preserves_pending_blocks_and_masks_crossing_secret():
         ("text", "key ***"), ("thinking", "*** Plan A"), ("text", "I")]
 
 
-def test_pending_blocks_are_capped_individually():
+def test_only_thinking_is_capped_among_pending_blocks():
     c, ev, _ = make()
     c.feed({"kind": "text", "text": "x" * 4000 + " A"})
-    c.feed({"kind": "thinking", "text": "I"})
+    c.feed({"kind": "thinking", "text": "y" * 4000 + " I"})
     c.feed({"kind": "text", "text": "Next step"})
-    assert [e[2]["text"] for e in ev] == ["x" * 4000, "I", "Next step"]
+    assert [e[2]["text"] for e in ev] == ["x" * 4000 + " A", "y" * 4000, "Next step"]
 
 
 def test_empty_block_in_crossing_secret_is_not_emitted():
