@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import time
 from contextlib import nullcontext
 from datetime import datetime, timezone
@@ -38,7 +39,7 @@ def plan_kind(path: str) -> str:
         return "review"
     if name.endswith(".feature.md"):
         return "feature"
-    if name.endswith(".proto.md"):
+    if name.endswith((".proto.md", ".notes.md", ".report.md")):
         return "other"
     return "machine"
 
@@ -200,12 +201,9 @@ def view_run(store: Store, who: Principal, ref: str, settings=None) -> dict:
     return out
 
 
-def _plans_of(cache, task: Task, sha: str) -> list[str]:
+def _plans_of(cache, task: Task, sha: str, pushed: list[str] | None = None) -> list[str]:
     """Plan documents the commit adds on top of the run's base."""
-    base = files.artifact_merge_base(cache, task.id, task.base, sha)
-    if not base:
-        return []
-    return [n for n in files.changed(cache, base, sha) if n.startswith("docs/plans/") and n.endswith(".md")]
+    return files.own_plans(cache, task.id, task.base, sha, pushed=pushed)
 
 
 def _mentioned(name: str, text: str) -> bool:
@@ -231,6 +229,13 @@ def _base_plans(cache, task: Task, sha: str) -> tuple[str, list[str]]:
     return base, dated[:BASE_PLANS_MAX]
 
 
+def _may_have_forgotten(store: Store, task_id: str, sha: str, pushed: list[str]) -> bool:
+    """Can the commit a run first finished with be lost? Only a reopened run's, whose log of pushes names no
+    other commit than `sha`: it finished before that log, or never pushed. (task.reopens counts crashes too.)"""
+    return not set(pushed) - {sha} and bool(
+        store.query("SELECT 1 FROM events WHERE task=? AND kind='reopened' LIMIT 1", (task_id,)))
+
+
 def plan_docs(store: Store, data_dir: str, who: Principal, ref: str) -> list[dict]:
     """Plan files at the edits-else-gate commit (else the handed-back one): secrets masked, each capped at 256 KB."""
     task: Task = runs.get_run(store, who, ref, need="view")
@@ -254,9 +259,16 @@ def plan_docs(store: Store, data_dir: str, who: Principal, ref: str) -> list[dic
                 raise NotFound("not found")
             if plans is None:
                 try:
-                    plans = _plans_of(cache, task, sha)
-                except (RuntimeError, OSError):
+                    plans = _plans_of(cache, task, sha, files.pushed_commits(data_dir, task.id))
+                except (RuntimeError, OSError, subprocess.TimeoutExpired):
                     plans = []
+            elif plans:
+                try:  # a row can have been recorded with the plans of a merged base
+                    pushed = files.pushed_commits(data_dir, task.id)
+                    plans = files.own_plans(cache, task.id, task.base, sha, plans, pushed=pushed,
+                                            forgotten=_may_have_forgotten(store, task.id, row["sha"], pushed))
+                except (RuntimeError, OSError, subprocess.TimeoutExpired):
+                    pass
             if not plans and on_plan:
                 try:
                     sha, plans = _base_plans(cache, task, sha)  # read them at the base they came from

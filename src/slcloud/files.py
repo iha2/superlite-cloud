@@ -1,10 +1,14 @@
 """Read and write run files in the bare repo cache. Never touches a work tree."""
+import functools
+import logging
 import os
 import subprocess
 import tempfile
 
 from slcloud import repocache
 from slcloud.errors import NotFound
+
+_log = logging.getLogger("slcloud")
 
 _IDENT = {"GIT_AUTHOR_NAME": "superlite", "GIT_AUTHOR_EMAIL": "superlite@localhost",
           "GIT_COMMITTER_NAME": "superlite", "GIT_COMMITTER_EMAIL": "superlite@localhost"}
@@ -50,6 +54,156 @@ def artifact_merge_base(cache, task_id: str, base: str, sha: str) -> str:
     return pinned if has_pin else ""
 
 
+def _picked_ref(task_id: str, sha: str, branch: str) -> str:
+    """A commit that a recorded gate or final commit's own work is compared with, on `branch` (base, or
+    default: the repo's default branch); dropped with the artifacts."""
+    return f"refs/artifacts/{task_id}/picked/{sha}/{branch}"
+
+
+def is_plan(path: str) -> bool:
+    return path.startswith("docs/plans/") and path.endswith(".md")
+
+
+def pushed_path(data_dir: str, task_id: str) -> str:
+    """Where the worker lists the commits it was about to push for a run, a line each: sha, branch."""
+    return os.path.join(data_dir, "gitstate", task_id, "pushed")
+
+
+def pushed_commits(data_dir: str, task_id: str) -> list[str]:
+    try:
+        with open(pushed_path(data_dir, task_id)) as f:
+            return [line.split()[0] for line in f if line.strip()]
+    except OSError:
+        return []
+
+
+def own_plans(cache, task_id: str, base: str, sha: str, recorded: list[str] | None = None,
+              record: bool = False, fresh: bool = False, pushed: list[str] | None = None,
+              forgotten: bool = False) -> list[str]:
+    """The plan documents `sha` holds as the run's own work, without those it merged in from its base or
+    from the default branch. Given `recorded`, that list without the ones merged in, or all of it
+    if none would be left and earlier commits of the run may be `forgotten`.
+
+    A commit is compared with the newest commit of those branches it picked up by merging or rebasing.
+    What an earlier gate or final commit in its history added counts too: the base holds that work once
+    the run's pull request is merged. `record`, for a gate or hand back, keeps the commits found for
+    `sha`, for when the branches have moved on. Without a `fresh` fetch of them it does so only when they
+    already hold `sha`, as they may be behind what the agent merged. `pushed` (see pushed_commits) names
+    more commits of the run, from before anything was kept.
+
+    Limits, where history cannot tell the run's commits from the base's: a commit that
+    reached the base before any gate or hand back recorded it (pushed there by the agent, or its pull
+    request merged and the base merged back) counts as the base's; and a commit recorded with nothing
+    kept (before `record` existed, or with origin down) that the base's first-parent line holds is
+    compared at the clone-time pin, which lists too much rather than too little.
+
+    A run from before clone-time pins is compared from the newest base commit that it and all its known
+    commits hold."""
+    start = artifact_merge_base(cache, task_id, base, sha)
+    try:
+        if not _has(cache, artifact_base_ref(task_id)):
+            found = _start_without_pin(cache, task_id, base, sha, pushed or [])
+            if not found and recorded is not None:
+                return recorded
+            start = found or start
+        if not start:
+            return [] if recorded is None else recorded
+        own = _own_since(cache, task_id, base, sha, start, record, fresh, pushed or [])
+    except (RuntimeError, subprocess.TimeoutExpired):
+        # Never lose a gate, a final commit or a plan request to this: all plans since the clone.
+        _log.warning("cannot tell task %s's own plans from its base's", task_id, exc_info=True)
+        if recorded is not None:
+            return recorded
+        return [p for p in changed(cache, start, sha) if is_plan(p)] if start else []
+    if recorded is None:
+        return sorted(own)
+    left = [p for p in recorded if p in own]
+    return left or (recorded if forgotten else [])
+
+
+def _start_without_pin(cache, task_id: str, base: str, sha: str, pushed: list[str]) -> str:
+    """Where a run that pinned no base started, as far as history tells: the newest commit on the base's
+    first-parent line (the default branch's, if the base is gone) in the history of `sha` and of every
+    known commit of the run. "" when that line holds one of them, as after a fast-forward merge."""
+    ref = next((r for r in (base, "HEAD") if _has(cache, r)), "")
+    if not ref:
+        return ""
+    line = _git(cache, ["rev-list", "--first-parent", ref]).stdout.split()
+    held = set(_git(cache, ["rev-list", sha]).stdout.split())
+    refs = [ln.split() for ln in _git(cache, [
+        "for-each-ref", "--format=%(refname) %(objectname)", f"refs/artifacts/{task_id}/", final_ref(task_id),
+        f"refs/published/{task_id}"]).stdout.splitlines()]
+    known = ({c for name, c in refs if "/picked/" not in name} | set(pushed)) & held | {sha}
+    if known & set(line):
+        return ""
+    for commit in known - {sha}:
+        held &= set(_git(cache, ["rev-list", commit]).stdout.split())
+    return next((c for c in line if c in held), "")
+
+
+def _own_since(cache, task_id: str, base: str, sha: str, start: str, record: bool,
+               fresh: bool, pushed: list[str]) -> set[str]:
+    def revs(*args) -> list[str]:
+        return _git(cache, ["rev-list", *args, "--not", start]).stdout.split()
+
+    @functools.cache
+    def plans(commit: str) -> dict[str, str]:
+        """Plan path -> blob."""
+        rows = _git(cache, ["ls-tree", "-r", commit, "--", "docs/plans/"]).stdout.splitlines()
+        return {path: meta.split()[2] for meta, _, path in (r.partition("\t") for r in rows) if is_plan(path)}
+
+    prefix = f"refs/artifacts/{task_id}/"
+    refs = dict(ln.split() for ln in _git(cache, [
+        "for-each-ref", "--format=%(refname) %(objectname)", prefix, final_ref(task_id),
+        f"refs/published/{task_id}"]).stdout.splitlines())
+    refs.pop(artifact_base_ref(task_id), None)
+    saved: dict[str, dict[str, str]] = {}
+    for ref in [r for r in refs if r.startswith(prefix + "picked/")]:
+        commit, branch = ref[len(prefix + "picked/"):].split("/")
+        saved.setdefault(commit, {})[branch] = refs.pop(ref)
+    # First parents only: a pull request merged into a branch leaves the run's commits off this line.
+    lines = {"base": revs("--first-parent", base) if _has(cache, base) else []}
+    if _has(cache, "HEAD") and _ref_sha(cache, "HEAD") != _ref_sha(cache, base + "^{commit}"):
+        lines["default"] = revs("--first-parent", "HEAD")
+
+    def compare_with(commit: str) -> dict[str, str]:
+        if "base" in saved.get(commit, {}):
+            return saved[commit]
+        held, found = set(revs(commit)), {"base": start}
+        for branch, line in lines.items():
+            if commit not in line:
+                tip = next((c for c in line if c in held), "")
+            elif (record and commit == sha and sha not in pushed
+                  and _ref_sha(cache, artifact_ref(task_id, sha)) != sha):
+                tip = commit  # the branch's own commit: the run added nothing to it
+            else:  # recorded before the branch was fast-forwarded to it
+                tip = ""
+            if tip:
+                found[branch] = tip
+        if "default" in found:
+            # Of two in one line of history only the newer counts: the run merged what it changed since.
+            for older, newer in (("base", "default"), ("default", "base")):
+                if _git(cache, ["merge-base", "--is-ancestor", found[older], found[newer]],
+                        check=False).returncode == 0:
+                    return {"base": found[newer]}
+        return found
+
+    against = compare_with(sha)
+    if record and (fresh or sha in against.values()):
+        for branch in sorted(against, reverse=True):  # "base" last: with it the set is complete
+            _git(cache, ["update-ref", _picked_ref(task_id, sha, branch), against[branch]])
+    now = plans(sha)
+    own = {p for p, blob in now.items() if all(plans(c).get(p) != blob for c in against.values())}
+    for commit in (set(saved) | set(refs.values()) | set(pushed)) & set(revs(sha)) - {sha}:
+        then = [plans(c) for c in compare_with(commit).values()]
+        for p, blob in plans(commit).items():
+            if p in now and all(t.get(p) != blob for t in then):
+                # An edit of a branch's own plan counts only while it stands: the run can take it back.
+                if now[p] == blob or not any(p in t for t in then):
+                    own.add(p)
+    return own
+
+
 def _git(cache, args, env=None, inp=None, check=True):
     e = dict(os.environ, GIT_TERMINAL_PROMPT="0", **_IDENT)
     if env:
@@ -64,6 +218,10 @@ def _git(cache, args, env=None, inp=None, check=True):
 def _has(cache, ref):
     return _git(cache, ["rev-parse", "--verify", "-q", ref + "^{commit}"],
                 check=False).returncode == 0
+
+
+def _ref_sha(cache, ref: str) -> str:
+    return _git(cache, ["rev-parse", "--verify", "-q", ref], check=False).stdout.strip()
 
 
 def list_files(cache, sha: str) -> list[str]:
