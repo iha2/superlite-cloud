@@ -94,6 +94,34 @@ def test_error_result_records_exit_reason(env):
     assert KEY not in r.error and len(r.error) < 600
 
 
+_CONFIG_NOISE = ("Claude configuration file not found at: /root/.claude.json\n"
+                 "A backup file exists at: /root/.claude/backups/.claude.json.backup.1798168925330\n"
+                 "You can manually restore it by running: cp -f \"/root/.claude/backups/.claude.json.backup."
+                 "1798168925330\" \"/root/.claude.json\"\n")
+
+
+def exit_error(env, stderr, code):
+    set_claude(env, f"sys.stdin.readline()\nsys.stderr.write({stderr!r})\nsys.exit({code})\n")
+    r = worker.run_task(submit(env, "Fix the login redirect"), env.deps)
+    assert r.status == "failed"
+    return r.error
+
+
+def test_exit_137_says_killed_and_drops_config_noise(env):
+    assert exit_error(env, _CONFIG_NOISE * 2, 137) == \
+        "agent was killed (exit 137), probably because the machine ran out of memory"
+
+
+def test_exit_137_keeps_other_stderr(env):
+    assert exit_error(env, _CONFIG_NOISE + "Reached heap limit\n" + _CONFIG_NOISE * 2, 137) == \
+        "agent was killed (exit 137), probably because the machine ran out of memory: Reached heap limit"
+
+
+def test_exit_1_drops_config_noise_keeps_error(env):
+    assert exit_error(env, "API Error: overloaded\n" + _CONFIG_NOISE * 2, 1) == \
+        "agent failed (exit 1): API Error: overloaded"
+
+
 def test_error_result_uses_claude_errors_list(env):
     set_claude(env, "import json\n"
                     "sys.stdin.readline()\n"

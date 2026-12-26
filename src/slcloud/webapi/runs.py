@@ -13,7 +13,7 @@ from slcloud import bundles, files, filestore, members, repocache, runs, runview
 from slcloud.bundles import make_bundle as _make_bundle
 from slcloud.errors import BadTransition, Forbidden, NotFound, Rejected
 
-from .common import ApiError, deps_of, need_session
+from .common import ApiError, deps_of, need_session, session_check
 
 router = APIRouter()
 _ENDED = ("done", "failed", "cancelled")
@@ -85,12 +85,18 @@ async def run_create(request: Request):
     return {"ref": t.id}
 
 
+def _session_check(request: Request, who):
+    d = deps_of(request)
+    return session_check(d["store"], d.get("settings"), request, who)
+
+
 @router.get("/events")
 async def events(request: Request, after: int | None = None):
     who = need_session(request)
     d = deps_of(request)
     hdr = request.headers.get("last-event-id", "")
-    return stream.workspace_stream(d["engine"], d["store"], who, int(hdr) if hdr.isdigit() else after)
+    return stream.workspace_stream(d["engine"], d["store"], who, int(hdr) if hdr.isdigit() else after,
+                                   session_ok=_session_check(request, who))
 
 
 @router.get("/run-events")
@@ -98,7 +104,8 @@ async def run_events(request: Request, ref: str = "", after: int = 0):
     who = need_session(request)
     d = deps_of(request)
     hdr = request.headers.get("last-event-id", "")
-    return stream.run_stream(d["engine"], d["store"], who, ref, int(hdr) if hdr.isdigit() else after)
+    return stream.run_stream(d["engine"], d["store"], who, ref, int(hdr) if hdr.isdigit() else after,
+                             session_ok=_session_check(request, who))
 
 
 @router.get("/runs/{ref:path}/plan")

@@ -130,8 +130,12 @@ def _current_who(store, who):
     return Principal(who.workspace, role, who.member, getattr(who, "handle", ""))
 
 
-def run_stream(engine, store, who, ref: str, after: int):
-    """SSE response for one run the caller may view (404 JSON if not). Closes when access is lost."""
+def run_stream(engine, store, who, ref: str, after: int, session_ok=None):
+    """SSE response for one run the caller may view (404 JSON if not). Closes when access is lost.
+
+    `session_ok`, for a cookie stream: a no-argument check that the web session it was opened with still
+    exists, so signing out or a password change elsewhere closes it. Bearer streams pass None.
+    """
     try:
         task = _get_run(store, who, ref, need="view")
     except NotFound:
@@ -141,7 +145,7 @@ def run_stream(engine, store, who, ref: str, after: int):
 
     def alive() -> bool:
         current = _current_who(store, who)
-        if current is None:
+        if current is None or (session_ok is not None and not session_ok()):
             return False
         try:
             _get_run(store, current, tid, need="view")
@@ -212,11 +216,17 @@ def latest_event_id(store) -> int:
     return store.query("SELECT COALESCE(MAX(id), 0) AS id FROM events")[0]["id"]
 
 
-def workspace_stream(engine, store, who, after: int | None):
-    """SSE of status changes for every run in the caller's workspace; never closes by itself."""
+def workspace_stream(engine, store, who, after: int | None, session_ok=None):
+    """SSE of status changes for every run in the caller's workspace; never closes by itself.
+
+    `session_ok` as in run_stream: a cookie stream closes once its web session is gone.
+    """
     if after is None:
         after = latest_event_id(store)
-    alive = lambda: _current_who(store, who) is not None
+
+    def alive() -> bool:
+        return _current_who(store, who) is not None and (session_ok is None or bool(session_ok()))
+
     gen = _async_lines(_workspace_lines(store, who, after, alive, None), alive)
     return StreamingResponse(gen, media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
 

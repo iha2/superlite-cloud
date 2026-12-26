@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { Heading } from "@astryxdesign/core/Heading";
@@ -49,6 +49,76 @@ function EmailForm({ me, onSaved }: { me: Me; onSaved: (m: Me) => void }) {
       <HStack gap={3} align="end">
         <TextInput label="Email" type="email" value={email} onChange={setEmail} onEnter={save} />
         <Button label="Save email" variant="primary" isDisabled={busy} clickAction={save} />
+      </HStack>
+    </VStack>
+  );
+}
+
+const MIN_PASSWORD = 12;
+
+function PasswordForm() {
+  const [current, setCurrent] = useState("");
+  const [password, setPassword] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [saved, setSaved] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const inFlight = useRef(false); // state updates are async: two clicks in one tick would both pass `busy`
+
+  async function save() {
+    if (inFlight.current) return;
+    setSaved(false);
+    if (!current) return setError("Enter your current password.");
+    // count characters as the server does, not UTF-16 units (an emoji is one character, two units)
+    if ([...password].length < MIN_PASSWORD) return setError(`The new password needs at least ${MIN_PASSWORD} characters.`);
+    if (password !== confirm) return setError("The new passwords don't match.");
+    inFlight.current = true;
+    setBusy(true);
+    const r = await api.changePassword(current, password, confirm);
+    inFlight.current = false;
+    setBusy(false);
+    if (r.error) {
+      setError(r.error);
+      setCurrent("");
+      return;
+    }
+    setError(null);
+    setSaved(true);
+    setCurrent("");
+    setPassword("");
+    setConfirm("");
+  }
+
+  return (
+    <VStack gap={2}>
+      <Heading level={3}>Change password</Heading>
+      {error && <Banner status="error" title={error} />}
+      {saved && <Banner status="success" title="Password changed. Your other sessions were signed out." description="API tokens keep working: revoke any you don't recognise on the Tokens page." />}
+      <TextInput
+        label="Current password"
+        type="password"
+        value={current}
+        onChange={setCurrent}
+        autoComplete="current-password"
+      />
+      <TextInput
+        label="New password"
+        type="password"
+        value={password}
+        onChange={setPassword}
+        autoComplete="new-password"
+        description={`At least ${MIN_PASSWORD} characters.`}
+      />
+      <TextInput
+        label="Confirm new password"
+        type="password"
+        value={confirm}
+        onChange={setConfirm}
+        onEnter={save}
+        autoComplete="new-password"
+      />
+      <HStack>
+        <Button label="Change password" variant="primary" isDisabled={busy} clickAction={save} />
       </HStack>
     </VStack>
   );
@@ -111,6 +181,7 @@ function SettingsBody({ me: initial }: { me: Me }) {
               <Text>{v}</Text>
             </VStack>
           ))}
+          <PasswordForm />
         </VStack>
       )}
       {tab === "keys" && (

@@ -39,8 +39,8 @@ The server and the worker read their settings from the environment. Compose copi
 | `SLCLOUD_GITHUB_CLIENT_ID` | none | The GitHub OAuth App client id. With the secret it turns on the Connect GitHub button; without them members use a token. |
 | `SLCLOUD_GITHUB_CLIENT_SECRET` | none | The OAuth App client secret. |
 | `SLCLOUD_MAX_RUNS` | automatic | Worker: how many runs it runs at once, a whole number >= 1. Unset, the limit is at least 10, and more on bigger machines (CPUs / 2 or memory / 4 GB, whichever is lower). Each run may use up to 2 CPUs and 4 GB, so set it lower on a small machine. A bad value stops both the worker and the server at start. |
-| `SLCLOUD_RUN_IDLE_MINUTES` | `60` | Worker: fails an agent run with `no output for <N> min` when the agent prints no output line for this long. Every line resets it. `0` turns it off. |
-| `SLCLOUD_RUN_MAX_HOURS` | `0` (no cap) | Worker: an optional wall-clock cap on one agent attempt; the run fails with `hit the <N> h run cap`. |
+| `SLCLOUD_RUN_IDLE_MINUTES` | `60` | Worker: fails an agent run with `no output for <N> min` when the agent prints no output line for this long. Every line resets it. If only background work was left, the run keeps its last answer instead. `0` turns it off. |
+| `SLCLOUD_RUN_MAX_HOURS` | `0` (no cap) | Worker: an optional wall-clock cap on one agent attempt; the run fails with `hit the <N> h run cap`, or keeps its last answer if only background work was left. |
 | `SLCLOUD_NUDGE_BACKGROUND_SECONDS` | `30` | Worker, Claude runs: when a nudge arrives while a Bash call or subagent has run this long, the worker moves that call to the background, as Claude Code does with a message typed mid-turn. The call keeps running and the agent reads the nudge within seconds. A younger call is moved once it reaches this age, if the nudge is still unread. `0` turns it off: the nudge then waits for the call to end. |
 | `SLCLOUD_OUTBOX` | `~/.superlite/learning/outbox.jsonl` | Client only: the learning outbox that `sync` reads. |
 

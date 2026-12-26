@@ -49,6 +49,10 @@ def reissue_host_cookie(request: Request, resp) -> None:
     sid = getattr(request.state, "migrate_sid", None)
     if not sid or request.url.path.endswith("/signout") or deps_of(request).get("settings") is None:
         return
+    # Only a session that still exists: a competing sign-in or password change may have revoked it while
+    # this request ran, and re-issuing it would overwrite the cookie that request just set.
+    if not accounts.session_member(deps_of(request)["store"], sid, time.time()):
+        return
     resp.set_cookie(cookie_name(deps_of(request)["settings"].public_url), sid, max_age=accounts.SESSION_TTL,
                     httponly=True, samesite="strict", secure=True, path="/")
     resp.delete_cookie(COOKIE, path="/", httponly=True, samesite="strict")
@@ -77,6 +81,16 @@ def session_who(request: Request) -> Principal | None:
         request.state.migrate_sid = sid
     r = rows[0]
     return Principal(workspace=r["workspace"], role=r["role"], member=member, handle=r["handle"])
+
+
+def session_check(store, settings, request: Request, who: Principal) -> Callable[[], bool]:
+    """For a cookie event stream: a check that stays True while the web session it was opened with exists,
+    is unexpired and belongs to `who`. Signing out, a password change or expiry deletes the session, and
+    the stream's alive() then closes it."""
+    sid, _ = request_sid(store, settings, request)
+    if not sid:
+        return lambda: False
+    return lambda: accounts.session_member(store, sid, time.time()) == who.member
 
 
 def need_session(request: Request) -> Principal:
