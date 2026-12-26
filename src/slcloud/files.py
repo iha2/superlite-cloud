@@ -80,7 +80,8 @@ def pushed_commits(data_dir: str, task_id: str) -> list[str]:
 def own_plans(cache, task_id: str, base: str, sha: str, recorded: list[str] | None = None,
               record: bool = False, fresh: bool = False, pushed: list[str] | None = None) -> list[str]:
     """The plan documents `sha` holds as the run's own work, without those it merged in from its base or
-    from the default branch. Given `recorded`, that list without the ones merged in.
+    from the default branch. Given `recorded`, that list without the ones merged in, or all of it
+    if none would be left.
 
     A commit is compared with the newest commit of those branches it picked up by merging or rebasing.
     What an earlier gate or final commit in its history added counts too: the base holds that work once
@@ -113,7 +114,10 @@ def own_plans(cache, task_id: str, base: str, sha: str, recorded: list[str] | No
         if recorded is not None:
             return recorded
         return [p for p in changed(cache, start, sha) if is_plan(p)] if start else []
-    return sorted(own) if recorded is None else [p for p in recorded if p in own]
+    if recorded is None:
+        return sorted(own)
+    # Nothing left means that the run's earlier commits were forgotten, not that it recorded no plan of its own.
+    return [p for p in recorded if p in own] or recorded
 
 
 def _start_without_pin(cache, task_id: str, base: str, sha: str, pushed: list[str]) -> str:
@@ -168,7 +172,8 @@ def _own_since(cache, task_id: str, base: str, sha: str, start: str, record: boo
         for branch, line in lines.items():
             if commit not in line:
                 tip = next((c for c in line if c in held), "")
-            elif record and commit == sha and _ref_sha(cache, artifact_ref(task_id, sha)) != sha:
+            elif (record and commit == sha and sha not in pushed
+                  and _ref_sha(cache, artifact_ref(task_id, sha)) != sha):
                 tip = commit  # the branch's own commit: the run added nothing to it
             else:  # recorded before the branch was fast-forwarded to it
                 tip = ""

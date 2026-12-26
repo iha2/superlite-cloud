@@ -280,7 +280,7 @@ def test_a_run_finished_earlier_keeps_its_plans_when_reopened_after_its_pr(penv,
     if known == "pushed":
         _forget_saved(cache, task)
     filestore.set_gate_sha(penv.store, task.id, again.sha, [PLAN])
-    assert _paths(penv, task) == plans
+    assert _paths(penv, task) == [PLAN]  # a row that filtering would empty is kept
 
 
 def test_a_run_reopened_without_changes_keeps_its_plans_after_a_fast_forward_merge(penv, monkeypatch):  # noqa: F811
@@ -323,6 +323,34 @@ def test_failing_to_keep_the_earlier_final_still_records_the_new_one(penv, monke
     monkeypatch.undo()
     assert files._ref_sha(cache, cache_ref) == sha
     assert box["changed"] > 0  # it went on to the plans and the row
+
+
+def test_a_commit_the_worker_pushed_is_the_runs_after_a_fast_forward_merge(penv):  # noqa: F811
+    """Known only from the worker's log of pushes when it is recorded again."""
+    task = gated(penv)
+    cache, sha = cache_of(penv, task), filestore.get(penv.store, task.id)["sha"]
+    _forget_saved(cache, task)
+    _merge_pr(penv, cache, sha, "fast-forward")
+    with cache.lock():
+        cache.fetch()
+    assert files.own_plans(cache, task.id, task.base, sha, record=True, fresh=True, pushed=[sha]) == [PLAN]
+
+
+@pytest.mark.parametrize("how", ["merge", "squash"])
+def test_an_old_row_is_never_filtered_to_nothing(merged, how):
+    """No pin, and its first commit forgotten: the run finished again after its pull request merged."""
+    env, task, cache = merged  # noqa: F811
+    sha, seed = filestore.get(env.store, task.id)["sha"], env.tmp / "seed"
+    _forget_saved(cache, task)
+    cache.drop_ref(files.artifact_base_ref(task.id))
+    _merge_pr(env, cache, sha, how)
+    git("checkout", "-q", "-b", "again", sha, cwd=seed)
+    git("merge", "-q", "--no-ff", "--no-edit", "main", cwd=seed)
+    git("push", "-q", env.origin, "again", cwd=seed)
+    with cache.lock():
+        cache.fetch()
+    filestore.set_gate_sha(env.store, task.id, cache.tip("again"), [PLAN])
+    assert _paths(env, task) == [PLAN]
 
 
 @pytest.mark.parametrize("how,back,plans", [
