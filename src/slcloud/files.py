@@ -50,6 +50,42 @@ def artifact_merge_base(cache, task_id: str, base: str, sha: str) -> str:
     return pinned if has_pin else ""
 
 
+def _picked_up_base(cache, task_id: str, base: str, sha: str, start: str) -> str:
+    """The newest commit of the base branch that `sha` gained after `start` by merging or rebasing, or "".
+
+    Also "" when that commit already holds the run's own work (its branch was merged and the base came
+    back): the run's files would then count as the base's."""
+    def revs(*args) -> list[str]:
+        return _git(cache, ["rev-list", *args, "--not", start]).stdout.split()
+
+    if not _has(cache, base):
+        return ""
+    held = set(revs(sha))
+    # First parents only: a pull request merged into the base leaves the run's commits off this line.
+    tip = next((c for c in revs("--first-parent", base) if c in held), "")
+    if not tip:
+        return ""
+    known = _git(cache, ["for-each-ref", "--format=%(refname) %(objectname)", f"refs/artifacts/{task_id}/",
+                         final_ref(task_id), f"refs/published/{task_id}"]).stdout.splitlines()
+    own = {ln.split()[1] for ln in known if ln.split()[0] != artifact_base_ref(task_id)}
+    return "" if own & set(revs(tip)) else tip
+
+
+def is_plan(path: str) -> bool:
+    return path.startswith("docs/plans/") and path.endswith(".md")
+
+
+def own_plans(cache, task_id: str, base: str, sha: str, recorded: list[str] | None = None) -> list[str]:
+    """The plan documents `sha` holds as the run's own work, without those it merged in from its base.
+    Given `recorded`, that list without the ones merged in."""
+    start = artifact_merge_base(cache, task_id, base, sha)
+    picked = _picked_up_base(cache, task_id, base, sha, start) if start else ""
+    if recorded is not None and not picked:
+        return recorded
+    own = [p for p in changed(cache, picked or start, sha) if is_plan(p)] if start else []
+    return own if recorded is None else [p for p in recorded if p in own]
+
+
 def _git(cache, args, env=None, inp=None, check=True):
     e = dict(os.environ, GIT_TERMINAL_PROMPT="0", **_IDENT)
     if env:

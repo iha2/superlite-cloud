@@ -187,10 +187,6 @@ def answer_for(answer: str, edited: list[str]) -> str:
             f"{', '.join(edited)}. Reread them before you build.")
 
 
-def _is_plan(path: str) -> bool:
-    return path.startswith("docs/plans/") and path.endswith(".md")
-
-
 def _pub_ref(task_id: str) -> str:
     return f"refs/published/{task_id}"
 
@@ -294,14 +290,18 @@ def _gate(task, deps: Deps, cache, sb, branch: str, who: dict | None = None,
         _require(deps, task, box)
         cache.drop_ref(f"refs/runs/{task.id}")  # left by a hand back cut before its cleanup
         sha = cache.fetch_from(sb.run_dir, branch, into=files.gate_ref(task.id))
-        base = files.artifact_merge_base(cache, task.id, task.base, sha)
-        names_ = files.changed(cache, base, sha) if base else []
+        plans = files.own_plans(cache, task.id, task.base, sha)
+        if plans:
+            try:
+                cache.fetch()  # the agent may have merged a base newer than the cache's
+                plans = files.own_plans(cache, task.id, task.base, sha)
+            except RuntimeError:  # origin unreachable: the cached base has to do
+                pass
         try:
             # Keep each gate reachable even after the run resumes.
             files._git(cache, ["update-ref", files.artifact_ref(task.id, sha), sha])
         except Exception:  # noqa: BLE001 - publishing the gate must not depend on extra refs
             _log.warning("Unable to retain gate artifact ref for task %s", task.id, exc_info=True)
-        plans = [p for p in names_ if _is_plan(p)]
         with _writing(deps, task, box) as ours:  # still under the cache lock: ref and row agree there
             if ours:
                 filestore.set_gate_sha(deps.engine.store, task.id, sha, plans)
@@ -591,9 +591,9 @@ def _keep_final(task, deps: Deps, cache, hb, box: dict) -> None:
                           capture_output=True, timeout=60, check=True)
             base = files.artifact_merge_base(cache, task.id, task.base, hb.sha)
             names_ = files.changed(cache, base, hb.sha) if base else None
+            plans = files.own_plans(cache, task.id, task.base, hb.sha)
         if names_ is not None:
             box["changed"] = len(names_)
-        plans = [p for p in names_ or [] if _is_plan(p)]
         with _writing(deps, task, box) as ours:
             if ours:
                 filestore.set_gate(deps.engine.store, task.id, hb.branch, hb.sha, hb.pushed, plans,
