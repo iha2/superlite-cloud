@@ -319,6 +319,11 @@ def test_a_late_refusal_about_an_ended_call_keeps_the_resumed_tasks_own_hold():
     assert d.events(json.dumps(RESULT)) == []  # toolu_2 was moved and still runs
 
 
+def test_a_late_refusal_about_an_ended_call_keeps_the_turn_the_resumed_task_is_owed():
+    d = moving(ENDED, USE_2, AGAIN, answer("r2", True), ENDED, answer("r1", False))
+    assert d.events(json.dumps(RESULT)) == []  # claude still owes the turn that reports toolu_2
+
+
 @pytest.mark.parametrize("tool", [{"tool_use_id": "toolu_2"}, {}, {"tool_use_id": ["x"]}])
 def test_a_second_start_of_a_call_still_running_keeps_its_hold(tool):
     d = moving(task("task_started", is_backgrounded=True, **tool), answer("r1", True))

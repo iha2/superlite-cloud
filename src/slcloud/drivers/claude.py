@@ -91,6 +91,7 @@ class ClaudeDriver(Driver):
         self._held: set[str] = set()  # task ids a nudge moved to the background, still running
         self._past_calls: set[str] = set()  # tool_use ids whose task was resumed since: a late answer never holds it
         self._owed: set[str] = set()  # moved tasks that ended; claude still owes the turn reporting it
+        self._owed_for: dict[str, str] = {}  # owed task id -> the call that was moved
         self._done: set[str] = set()  # task ids that ended
         self._turn_owed: set[str] = set()  # what was owed when the current turn started
         self._in_turn = False
@@ -252,7 +253,8 @@ class ClaudeDriver(Driver):
                     self._refused.add(tool_id)
                     if tool_id not in self._past_calls:
                         self._held.discard(self._task_of.get(tool_id))
-                    self._owed.discard(self._task_of.get(tool_id))
+                    if self._owed_for.get(self._task_of.get(tool_id), tool_id) == tool_id:
+                        self._owed.discard(self._task_of.get(tool_id))
                 elif tool_id:
                     task = self._task_of.get(tool_id)
                     if task and task not in self._done and tool_id not in self._past_calls:
@@ -303,6 +305,8 @@ class ClaudeDriver(Driver):
         if task_id in self._held:
             self._held.discard(task_id)
             self._owed.add(task_id)
+            self._owed_for.update((x, t) for t, x in self._task_of.items()
+                                  if x == task_id and t not in self._past_calls)
 
     def _drop_tool(self, tool_id) -> None:
         self._tools.pop(tool_id, None)
