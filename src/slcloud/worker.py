@@ -295,7 +295,7 @@ def _gate(task, deps: Deps, cache, sb, branch: str, who: dict | None = None,
             fresh = True
         except RuntimeError:  # origin unreachable: the cached base has to do
             fresh = False
-        plans = files.own_plans(cache, task.id, task.base, sha, record=fresh)
+        plans = files.own_plans(cache, task.id, task.base, sha, record=True, fresh=fresh)
         try:
             # Keep each gate reachable even after the run resumes.
             files._git(cache, ["update-ref", files.artifact_ref(task.id, sha), sha])
@@ -590,8 +590,8 @@ def _keep_final(task, deps: Deps, cache, hb, box: dict) -> None:
                           capture_output=True, timeout=60, check=True)
             base = files.artifact_merge_base(cache, task.id, task.base, hb.sha)
             names_ = files.changed(cache, base, hb.sha) if base else None
-            # a hand back that pushed has just fetched the base too
-            plans = files.own_plans(cache, task.id, task.base, hb.sha, record=hb.pushed)
+            plans = files.own_plans(cache, task.id, task.base, hb.sha, record=True,
+                                    fresh=bool(box.get("fetched")))
         if names_ is not None:
             box["changed"] = len(names_)
         with _writing(deps, task, box) as ours:
@@ -1079,12 +1079,14 @@ class _PushGuard:
                  record: Callable[[str, str], None] = lambda ref, branch: None,
                  fetched: Callable[[], None] = lambda: None):
         self._cache, self._check, self._record, self._fetched = cache, check, record, fetched
+        self.fresh = False  # has a fetch of origin worked?
 
     def __getattr__(self, name):
         return getattr(self._cache, name)
 
     def fetch(self) -> set[str]:
         branches = self._cache.fetch()
+        self.fresh = True
         self._fetched()
         return branches
 
@@ -2204,6 +2206,7 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
         eng.add_live_event(task.id, "result", {"text": final})
         result = {k: mask(v, secrets) if isinstance(v, str) else v
                   for k, v in dataclasses.asdict(hb).items()}
+        box["fetched"] = guarded.fresh
         _keep_final(task, deps, cache, hb, box)
         if not _current(deps, task, box):  # right before the pull request
             return abandon()

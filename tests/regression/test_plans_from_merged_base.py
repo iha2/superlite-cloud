@@ -122,16 +122,18 @@ def test_own_plans_stay_when_the_merged_pr_comes_back_with_main(merged, how):
     assert runviews._plans_of(cache, done, done.result["sha"]) == [PLAN]
 
 
-def _gate_plans(cache, task, sha):
-    """What a gate at `sha` records."""
+def _gate_plans(cache, task, sha, fresh=True):
+    """What a gate at `sha` records; not fresh: origin could not be reached."""
     with cache.lock():
-        cache.fetch()
-        plans = files.own_plans(cache, task.id, task.base, sha, record=True)
+        if fresh:
+            cache.fetch()
+        plans = files.own_plans(cache, task.id, task.base, sha, record=True, fresh=fresh)
         files._git(cache, ["update-ref", files.artifact_ref(task.id, sha), sha])
     return plans
 
 
-def test_a_gate_on_a_commit_of_the_base_claims_nothing(penv):  # noqa: F811
+@pytest.mark.parametrize("fresh", [True, False])
+def test_a_gate_on_a_commit_of_the_base_claims_nothing(penv, fresh):  # noqa: F811
     """The agent fast-forwards to main, stops there, and merges main again later."""
     task = gated(penv)
     cache = cache_of(penv, task)
@@ -140,7 +142,7 @@ def test_a_gate_on_a_commit_of_the_base_claims_nothing(penv):  # noqa: F811
     _push_upstream(penv)
     with cache.lock():
         cache.fetch()
-    assert _gate_plans(cache, task, head()) == []
+    assert _gate_plans(cache, task, head(), fresh) == []
     git("checkout", "-q", "-b", "work", cwd=seed)
     (seed / "mine.txt").write_text("x")
     git("add", "-A", cwd=seed)
@@ -177,6 +179,65 @@ def test_gate_is_recorded_when_origin_cannot_be_reached(penv, monkeypatch):  # n
     monkeypatch.setattr(worker.repocache.RepoCache, "fetch", down)
     _step(penv, task, "plan more", "waiting")
     assert filestore.get(penv.store, task.id)["plans"] == [PLAN]
+
+
+def test_a_base_plan_edit_the_run_took_back_is_not_its_own(merged):
+    env, task, _ = merged  # noqa: F811
+    path = os.path.join(env.deps.settings.work_dir, task.id, OTHER)
+    for text, plans in (("# mine\n", [PLAN, OTHER]), ("# other\n", [PLAN])):
+        with open(path, "w") as f:
+            f.write(text)
+        _step(env, task, "plan again", "waiting")
+        assert filestore.get(env.store, task.id)["plans"] == plans
+        assert _paths(env, task) == plans
+
+
+def test_plans_of_main_are_not_the_runs_when_its_base_is_another_branch(penv):  # noqa: F811
+    seed = penv.tmp / "seed"
+    git("checkout", "-q", "-b", "feature", cwd=seed)
+    _push_upstream(penv, "docs/plans/2026-12-02-feature.md")
+    git("push", "-q", penv.origin, "feature", cwd=seed)
+    task = penv.eng.submit("w1", penv.remote, "plan the login fix", "claude", "feature", owner=penv.chris,
+                           name="login_fix")
+    first = worker.run_task(penv.eng.claim(), penv.deps)
+    assert first.status == "waiting", first.error
+    git("checkout", "-q", "main", cwd=seed)
+    _push_upstream(penv)
+    _merge_main(penv, task)
+    _step(penv, task, "plan more", "waiting")
+    assert filestore.get(penv.store, task.id)["plans"] == [PLAN]
+    assert _paths(penv, task) == [PLAN]
+
+
+def test_a_hand_back_that_could_not_fetch_saves_no_base(penv, monkeypatch):  # noqa: F811
+    task = gated(penv)
+    _push_upstream(penv)
+    _merge_main(penv, task)
+    cache = cache_of(penv, task)
+
+    def down(self):
+        raise RuntimeError("origin unreachable")
+
+    with monkeypatch.context() as m:
+        m.setattr(worker.repocache.RepoCache, "fetch", down)  # the push still works
+        done = _step(penv, task, "approve", "done")
+    assert done.result["pushed"] is True
+    with cache.lock():
+        cache.fetch()
+    assert _paths(penv, task) == [PLAN]
+
+
+def test_a_timeout_before_the_history_walk_keeps_the_recorded_plans(penv, monkeypatch):  # noqa: F811
+    task = gated(penv)
+    real = files._git
+
+    def slow(cache, args, **kw):
+        if args[0] == "merge-base":
+            raise subprocess.TimeoutExpired("git", 120)
+        return real(cache, args, **kw)
+
+    monkeypatch.setattr(files, "_git", slow)
+    assert _paths(penv, task) == [PLAN]
 
 
 @pytest.mark.parametrize("error", [RuntimeError("git rev-list failed"), subprocess.TimeoutExpired("git", 120)])

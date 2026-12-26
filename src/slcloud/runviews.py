@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import time
 from contextlib import nullcontext
 from datetime import datetime, timezone
@@ -248,12 +249,12 @@ def plan_docs(store: Store, data_dir: str, who: Principal, ref: str) -> list[dic
             if plans is None:
                 try:
                     plans = _plans_of(cache, task, sha)
-                except (RuntimeError, OSError):
+                except (RuntimeError, OSError, subprocess.TimeoutExpired):
                     plans = []
             elif plans:
                 try:  # a row can have been recorded with the plans of a merged base
                     plans = files.own_plans(cache, task.id, task.base, sha, plans)
-                except (RuntimeError, OSError):
+                except (RuntimeError, OSError, subprocess.TimeoutExpired):
                     pass
             if not plans and on_plan:
                 try:
