@@ -159,3 +159,4 @@ Level L1. A terminal demo, `demo.py <scenario>`, prints a run's timeline as clie
 - `cloud_status.py`, `event_render.py`: print the phase.
 - `superlite send`: pass the branch you are on. Today it sends none unless you give `--base`.
 - Adversary: a "one pass, no watch" flag. Until then the server's prompt asks for it.
+- Final review: record the reviewer's verdict in its stop record. Today that field is often the task description, so the cloud can prove a review ran, and reads "changes requested" only when it is written there.

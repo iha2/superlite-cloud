@@ -2,7 +2,6 @@
 import asyncio
 import dataclasses
 import json
-import os
 from types import SimpleNamespace
 
 import pytest
@@ -40,8 +39,7 @@ def fake(monkeypatch):
                           if repos._key(r["url"]) == repos._key(repos.expand_shorthand(repo))), None)
         return start or ("main" if base in ("", "HEAD") else base), list(state.problems)
 
-    if os.environ.get("SUPERLITE_REAL") != "1":
-        monkeypatch.setattr(baseline, "for_submit", for_submit)
+    monkeypatch.setattr(baseline, "for_submit", for_submit)  # also with SUPERLITE_REAL=1: the lists are made up
     return state
 
 
@@ -216,6 +214,20 @@ def test_real_baseline_refuses_on_every_surface(tmp_path):
         r = login(env.web, "bob").post("/web/api/runs/check", json={"repo": URL}, headers=ORIGIN)
         assert r.status_code == 200 and r.json()["problems"][0]["blocks"] is True
     assert runs_of(env) == [] and env.store.query("SELECT url FROM repos") == []
+
+
+def test_real_baseline_names_the_callers_missing_token(tmp_path, monkeypatch):
+    """No fake: the API caller is bob, who has saved no token."""
+    env = make_env(tmp_path)
+
+    def no_net(*a):
+        raise errors.Rejected("unreachable")
+
+    monkeypatch.setattr(hostapi, "urllib_http", no_net)
+    r = env.api.post("/api/tasks", json={"repo": URL, "prompt": "p"})
+    assert r.status_code == 400
+    assert "no_token" in [p["code"] for p in r.json()["problems"]]
+    assert runs_of(env) == []
 
 
 def test_real_baseline_passes_and_stores_the_real_branch(tmp_path):
