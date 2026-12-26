@@ -91,6 +91,7 @@ class ClaudeDriver(Driver):
         self._held: set[str] = set()  # calls (tool_use ids) a nudge moved to the background, still running
         self._past_calls: set[str] = set()  # tool_use ids whose task was resumed since: a late answer never holds it
         self._owed: set[str] = set()  # moved calls that ended; claude still owes the turn reporting it
+        self._started: set[str] = set()  # task ids seen to start
         self._done: set[str] = set()  # task ids that ended
         self._turn_owed: set[str] = set()  # what was owed when the current turn started
         self._in_turn = False
@@ -211,15 +212,17 @@ class ClaudeDriver(Driver):
             elif kind == "system" and sub == "task_started":
                 tid, tool = e.get("task_id"), e.get("tool_use_id")
                 tool = tool if isinstance(tool, str) else None
+                new = tid in self._done or tid not in self._started  # not a second start of a running task
                 if tid in self._done:  # a resumed task keeps its id, but not the call that started it before
                     self._done.discard(tid)
                     self._past_calls.update(t for t, x in self._task_of.items() if x == tid and t != tool)
                     self._past_calls.discard(tool)
-                if tool is not None:  # else nothing says that its owner changed
+                if new and tool is not None:  # else nothing says that its owner changed
                     self._nested.discard(tid)
-                if isinstance(tid, str) and tool not in self._own_tools \
+                if new and isinstance(tid, str) and tool not in self._own_tools \
                         and (tool in self._nested_tools or _count(e.get("spawn_depth")) > 1):
                     self._nested.add(tid)
+                self._started.add(tid)
                 # Claude sets the flag for shells and subagents; a monitor or workflow has none.
                 if isinstance(tid, str) and e.get("is_backgrounded") is not False:
                     self._background.add(tid)

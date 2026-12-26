@@ -324,6 +324,15 @@ def test_a_late_refusal_about_an_ended_call_keeps_the_turn_the_resumed_task_is_o
     assert d.events(json.dumps(RESULT)) == []  # claude still owes the turn that reports toolu_2
 
 
+@pytest.mark.parametrize("nested", [True, False])
+def test_a_second_start_of_a_running_task_keeps_its_owner(nested):
+    sub = {"type": "assistant", "parent_tool_use_id": "toolu_0", "message": {"content": [
+        {"type": "tool_use", "id": "toolu_1" if nested else "toolu_2", "name": "Agent", "input": {}}]}}
+    top = USE_2 if nested else USE
+    again = task("task_started", tool_use_id="toolu_2", is_backgrounded=True)
+    assert track(TURN, sub, top, START, again, RESULT, ENDED).unfinished is not nested
+
+
 def test_a_refusal_frees_the_call_it_names_after_a_second_start():
     d = moving(MOVED, USE_2, AGAIN, ENDED, answer("r1", False))
     assert d.events(json.dumps(RESULT)) == [{"kind": "status", "status": "done"}]
