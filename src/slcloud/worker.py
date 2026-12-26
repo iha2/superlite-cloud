@@ -19,6 +19,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from itertools import islice
 from typing import Any, Callable
 
 from urllib.parse import urlsplit
@@ -159,7 +160,8 @@ _GIT_ENV = {"GIT_TERMINAL_PROMPT": "0", "GIT_AUTHOR_NAME": "superlite",
             "GIT_COMMITTER_EMAIL": "superlite@localhost"}
 _SECRET_GLOBS = (".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ed25519*",
                  ".npmrc", ".netrc", ".pypirc", "credentials*.json")
-_COMMIT = ("git add -A -- . " + " ".join(f"':(exclude,glob)**/{g}'" for g in _SECRET_GLOBS) + " && "
+_NO_SECRETS = "-- . " + " ".join(f"':(exclude,glob)**/{g}'" for g in _SECRET_GLOBS)
+_COMMIT = (f"git add -A {_NO_SECRETS} && "
            "(git diff --cached --quiet || git commit --quiet -m \"$SL_MSG\" -m \"Started-by: $SL_STARTER\")")
 
 
@@ -1902,7 +1904,8 @@ def _agent_turns(task: Task, deps: Deps, box: dict, *, prompt: str, session: str
         except Exception:  # noqa: BLE001 - saved again at the end of the attempt
             pass
 
-    driver = get_driver(task.agent, start_job, session, slug=names.slug(task.name),
+    # A process that is not remembered is adversary: always Claude, where superlite is loaded.
+    driver = get_driver(task.agent if remember else "claude", start_job, session, slug=names.slug(task.name),
                         workdir=sb.workdir)
     box["driver"] = driver
     box["usage_saved"] = False
@@ -2006,7 +2009,10 @@ def _agent_turns(task: Task, deps: Deps, box: dict, *, prompt: str, session: str
                 cap.flush()
                 driver.stop()
         proc = getattr(driver, "proc", None)
-        late = threading.Timer(_PAUSE_GRACE, kill_all) if asked else None
+        # An error turn with background work is not waited for either: waiting is not idle, so nothing
+        # else would end it before the background limit.
+        stuck = asked or end == "error" and wait is not None and bool(driver.running_background())
+        late = threading.Timer(_PAUSE_GRACE, kill_all) if stuck else None
         if late is not None:
             ticking.set()
             late.start()
@@ -2019,8 +2025,8 @@ def _agent_turns(task: Task, deps: Deps, box: dict, *, prompt: str, session: str
         ticking.set()
         watching.set()
         dog.stop()
-    if not remember:
-        driver.process_cost = None  # no later attempt resumes this process
+    if not remember:  # no later attempt resumes this process: the next resume starts from the build's total
+        driver.process_cost = _resume_cost(deps, task)
     sb.clear()  # the turn's container is gone; the preview is stopped
     if cancel.is_set() or _cancelled(task, deps):
         return Turns(_gone(task, deps))
@@ -2131,11 +2137,68 @@ def _head_and_base(cache, run_dir: str, task, name: str) -> tuple[str, str]:
     return head, base or _run_git(run_dir, "merge-base", cache.tip(task.base) or task.base, head)
 
 
+# Uncommitted work in a linked worktree. Run in the sandbox: `status` runs the checkout's own filters.
+_OTHER_DIRTY = ('git worktree list --porcelain | sed -n "s/^worktree //p" | sed 1d | while IFS= read -r w; do '
+                f'if [ -d "$w" ] && [ -n "$(git -C "$w" status --porcelain {_NO_SECRETS})" ]; then '
+                'printf "dirty-worktree:%.200s\\n" "$w" >&2; exit 3; fi; done')
+
+
+def _elsewhere(cache, sb, run_dir: str, head: str, base: str) -> list[str]:
+    """Work of the checkout that the session branch does not hold, one line each: commits neither origin nor
+    `head` has, on a local branch or a detached HEAD, and uncommitted changes in another worktree."""
+    def shown(name: str) -> str:
+        return "".join(c if c.isprintable() else "?" for c in name)[:100]
+
+    def known() -> list[str]:  # the checkout's copy too: origin may have dropped a branch since the clone
+        return [head, base, *_run_git(run_dir, "for-each-ref", "--format=%(objectname)", "refs/remotes").split(),
+                *files._git(cache, ["for-each-ref", "--format=%(objectname)", "refs/heads"]).stdout.split()]
+
+    def new(shas: list[str], old: list[str]) -> bool:
+        p = repocache.run(["git", "-C", run_dir, "rev-list", "-n1", "--ignore-missing", "--stdin"],
+                          input="\n".join([*shas, *("^" + o for o in old)]), capture_output=True, text=True,
+                          timeout=60)
+        if p.returncode != 0:
+            raise RuntimeError(f"git rev-list failed: {p.stderr.strip()[:300]}")
+        return bool(p.stdout.strip())
+
+    trees = [dict(ln.partition(" ")[::2] for ln in block.splitlines())
+             for block in _run_git(run_dir, "worktree", "list", "--porcelain").split("\n\n")]
+    refs = _run_git(run_dir, "for-each-ref", "--format=%(objectname) %(refname:short)", "refs/heads")
+    tips = [ln.split(" ", 1) for ln in refs.splitlines()]
+    tips += [[t["HEAD"], f"a detached HEAD in {t['worktree']}"] for t in trees if "detached" in t]
+    found: list[str] = []
+    old = known()
+    if new([sha for sha, _ in tips], old):
+        try:  # commits the agent fetched from upstream itself are not its work
+            with cache.lock():
+                cache.fetch()
+        except RuntimeError:
+            pass
+        old = known()
+        found = list(islice((f"commits are on {shown(n)}" for sha, n in tips if new([sha], old)), 3))
+    if len(trees) > 1:
+        try:
+            sb.sh(["sh", "-c", _OTHER_DIRTY])
+        except RuntimeError as e:
+            _, mark, path = str(e).rpartition("dirty-worktree:")
+            if not mark:
+                raise
+            found.append(f"uncommitted changes are in the worktree {shown(path.strip())}")
+    return found
+
+
 def _nothing_to_hand_off(task, deps: Deps, box: dict, run_dir: str, head: str, base: str, final: str,
-                         review: Callable[[dict], Any] | None = None):
-    """The run as done when it changed nothing, or nothing since its pull request; else None.
+                         branch: str, review: Callable[[dict], Any] | None = None):
+    """The run as done when it changed nothing, or nothing since its pull request; else None. Failed
+    when it holds nothing and its pull request is open: the work of that one is gone.
     `review` runs the adversary pass, for a pull request that never had one."""
     if head == base or _is_ancestor(run_dir, head, base):
+        rows = deps.engine.store.query("SELECT url, state, draft FROM pull_requests WHERE task=?", (task.id,))
+        if rows and rows[0]["state"] == "open":
+            draft = "draft " if rows[0]["draft"] else ""
+            box["keep"] = True
+            return _fail(task, deps, f"the earlier changes were lost; the {draft}PR {rows[0]['url']} is still open",
+                         box["secrets"], box=box)
         box["changed"] = 0
         result, note = {"changed": 0}, "changed nothing, so there is no pull request"
     else:
@@ -2148,8 +2211,9 @@ def _nothing_to_hand_off(task, deps: Deps, box: dict, run_dir: str, head: str, b
         note = "nothing new since the pull request"
     deps.engine.add_live_event(task.id, "notice", {"text": note})
     deps.engine.add_live_event(task.id, "result", {"text": final})
-    if review is not None and "pr_url" in result and rows[0]["synced_at"] is None and result.get("branch"):
-        return review(result)
+    if review is not None and "pr_url" in result and rows[0]["synced_at"] is None:
+        # A crash right after the pull request row leaves no saved result.
+        return review({"branch": branch, "sha": head, "pushed": True, **result})
     return _end(task, deps, "done", box, result=result)
 
 
@@ -2181,12 +2245,13 @@ def _finish_pr(task, deps: Deps, box: dict, out, hb, host: str | None, gaps: lis
         deps.engine.store._db.execute(
             "INSERT INTO pull_requests(task, host, number, url, state, draft, head, opened) "
             "VALUES(?,?,?,?,'open',?,?,?) ON CONFLICT(task) DO UPDATE SET host=excluded.host, "
-            "number=excluded.number, url=excluded.url, state='open', draft=excluded.draft, head=excluded.head",
+            "number=excluded.number, url=excluded.url, state='open', draft=excluded.draft, head=excluded.head, "
+            "synced_at=NULL",  # a new hand off owes a pass
             (task.id, host, pr.number, pr.url, int(bool(gaps)), hb.sha, datetime.now(timezone.utc).isoformat()))
     if not gaps:
         return review(result) if review is not None else _end(task, deps, "done", box, result=result)
     if not deps.engine.store.query("SELECT auto_reopens FROM tasks WHERE id=?", (task.id,))[0]["auto_reopens"]:
-        box["reopen"], box["keep"] = proof.reopen_text(gaps), True
+        box["reopen"], box["keep"] = proof.reopen_text([mask(g, secrets) for g in gaps]), True
     draft = "draft " if out.draft else ""
     return _fail(task, deps, f"not proven finished: {'; '.join(gaps)}; {draft}PR {pr.url} is open", secrets,
                  box=box, result=result)
@@ -2271,6 +2336,14 @@ def _adversary(task, deps: Deps, box: dict, run_dir: str, cache, sb, cred, tokdi
         state = _pr_closed(task, deps, cred, pr["number"])
         if state:
             return over(state)
+        if task.agent != "claude":  # its sandbox has the run's agent key only
+            claude = get_adapter("claude")
+            key = _resolve_key(deps, task, claude.provider)
+            if not key:
+                return failed("this workspace has no Anthropic key; add it in Settings, Keys")
+            secrets.append(key)
+            other = get_adapter(task.agent).key_env
+            sb.env = {**{k: v for k, v in sb.env.items() if k != other}, **claude.env, claude.key_env_for(key): key}
         from slcloud import sandboxgit
         push_url = hostapi.push_url(task.repo)
         push_env = sandboxgit.git_env(cred, cred.name or cred.login, cred.email or "",
@@ -2346,6 +2419,10 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
     try:
         if complete and not review_on:
             return _end(task, deps, "done", box, result=task.result)
+        if complete:  # a pass is owed until one succeeds, also after this attempt fails and is nudged
+            with _writing(deps, task, box) as ours:
+                if ours:
+                    eng.store._db.execute("UPDATE pull_requests SET synced_at=NULL WHERE task=?", (task.id,))
         if require_pr:
             blocked = _baseline(task, deps, run_dir, box)  # before anything is cloned or spent
             if blocked is not None:
@@ -2556,6 +2633,7 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
             _start_proof(task, deps, box)
         turns = _agent_turns(task, deps, box, prompt=prompt, session=session)
         gaps: list[str] = []
+        lost: list[str] = []  # work the session branch does not hold, while it holds none itself
         reminders = 0
         while True:
             if turns.early is not None:
@@ -2571,19 +2649,33 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
                 break
             commit()
             head, base = _head_and_base(cache, run_dir, task, state["name"])
-            ended = _nothing_to_hand_off(task, deps, box, run_dir, head, base, final,
-                                         review if review_on else None)
-            if ended is not None:
-                return ended
-            gaps = _gaps(task, deps, run_dir, base, head)
+            branch = _PREFIX + names.slug(state["name"])
+            stray = _elsewhere(cache, sb, run_dir, head, base)
+            lost = stray if head == base or _is_ancestor(run_dir, head, base) else []
+            if lost:
+                gaps = [f"{s}, not on {branch}; merge them into it" for s in lost]
+            else:
+                if stray:
+                    eng.add_live_event(task.id, "notice",
+                                       {"text": mask(f"not part of {branch}: {'; '.join(stray)}", secrets)})
+                ended = _nothing_to_hand_off(task, deps, box, run_dir, head, base, final, branch,
+                                             review if review_on else None)
+                if ended is not None:
+                    return ended
+                gaps = _gaps(task, deps, run_dir, base, head)
             if not gaps or reminders == _REMINDERS:
                 break
             reminders += 1
             eng.add_live_event(task.id, "notice", {"text": mask("not finished yet: " + "; ".join(gaps), secrets)})
-            again, told = driver.session or res.session, proof.reminder(gaps)
+            again = driver.session or res.session
+            told = f"Not finished yet: {'; '.join(gaps)}." if lost else proof.reminder(gaps)
             if not _session_alive(deps, task, run_dir, again):
-                again, told = None, f"{task.prompt}\n\n{told}"
+                brief = reopen.brief(task, eng.events(task.id), told, plans, intro=reopen.INTRO_KEPT)
+                again, told = None, f"{_opening_hint(task.agent).lstrip()}\n\n{brief}"
             turns = _agent_turns(task, deps, box, prompt=told, session=again)
+        if lost:
+            box["keep"] = True  # the work is in the checkout only
+            return _fail(task, deps, "; ".join(gaps), secrets, box=box)
 
         def rename(old: str, new: str) -> str:
             with _writing(deps, task, box) as ours:

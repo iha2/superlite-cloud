@@ -445,3 +445,15 @@ def test_a_plan_or_question_pauses_at_once_with_work_still_running(env, monkeypa
     r = worker.run_task(env.eng.claim(), env.deps)
     assert time.monotonic() - began < 30
     assert (r.status, r.waiting_on) == ("waiting", waiting_on), r.error
+
+
+def test_an_error_turn_with_work_still_running_does_not_wait_for_it(env, monkeypatch):
+    monkeypatch.setattr(worker, "_PAUSE_GRACE", 0.5)
+    set_claude(env, FIRST + AUDIT +
+               "say({'type': 'result', 'session_id': 's_1', 'result': 'API Error: overloaded', 'is_error': True})\n"
+               "time.sleep(90)\n")
+    t = submit(env, "Fix the login redirect")
+    began = time.monotonic()
+    r = worker.run_task(t, env.deps)
+    assert time.monotonic() - began < 60
+    assert r.status == "failed" and "overloaded" in r.error

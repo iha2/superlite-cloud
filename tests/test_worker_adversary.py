@@ -27,7 +27,8 @@ REVIEW = textwrap.dedent('''
         sys.exit(0)
     log = os.path.join(tmp, "review.log")
     with open(log, "a") as f:
-        f.write(json.dumps({{"argv": sys.argv[1:], "prompt": text}}) + "\\n")
+        keys = sorted(k for k in os.environ if k.endswith("API_KEY"))
+        f.write(json.dumps({{"argv": sys.argv[1:], "prompt": text, "keys": keys}}) + "\\n")
     steps = json.load(open(os.path.join(tmp, "review.json")))
     actions = steps[min(len(open(log).readlines()), len(steps)) - 1]
     def say(o):
@@ -54,7 +55,7 @@ REVIEW = textwrap.dedent('''
         rows += ["- [x] item <!-- %s -->" % json.dumps(i) for i in items]
         open(".superlite/adversary/github.com-acme__web-7.md", "w").write("\\n".join(rows) + "\\n")
     say({{"type": "result", "session_id": "s_adv", "result": "Plan ready. Reply approve to start",
-         "is_error": False}})
+         "is_error": False, "total_cost_usd": 0.05, "usage": {{"input_tokens": 1, "output_tokens": 1}}}})
 ''')
 
 WAKE = "New on the pull request: comment by rev. Make one more pass."
@@ -213,3 +214,56 @@ def test_merged_pr_is_done_without_a_retry(run):
     assert r.status == "done", r.error
     assert passes(run) == [] and row(run, t.id, "pull_requests", "task")["state"] == "merged"
     assert "The pull request was merged; nothing more to check." in notices(run, t.id)
+
+
+def test_a_failed_wake_pass_is_still_owed_after_a_nudge(run):
+    review(run, ["list"])
+    t, r = go(run)
+    assert r.status == "done", r.error
+    review(run, ["die"])
+    wake(run, t.id)
+    assert again(run, t.id).status == "failed"
+    review(run, ["list"])
+    plan(run, [])  # the nudged build changes nothing
+    run.eng.reopen(t.id, run.chris, "go on")
+    r2 = again(run, t.id)
+    assert r2.status == "done", r2.error
+    assert len(passes(run)) == 4
+
+
+def test_crash_after_the_pull_request_row_still_gets_its_pass(run):
+    review(run, ["list"])
+    t, r = go(run)
+    assert r.status == "done", r.error
+    # as a worker dying right after the row was written: no saved result, no pass
+    run.store.exec("UPDATE pull_requests SET synced_at=NULL WHERE task=?", (t.id,))
+    run.store.exec("UPDATE tasks SET status='running', phase='building', result=NULL, worker='w9' WHERE id=?",
+                   (t.id,))
+    assert run.eng.recover(t.id, "w9", None) == "queued"
+    plan(run, [])
+    r2 = again(run, t.id)
+    assert r2.status == "done", r2.error
+    assert len(passes(run)) == 2 and r2.result["sha"] == r.result["sha"] and r2.result["pr_url"] == PR_URL
+
+
+def test_the_pass_of_another_agents_run_is_claude(run):
+    review(run, ["list"])
+    t, r = go(run)
+    assert r.status == "done", r.error
+    run.deps.vault.set("w1", "openai", "sk-openai-test-key")
+    run.store.exec("UPDATE tasks SET agent='codex' WHERE id=?", (t.id,))
+    wake(run, t.id)
+    r2 = again(run, t.id)
+    assert r2.status == "done", r2.error
+    assert len(passes(run)) == 2 and passes(run)[1]["keys"] == ["ANTHROPIC_API_KEY"]
+
+
+def test_cost_counts_the_build_session_once_after_a_pass(run):
+    review(run, ["list"])
+    t, r = go(run)
+    assert r.status == "done", r.error
+    plan(run, [])  # resumes s_abc, whose running total goes from 0.1 to 0.2
+    run.eng.reopen(t.id, run.chris, "thanks")
+    assert again(run, t.id).status == "done"
+    got = run.store.query("SELECT cost_usd FROM run_metrics WHERE task=?", (t.id,))[0]
+    assert got["cost_usd"] == pytest.approx(0.25)  # build 0.1, pass 0.05, nudge 0.1

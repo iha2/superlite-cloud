@@ -1,13 +1,15 @@
 """With require_pr: a run is done only with proof and an open pull request, and nothing starts that cannot be pushed."""
 import json
 import os
+import shutil
+import subprocess
 import textwrap
 import threading
 import time
 
 import pytest
 
-from slcloud import worker
+from slcloud import files, repocache, worker
 from slcloud.drivers.base import STYLE_NOTE
 from slcloud.errors import Rejected
 from test_githost_e2e import PR_URL, TOKEN, FakeGitHub, e2e  # noqa: F401 - fixture and fake host
@@ -15,7 +17,7 @@ from test_worker import env, submit, texts  # noqa: F401 - fixtures and helpers 
 
 # Each call takes the next list of actions from plan.json (the last one repeats).
 AGENT = textwrap.dedent('''
-    import json, os, sys, time
+    import json, os, subprocess, sys, time
     tmp = {tmp!r}
     text = json.loads(sys.stdin.readline())["message"]["content"]
     calls = os.path.join(tmp, "calls.log")
@@ -32,6 +34,33 @@ AGENT = textwrap.dedent('''
     say({{"type": "assistant", "session_id": "s_abc", "message": {{"content": [{{"type": "text", "text": "on it"}}]}}}})
     os.makedirs(".superlite/tests", exist_ok=True)
     open(".git/info/exclude", "a").write(".superlite/\\n")
+    def git(*a, cwd=None):
+        return subprocess.run(["git", "-c", "user.name=a", "-c", "user.email=a@x", *a], cwd=cwd, check=True,
+                              capture_output=True, text=True).stdout.strip()
+    def session():
+        return git("for-each-ref", "--format=%(refname:short)", "refs/heads/superlite/sessions")
+    if "side" in actions:
+        git("checkout", "-q", "-b", "side")
+    if "detach" in actions:
+        git("checkout", "-q", "--detach")
+    if "merge" in actions:
+        was = git("rev-parse", "HEAD")
+        git("checkout", "-q", session())
+        git("merge", "-q", was)
+    if "stray" in actions:
+        git("checkout", "-q", "-b", "side")
+        git("commit", "-q", "--allow-empty", "-m", "stray")
+        git("checkout", "-q", session())
+    if "worktree" in actions:
+        git("worktree", "add", "-q", "-b", "wt", ".superlite/wt")
+        open(".superlite/wt/new.py", "w").write("y = 1\\n")
+    if "upstream" in actions:
+        other, origin = os.path.join(tmp, "other"), os.path.join(tmp, "origin.git")
+        git("clone", "-q", origin, other)
+        git("commit", "-q", "--allow-empty", "-m", "theirs", cwd=other)
+        git("push", "-q", origin, "HEAD:refs/heads/theirs", cwd=other)  # not "origin": the pushurl is set
+        git("fetch", "-q", origin, "theirs")
+        git("branch", "theirs", "FETCH_HEAD")
     if "code" in actions:
         open("app.py", "a").write("x = %d\\n" % n)
     if "proof" in actions:
@@ -39,6 +68,10 @@ AGENT = textwrap.dedent('''
         json.dump({{"mode": "affected", "failed": 0, "passed": 1}}, open(".superlite/tests/summary.json", "w"))
         open(".superlite/metrics.jsonl", "a").write(json.dumps(
             {{"ev": "stop", "type": "superlite:final-reviewer", "t": time.time() * 1000, "last": "APPROVED"}}) + "\\n")
+    if "leak" in actions:
+        key = os.environ["ANTHROPIC_API_KEY"]
+        json.dump({{"mode": "affected", "failed": 1, "passed": 1, "failures": [key]}},
+                  open(".superlite/tests/summary.json", "w"))
     if "sleep" in actions:
         open(os.path.join(tmp, "asleep"), "w").close()
         time.sleep(60)
@@ -257,3 +290,87 @@ def test_without_require_pr_nothing_changes(run):
     _, r = go(run)
     assert r.status == "done", r.error
     assert len(calls(run)) == 1 and "final review" not in calls(run)[0]["prompt"]
+
+
+def test_a_reminder_to_a_gone_session_starts_with_the_brief(run, monkeypatch):
+    monkeypatch.setattr(worker, "_session_alive", lambda *a: False)
+    plan(run, ["code"], ["proof"])
+    _, r = go(run)
+    assert r.status == "done", r.error
+    second = calls(run)[1]
+    assert "--resume" not in second["argv"]
+    assert second["prompt"].startswith(worker._opening_hint("claude").lstrip())
+    assert "Original request:\nFix the login redirect" in second["prompt"] and "Not finished yet" in second["prompt"]
+
+
+def test_the_server_reopen_carries_no_secret(run):
+    plan(run, ["code", "leak"])
+    t, r = go(run)
+    assert r.status == "failed", r.error
+    from test_worker import KEY
+    got = row(run, t.id)
+    assert got["status"] == "queued" and "1 failing" in got["answer"] and KEY not in got["answer"]
+
+
+def session_branch(env, task_id):  # noqa: F811
+    return worker._PREFIX + worker.names.slug(row(env, task_id)["name"])
+
+
+@pytest.mark.parametrize("action,where", [("side", "commits are on side"),
+                                          ("detach", "commits are on a detached HEAD in ")])
+def test_commits_off_the_session_branch_are_told_then_merged(run, action, where):
+    plan(run, [action, "code", "proof"], ["merge", "proof"])
+    t, r = go(run)
+    assert r.status == "done", r.error
+    assert r.result["pr_url"] == PR_URL and len(calls(run)) == 2
+    told = calls(run)[1]["prompt"]
+    assert where in told and f"not on {session_branch(run, t.id)}; merge them into it" in told
+
+
+@pytest.mark.parametrize("actions,where", [(["side", "code", "proof"], "commits are on side"),
+                                           (["worktree", "proof"], "uncommitted changes are in the worktree ")])
+def test_work_left_elsewhere_fails_and_is_kept(run, actions, where):
+    plan(run, actions, [])
+    t, r = go(run)
+    assert r.status == "failed", r.result
+    assert where in r.error and f"not on {session_branch(run, t.id)}; merge them into it" in r.error
+    assert len(calls(run)) == 3 and run.http.posts() == []
+    assert os.path.isdir(os.path.join(run.deps.settings.work_dir, t.id))
+
+
+def test_a_nudge_after_work_left_elsewhere_goes_on(run):
+    plan(run, ["side", "code", "proof"], [], [], ["merge", "proof"])
+    t, r = go(run)
+    assert r.status == "failed", r.result
+    run.eng.reopen(t.id, run.chris, "merge it")
+    r2 = again(run, t.id)
+    assert r2.status == "done", r2.error
+    assert r2.result["pr_url"] == PR_URL
+
+
+def test_a_stray_branch_does_not_block_a_run_with_its_own_changes(run):
+    plan(run, ["stray", "code", "proof"])
+    t, r = go(run)
+    assert r.status == "done", r.error
+    assert r.result["pr_url"] == PR_URL and len(calls(run)) == 1
+    assert f"not part of {session_branch(run, t.id)}: commits are on side" in notices(run, t.id)
+
+
+def test_a_fetched_upstream_branch_is_still_changed_nothing(run):
+    plan(run, ["upstream", "proof"])
+    t, r = go(run)
+    assert r.status == "done", r.error
+    assert r.result == {"changed": 0} and len(calls(run)) == 1
+
+
+def test_rebuilt_from_the_base_with_an_open_draft_is_not_done(run):
+    plan(run, ["code"], ["code"], ["code"], ["proof"])
+    t, r = go(run)
+    assert r.status == "failed" and row(run, t.id)["status"] == "queued", r.error
+    cache = repocache.cache_for(run.deps.settings.data_dir, "w1", t.repo)
+    shutil.rmtree(os.path.join(run.deps.settings.work_dir, t.id))
+    for where, ref in [(cache.path, files.final_ref(t.id)), (run.origin, "refs/heads/" + r.result["branch"])]:
+        subprocess.run(["git", "-C", str(where), "update-ref", "-d", ref], check=True)
+    r2 = again(run, t.id)
+    assert r2.status == "failed", r2.result
+    assert r2.error == f"the earlier changes were lost; the draft PR {PR_URL} is still open"
