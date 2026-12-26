@@ -38,7 +38,7 @@ def plan_kind(path: str) -> str:
         return "review"
     if name.endswith(".feature.md"):
         return "feature"
-    if name.endswith(".proto.md"):
+    if name.endswith((".proto.md", ".notes.md", ".report.md")):
         return "other"
     return "machine"
 
@@ -198,10 +198,7 @@ def view_run(store: Store, who: Principal, ref: str, settings=None) -> dict:
 
 def _plans_of(cache, task: Task, sha: str) -> list[str]:
     """Plan documents the commit adds on top of the run's base."""
-    base = files.artifact_merge_base(cache, task.id, task.base, sha)
-    if not base:
-        return []
-    return [n for n in files.changed(cache, base, sha) if n.startswith("docs/plans/") and n.endswith(".md")]
+    return files.own_plans(cache, task.id, task.base, sha)
 
 
 def _mentioned(name: str, text: str) -> bool:
@@ -253,6 +250,11 @@ def plan_docs(store: Store, data_dir: str, who: Principal, ref: str) -> list[dic
                     plans = _plans_of(cache, task, sha)
                 except (RuntimeError, OSError):
                     plans = []
+            elif plans:
+                try:  # a row can have been recorded with the plans of a merged base
+                    plans = files.own_plans(cache, task.id, task.base, sha, plans)
+                except (RuntimeError, OSError):
+                    pass
             if not plans and on_plan:
                 try:
                     sha, plans = _base_plans(cache, task, sha)  # read them at the base they came from
