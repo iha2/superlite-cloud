@@ -187,10 +187,6 @@ def answer_for(answer: str, edited: list[str]) -> str:
             f"{', '.join(edited)}. Reread them before you build.")
 
 
-def _is_plan(path: str) -> bool:
-    return path.startswith("docs/plans/") and path.endswith(".md")
-
-
 def _pub_ref(task_id: str) -> str:
     return f"refs/published/{task_id}"
 
@@ -205,7 +201,7 @@ def _published(cache, task_id: str) -> str:
 # Every sha an attempt or a publish was about to push to the run's branch, written before the push: a
 # stop can end git after origin took it, and origin standing there is then still this run's work.
 def _pushed_path(deps, task_id: str) -> str:
-    return os.path.join(deps.settings.data_dir, "gitstate", task_id, "pushed")
+    return files.pushed_path(deps.settings.data_dir, task_id)
 
 
 def _pushed(deps, task_id: str, branch: str) -> list[str]:
@@ -294,14 +290,18 @@ def _gate(task, deps: Deps, cache, sb, branch: str, who: dict | None = None,
         _require(deps, task, box)
         cache.drop_ref(f"refs/runs/{task.id}")  # left by a hand back cut before its cleanup
         sha = cache.fetch_from(sb.run_dir, branch, into=files.gate_ref(task.id))
-        base = files.artifact_merge_base(cache, task.id, task.base, sha)
-        names_ = files.changed(cache, base, sha) if base else []
+        try:
+            cache.fetch()  # the agent may have merged a base newer than the cache's
+            fresh = True
+        except RuntimeError:  # origin unreachable: the cached base has to do
+            fresh = False
+        plans = files.own_plans(cache, task.id, task.base, sha, record=True, fresh=fresh,
+                                pushed=files.pushed_commits(deps.settings.data_dir, task.id))
         try:
             # Keep each gate reachable even after the run resumes.
             files._git(cache, ["update-ref", files.artifact_ref(task.id, sha), sha])
         except Exception:  # noqa: BLE001 - publishing the gate must not depend on extra refs
             _log.warning("Unable to retain gate artifact ref for task %s", task.id, exc_info=True)
-        plans = [p for p in names_ if _is_plan(p)]
         with _writing(deps, task, box) as ours:  # still under the cache lock: ref and row agree there
             if ours:
                 filestore.set_gate_sha(deps.engine.store, task.id, sha, plans)
@@ -587,13 +587,21 @@ def _keep_final(task, deps: Deps, cache, hb, box: dict) -> None:
         with cache.lock(), repocache.late():  # the record of work handed back, even as the worker stops
             if not _current(deps, task, box):  # it can have ended while this waited for the cache
                 return
+            try:
+                before = files._ref_sha(cache, files.final_ref(task.id))
+                if before:  # a reopened run: what it finished with is still its own work
+                    files._git(cache, ["update-ref", files.artifact_ref(task.id, before), before])
+            except Exception:  # noqa: BLE001 - recording this hand back must not depend on the last one
+                _log.warning("Unable to keep the earlier final commit of task %s", task.id, exc_info=True)
             repocache.run(["git", "-C", cache.path, "update-ref", files.final_ref(task.id), hb.sha],
                           capture_output=True, timeout=60, check=True)
             base = files.artifact_merge_base(cache, task.id, task.base, hb.sha)
             names_ = files.changed(cache, base, hb.sha) if base else None
+            plans = files.own_plans(cache, task.id, task.base, hb.sha, record=True,
+                                    fresh=bool(box.get("fetched")),
+                                    pushed=files.pushed_commits(deps.settings.data_dir, task.id))
         if names_ is not None:
             box["changed"] = len(names_)
-        plans = [p for p in names_ or [] if _is_plan(p)]
         with _writing(deps, task, box) as ours:
             if ours:
                 filestore.set_gate(deps.engine.store, task.id, hb.branch, hb.sha, hb.pushed, plans,
@@ -934,7 +942,10 @@ class _Watchdog:
 
 
 _PREVIEW_HINT = ("\n\nTo share a running server for testing, run `superlite-cli preview <port> [label]` "
-                 "after it listens on 0.0.0.0.")
+                 "after it listens on 0.0.0.0."
+                 "\n\nDo not push to the default branch or to the branch this run started from, even if you can, "
+                 "unless the request asks for it: keep your work on this run's own branch, which is handed "
+                 "back for you.")
 
 
 def _opening_hint(agent: str) -> str:
@@ -1084,12 +1095,14 @@ class _PushGuard:
                  record: Callable[[str, str], None] = lambda ref, branch: None,
                  fetched: Callable[[], None] = lambda: None):
         self._cache, self._check, self._record, self._fetched = cache, check, record, fetched
+        self.fresh = False  # has a fetch of origin worked?
 
     def __getattr__(self, name):
         return getattr(self._cache, name)
 
     def fetch(self) -> set[str]:
         branches = self._cache.fetch()
+        self.fresh = True
         self._fetched()
         return branches
 
@@ -2209,6 +2222,7 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
         eng.add_live_event(task.id, "result", {"text": final})
         result = {k: mask(v, secrets) if isinstance(v, str) else v
                   for k, v in dataclasses.asdict(hb).items()}
+        box["fetched"] = guarded.fresh
         _keep_final(task, deps, cache, hb, box)
         if not _current(deps, task, box):  # right before the pull request
             return abandon()

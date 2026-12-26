@@ -85,7 +85,7 @@ function planKind(path: string): PlanDoc["kind"] {
   const name = path.split("/").pop() ?? path;
   if (name.endsWith(".review.md")) return "review";
   if (name.endsWith(".feature.md")) return "feature";
-  if (name.endsWith(".proto.md")) return "other";
+  if (/\.(proto|notes|report)\.md$/.test(name)) return "other";
   return "machine";
 }
 
@@ -228,6 +228,19 @@ describe("run detail", () => {
     expect(screen.queryByText("Machine plan appears after approval")).toBeNull();
     fireEvent.click(screen.getByRole("tab", { name: "Machine plan" }));
     await screen.findByText("Machine heading");
+  });
+
+  it("notes_and_report_are_not_the_machine_plan", async () => {
+    setup({ status: "done" }, undefined, [
+      doc("docs/plans/a.notes.md", "# N"),
+      doc("docs/plans/a.report.md", "# Rep"),
+      doc("docs/plans/a.md", "# Machine heading"),
+    ]);
+    await tab("Plan");
+    await screen.findByText("Machine heading"); // first, so shown
+    expect(screen.getAllByRole("tab", { name: "Machine plan" }).length).toBe(1);
+    expect(screen.getByRole("tab", { name: "a.notes.md" })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "a.report.md" })).toBeTruthy();
   });
 
   it("machine_plan_hint_before_approval", async () => {

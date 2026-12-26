@@ -3,6 +3,7 @@ import json
 import pytest
 import test_worker as tw
 from test_worker import env, submit  # noqa: F401 - fixture
+from test_worker_files import origin_show
 from slcloud import previews, worker
 from slcloud.drivers import get_driver
 from slcloud.drivers.base import STYLE_NOTE
@@ -81,7 +82,7 @@ def test_preview_env_and_prompt_hint(env, monkeypatch):
     worker.run_task(t, env.deps)
     url = env.named.envs[0]["SLCLOUD_PREVIEW_URL"]
     assert url == f"http://{{id}}-{{port}}.preview.localhost:8787/".replace("{id}", t.id.removeprefix("t_"))
-    assert worker._PREVIEW_HINT.strip() == ("To share a running server for testing, run "
+    assert worker._PREVIEW_HINT.strip().startswith("To share a running server for testing, run "
         "`superlite-cli preview <port> [label]` after it listens on 0.0.0.0.")
 
 
@@ -252,3 +253,11 @@ def test_sandbox_sweep_clears_row_once_its_grace_has_passed(env):
     t[0] += env.deps.sandbox_sweep_every
     worker.loop_once(env.deps)
     assert previews.live_container(env.store, "t_crashed") is None
+
+
+def test_the_agent_is_told_not_to_push_to_the_base(env, monkeypatch):
+    _prep(env, monkeypatch)
+    t = worker.run_task(submit(env, "go"), env.deps)
+    assert t.status == "done", t.error
+    given = origin_show(env, f"{t.result['branch']}:out.txt")  # the prompt the fake agent got
+    assert "Do not push to the default branch or to the branch this run started from, even if you can" in given
