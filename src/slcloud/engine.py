@@ -110,6 +110,17 @@ class Task:
         return out
 
 
+def check_request(prompt: str, agent: str, orchestrator: str, name: str | None) -> str:
+    """The new run's name; raises for a request that is wrong by itself. No I/O, so every submit surface
+    calls it ahead of the baseline's network calls (which judge the repo first themselves)."""
+    if orchestrator not in ("ai", "human"):
+        raise ValueError("orchestrator must be ai or human")
+    get_adapter(agent)  # raises ValueError for an unknown agent
+    if orchestrator == "human" and agent != "claude":
+        raise ValueError("human orchestration requires claude")
+    return names.check_name(name) if name is not None else names.make_name(prompt)
+
+
 class Engine:
     worker_id: str | None = None  # the worker process claiming runs through this engine
 
@@ -162,13 +173,8 @@ class Engine:
 
     def submit(self, ws: str, repo: str, prompt: str, agent: str, base: str, *,
                owner: str, name: str | None = None, orchestrator: str = "ai") -> Task:
-        if orchestrator not in ("ai", "human"):
-            raise ValueError("orchestrator must be ai or human")
-        get_adapter(agent)  # raises ValueError for an unknown agent
-        if orchestrator == "human" and agent != "claude":
-            raise ValueError("human orchestration requires claude")
+        name = check_request(prompt, agent, orchestrator, name)
         repo = repos.canonical(repos.expand_shorthand(repo))
-        name = names.check_name(name) if name is not None else names.make_name(prompt)
         tid = "t_" + secrets.token_hex(6)
         now = _now()
         # One write transaction: a purge in another process comes wholly before it or finds all of it.

@@ -12,6 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse
 
 from . import learning, members, runs, runviews, stream
 from .config import Settings
+from .engine import check_request
 from .files_api import make_files_router
 from .errors import BadTransition, Forbidden, HandleTaken, NotFound, Rejected
 from .store import Store, unpurged
@@ -76,13 +77,14 @@ def create_app(settings: Settings, store: Store, engine, whoami) -> FastAPI:
         if not getattr(settings, "require_pr", False):  # with it on, no email is one of the listed problems
             members.require_email(store, p.workspace, p.member)
         agent = body.get("agent", "claude")
+        name, orchestrator = body.get("name"), body.get("orchestrator", "ai")
         # the owner is always the caller; a body "owner" is ignored
         try:
+            check_request(prompt, agent, orchestrator, name)
             base = resolve_base(store, None, settings, None, p.workspace, p.member, repo, agent,
                                 body.get("base") or "HEAD")
             t = engine.submit(p.workspace, repo, prompt, agent, base,
-                              owner=p.member, name=body.get("name"),
-                              orchestrator=body.get("orchestrator", "ai"))
+                              owner=p.member, name=name, orchestrator=orchestrator)
         except ValueError as e:  # bad name or unknown agent: the client's mistake, not a 500
             raise Rejected(str(e)) from None
         return t.public()

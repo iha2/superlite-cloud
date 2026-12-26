@@ -255,3 +255,25 @@ def test_real_baseline_passes_and_stores_the_real_branch(tmp_path):
 def test_api_null_base_means_the_default(env, fake):
     assert env.api.post("/api/tasks", json={"repo": URL, "prompt": "p", "base": None}).status_code == 200
     assert fake.calls[-1][4] == "HEAD"
+
+
+@pytest.mark.parametrize(("extra", "error"), [
+    ({"agent": "codex", "orchestrator": "human"}, "human orchestration requires claude"),
+    ({"agent": "nope"}, "unknown agent"),
+    ({"orchestrator": "robot"}, "orchestrator must be ai or human"),
+    ({"name": "Not A Name"}, "name must be"),
+])
+def test_wrong_request_is_refused_before_the_baseline(env, fake, extra, error):
+    fake.problems = BAD
+    body = {"repo": URL, "prompt": "p", **extra}
+    answers = [env.api.post("/api/tasks", json=body)]
+    web = login(env.web, "bob")
+    if extra.get("orchestrator") != "robot":  # the web takes anything but "ai" as human
+        answers.append(web.post("/web/api/runs", json={"orchestrator": "ai", **body}, headers=ORIGIN))
+    for r in answers:
+        assert r.status_code == 400 and error in r.json()["error"], r.text
+        assert "problems" not in r.json()
+    if "name" not in extra:  # MCP takes no name
+        out = env.tools["submit_task"](**body)
+        assert error in out["error"] and "problems" not in out
+    assert fake.calls == [] and runs_of(env) == []

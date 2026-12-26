@@ -8,6 +8,7 @@ import json
 from starlette.concurrency import run_in_threadpool
 
 from slcloud import auth, files, filestore, learning, members, repocache, runs
+from slcloud.engine import check_request
 from slcloud.errors import BadTransition, NotFound, Rejected
 
 try:  # mcp 1.x
@@ -52,6 +53,7 @@ def tools(engine, store, settings, whoami) -> dict:
         from slcloud.webapi.common import resolve_base
         if not getattr(settings, "require_pr", False):  # with it on, no email is one of the listed problems
             members.require_email(store, p.workspace, p.member)
+        check_request(prompt, agent, orchestrator, None)
         base = resolve_base(store, None, settings, None, p.workspace, p.member, repo, agent, base)
         t = engine.submit(p.workspace, repo, prompt, agent, base, owner=p.member,
                           orchestrator=orchestrator).public()

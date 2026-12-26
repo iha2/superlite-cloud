@@ -11,6 +11,7 @@ from starlette.concurrency import run_in_threadpool
 
 from slcloud import bundles, files, filestore, members, repocache, runs, runviews, stream
 from slcloud.bundles import make_bundle as _make_bundle
+from slcloud.engine import check_request
 from slcloud.errors import BadTransition, Forbidden, NotFound, Rejected
 
 from .common import ApiError, check_base, deps_of, need_session, problems_of, resolve_base, session_check
@@ -79,13 +80,14 @@ async def run_create(request: Request):
         row = store.query("SELECT email FROM members WHERE id=?", (who.member,))
         if not (row and row[0]["email"]):
             raise ApiError(400, members.NO_EMAIL_MSG)
-    agent = _s(b, "agent") or "claude"
+    agent, name = _s(b, "agent") or "claude", _s(b, "name") or None
+    orchestrator = "ai" if b.get("orchestrator") == "ai" else "human"
+    check_request(prompt, agent, orchestrator, name)
     base = await run_in_threadpool(resolve_base, store, d.get("vault"), d.get("settings"), d.get("http"),
                                    who.workspace, who.member, repo, agent, _s(b, "base") or "HEAD")
     t = await run_in_threadpool(
         d["engine"].submit, who.workspace, repo, prompt, agent, base,
-        owner=who.member, name=_s(b, "name") or None,
-        orchestrator="ai" if b.get("orchestrator") == "ai" else "human")
+        owner=who.member, name=name, orchestrator=orchestrator)
     return {"ref": t.id}
 
 
