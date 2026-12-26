@@ -280,6 +280,7 @@ def test_a_run_finished_earlier_keeps_its_plans_when_reopened_after_its_pr(penv,
     if known == "pushed":
         _forget_saved(cache, task)
     filestore.set_gate_sha(penv.store, task.id, again.sha, [PLAN])
+    penv.store.exec("UPDATE tasks SET reopens=1 WHERE id=?", (task.id,))
     assert _paths(penv, task) == [PLAN]  # a row that filtering would empty is kept
 
 
@@ -337,7 +338,7 @@ def test_a_commit_the_worker_pushed_is_the_runs_after_a_fast_forward_merge(penv)
 
 
 @pytest.mark.parametrize("how", ["merge", "squash"])
-def test_an_old_row_is_never_filtered_to_nothing(merged, how):
+def test_an_old_row_of_a_reopened_run_is_never_filtered_to_nothing(merged, how):
     """No pin, and its first commit forgotten: the run finished again after its pull request merged."""
     env, task, cache = merged  # noqa: F811
     sha, seed = filestore.get(env.store, task.id)["sha"], env.tmp / "seed"
@@ -350,7 +351,23 @@ def test_an_old_row_is_never_filtered_to_nothing(merged, how):
     with cache.lock():
         cache.fetch()
     filestore.set_gate_sha(env.store, task.id, cache.tip("again"), [PLAN])
+    env.store.exec("UPDATE tasks SET reopens=1 WHERE id=?", (task.id,))
     assert _paths(env, task) == [PLAN]
+
+
+@pytest.mark.parametrize("pinned", [True, False])
+def test_an_old_row_of_a_run_that_wrote_no_plan_lists_none(env, pinned):  # noqa: F811
+    task = gated(env)
+    _push_upstream(env)
+    _merge_main(env, task)
+    _step(env, task, "plan more", "waiting")
+    cache = cache_of(env, task)
+    _forget_saved(cache, task)
+    if not pinned:
+        cache.drop_ref(files.artifact_base_ref(task.id))
+    env.store.exec("UPDATE tasks SET waiting_on='question' WHERE id=?", (task.id,))  # no look at the base's plans
+    filestore.set_gate_sha(env.store, task.id, filestore.get(env.store, task.id)["sha"], [OTHER])
+    assert _paths(env, task) == []
 
 
 @pytest.mark.parametrize("how,back,plans", [

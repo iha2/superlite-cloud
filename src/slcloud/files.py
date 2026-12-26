@@ -78,10 +78,11 @@ def pushed_commits(data_dir: str, task_id: str) -> list[str]:
 
 
 def own_plans(cache, task_id: str, base: str, sha: str, recorded: list[str] | None = None,
-              record: bool = False, fresh: bool = False, pushed: list[str] | None = None) -> list[str]:
+              record: bool = False, fresh: bool = False, pushed: list[str] | None = None,
+              reopened: bool = False) -> list[str]:
     """The plan documents `sha` holds as the run's own work, without those it merged in from its base or
     from the default branch. Given `recorded`, that list without the ones merged in, or all of it
-    if none would be left.
+    if none would be left of a `reopened` run's.
 
     A commit is compared with the newest commit of those branches it picked up by merging or rebasing.
     What an earlier gate or final commit in its history added counts too: the base holds that work once
@@ -116,8 +117,9 @@ def own_plans(cache, task_id: str, base: str, sha: str, recorded: list[str] | No
         return [p for p in changed(cache, start, sha) if is_plan(p)] if start else []
     if recorded is None:
         return sorted(own)
-    # Nothing left means that the run's earlier commits were forgotten, not that it recorded no plan of its own.
-    return [p for p in recorded if p in own] or recorded
+    left = [p for p in recorded if p in own]
+    # Nothing left of a reopened run's list: an older version may have forgotten what it finished with first.
+    return left or (recorded if reopened else [])
 
 
 def _start_without_pin(cache, task_id: str, base: str, sha: str, pushed: list[str]) -> str:

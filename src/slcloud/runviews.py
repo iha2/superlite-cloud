@@ -254,7 +254,8 @@ def plan_docs(store: Store, data_dir: str, who: Principal, ref: str) -> list[dic
             elif plans:
                 try:  # a row can have been recorded with the plans of a merged base
                     plans = files.own_plans(cache, task.id, task.base, sha, plans,
-                                            pushed=files.pushed_commits(data_dir, task.id))
+                                            pushed=files.pushed_commits(data_dir, task.id),
+                                            reopened=bool(task.reopens))
                 except (RuntimeError, OSError, subprocess.TimeoutExpired):
                     pass
             if not plans and on_plan:
