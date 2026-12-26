@@ -587,9 +587,12 @@ def _keep_final(task, deps: Deps, cache, hb, box: dict) -> None:
         with cache.lock(), repocache.late():  # the record of work handed back, even as the worker stops
             if not _current(deps, task, box):  # it can have ended while this waited for the cache
                 return
-            before = files._ref_sha(cache, files.final_ref(task.id))
-            if before:  # a reopened run: what it finished with is still its own work
-                files._git(cache, ["update-ref", files.artifact_ref(task.id, before), before], check=False)
+            try:
+                before = files._ref_sha(cache, files.final_ref(task.id))
+                if before:  # a reopened run: what it finished with is still its own work
+                    files._git(cache, ["update-ref", files.artifact_ref(task.id, before), before])
+            except Exception:  # noqa: BLE001 - recording this hand back must not depend on the last one
+                _log.warning("Unable to keep the earlier final commit of task %s", task.id, exc_info=True)
             repocache.run(["git", "-C", cache.path, "update-ref", files.final_ref(task.id), hb.sha],
                           capture_output=True, timeout=60, check=True)
             base = files.artifact_merge_base(cache, task.id, task.base, hb.sha)
@@ -939,7 +942,10 @@ class _Watchdog:
 
 
 _PREVIEW_HINT = ("\n\nTo share a running server for testing, run `superlite-cli preview <port> [label]` "
-                 "after it listens on 0.0.0.0.")
+                 "after it listens on 0.0.0.0."
+                 "\n\nDo not push to the default branch or to the branch this run started from, even if you can, "
+                 "unless the request asks for it: keep your work on this run's own branch, which is handed "
+                 "back for you.")
 
 
 def _announce(task, deps: Deps, ev: dict, secrets: list[str] = ()) -> None:

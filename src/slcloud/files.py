@@ -93,19 +93,47 @@ def own_plans(cache, task_id: str, base: str, sha: str, recorded: list[str] | No
     reached the base before any gate or hand back recorded it (pushed there by the agent, or its pull
     request merged and the base merged back) counts as the base's; and a commit recorded with nothing
     kept (before `record` existed, or with origin down) that the base's first-parent line holds is
-    compared at the clone-time pin, which lists too much rather than too little."""
-    if recorded is not None and not _has(cache, artifact_base_ref(task_id)):
-        return recorded  # a run from before the pin: its merged work can look like the base's
+    compared at the clone-time pin, which lists too much rather than too little.
+
+    A run from before clone-time pins is compared from the newest base commit that it and all its known
+    commits hold."""
     start = artifact_merge_base(cache, task_id, base, sha)
-    if not start:
-        return [] if recorded is None else recorded
     try:
+        if not _has(cache, artifact_base_ref(task_id)):
+            found = _start_without_pin(cache, task_id, base, sha, pushed or [])
+            if not found and recorded is not None:
+                return recorded
+            start = found or start
+        if not start:
+            return [] if recorded is None else recorded
         own = _own_since(cache, task_id, base, sha, start, record, fresh, pushed or [])
     except (RuntimeError, subprocess.TimeoutExpired):
         # Never lose a gate, a final commit or a plan request to this: all plans since the clone.
         _log.warning("cannot tell task %s's own plans from its base's", task_id, exc_info=True)
-        return [p for p in changed(cache, start, sha) if is_plan(p)] if recorded is None else recorded
+        if recorded is not None:
+            return recorded
+        return [p for p in changed(cache, start, sha) if is_plan(p)] if start else []
     return sorted(own) if recorded is None else [p for p in recorded if p in own]
+
+
+def _start_without_pin(cache, task_id: str, base: str, sha: str, pushed: list[str]) -> str:
+    """Where a run that pinned no base started, as far as history tells: the newest commit on the base's
+    first-parent line (the default branch's, if the base is gone) in the history of `sha` and of every
+    known commit of the run. "" when that line holds one of them, as after a fast-forward merge."""
+    ref = next((r for r in (base, "HEAD") if _has(cache, r)), "")
+    if not ref:
+        return ""
+    line = _git(cache, ["rev-list", "--first-parent", ref]).stdout.split()
+    held = set(_git(cache, ["rev-list", sha]).stdout.split())
+    refs = [ln.split() for ln in _git(cache, [
+        "for-each-ref", "--format=%(refname) %(objectname)", f"refs/artifacts/{task_id}/", final_ref(task_id),
+        f"refs/published/{task_id}"]).stdout.splitlines()]
+    known = ({c for name, c in refs if "/picked/" not in name} | set(pushed)) & held | {sha}
+    if known & set(line):
+        return ""
+    for commit in known - {sha}:
+        held &= set(_git(cache, ["rev-list", commit]).stdout.split())
+    return next((c for c in line if c in held), "")
 
 
 def _own_since(cache, task_id: str, base: str, sha: str, start: str, record: bool,

@@ -300,6 +300,65 @@ def test_a_run_reopened_without_changes_keeps_its_plans_after_a_fast_forward_mer
     assert _paths(penv, done) == [PLAN]
 
 
+@pytest.mark.parametrize("error", [OSError("disk"), subprocess.TimeoutExpired("git", 120)])
+@pytest.mark.parametrize("step", ["rev-parse", "update-ref"])
+def test_failing_to_keep_the_earlier_final_still_records_the_new_one(penv, monkeypatch, step, error):  # noqa: F811
+    task = gated(penv)
+    cache, sha = cache_of(penv, task), filestore.get(penv.store, task.id)["sha"]
+    cache_ref = files.final_ref(task.id)
+    files._git(cache, ["update-ref", cache_ref, files.artifact_base_ref(task.id)])
+    old = files._ref_sha(cache, cache_ref)
+    real = files._git
+
+    def broken(cache, args, **kw):
+        if args[0] == step and args[-1] in (cache_ref, old):
+            raise error
+        return real(cache, args, **kw)
+
+    monkeypatch.setattr(files, "_git", broken)
+    box = {}
+    monkeypatch.setattr(worker, "_current", lambda *a: True)
+    hb = SimpleNamespace(sha=sha, branch="b", pushed=True, bundle="")
+    worker._keep_final(task, penv.deps, cache, hb, box)
+    monkeypatch.undo()
+    assert files._ref_sha(cache, cache_ref) == sha
+    assert box["changed"] > 0  # it went on to the plans and the row
+
+
+@pytest.mark.parametrize("how,back,plans", [
+    (None, False, [PLAN]), ("merge", False, [PLAN]), ("squash", False, [PLAN]),
+    ("merge", True, [PLAN]), ("squash", True, [PLAN]),
+    ("fast-forward", False, [OTHER, PLAN])])  # limit: the base's line holds the run's commits
+def test_rows_of_runs_without_a_pinned_base_are_filtered(merged, how, back, plans):
+    """Runs from before clone-time pins, also with their pull request merged and main merged back."""
+    env, task, cache = merged  # noqa: F811
+    sha, seed = filestore.get(env.store, task.id)["sha"], env.tmp / "seed"
+    _forget_saved(cache, task)
+    cache.drop_ref(files.artifact_base_ref(task.id))
+    if how:
+        _merge_pr(env, cache, sha, how)
+    if back:
+        files._git(cache, ["update-ref", files.artifact_ref(task.id, sha), sha])  # its earlier gate
+        git("checkout", "-q", "-b", "again", sha, cwd=seed)
+        git("merge", "-q", "--no-ff", "--no-edit", "main", cwd=seed)
+        git("push", "-q", env.origin, "again", cwd=seed)
+    with cache.lock():
+        cache.fetch()
+    sha = cache.tip("again") if back else sha
+    filestore.set_gate_sha(env.store, task.id, sha, [OTHER, PLAN])
+    assert _paths(env, task) == plans
+    if how != "fast-forward":
+        assert runviews._plans_of(cache, task, sha) == plans
+
+
+def test_a_run_without_a_pin_whose_base_branch_is_gone_uses_the_default_branch(merged):
+    env, task, cache = merged  # noqa: F811
+    sha = filestore.get(env.store, task.id)["sha"]
+    _forget_saved(cache, task)
+    cache.drop_ref(files.artifact_base_ref(task.id))
+    assert files.own_plans(cache, task.id, "deleted", sha, [OTHER, PLAN]) == [PLAN]
+
+
 def test_limit_a_plan_pushed_straight_to_the_base_counts_as_the_bases(penv):  # noqa: F811
     task = gated(penv)
     run_dir = os.path.join(penv.deps.settings.work_dir, task.id)
