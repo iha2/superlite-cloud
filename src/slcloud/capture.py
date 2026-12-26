@@ -8,7 +8,7 @@ from typing import Callable
 from slcloud.adapters import _ATLASSIAN_TOKEN, _LAST4_TOKENS, _SECRET, redact
 from slcloud.vault import mask
 
-MAX_TEXT = 4000
+MAX_THINKING = 4000  # thinking only: a reply is never cut
 SANDBOX_ROOT = "/work/"
 
 
@@ -69,7 +69,7 @@ class Capture:
 
     def _emit_text(self, kind: str, text: str) -> None:
         if text:
-            self._emit(kind, {"text": text[:MAX_TEXT]})
+            self._emit(kind, {"text": text[:MAX_THINKING] if kind == "thinking" else text})
 
     def _spans(self, joined: str) -> list[tuple[int, int]]:
         spans = [m.span() for m in _SECRET.finditer(joined)]

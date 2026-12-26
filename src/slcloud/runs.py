@@ -194,14 +194,19 @@ def me(store: Store, who: Principal) -> dict:
             "workspace": ws[0]["name"] if ws else who.workspace}
 
 
+DOING_MAX = 200  # the run list shows a preview; the event keeps the whole reply
+
+
 def _doing(kind: str, data: dict) -> str | None:
+    """What a run is doing, on one line."""
     if kind == "tool":
         text = f"{data.get('tool') or ''} {rel(data.get('target')) or ''}".strip()
     elif kind == "agent":
         text = f"{data.get('type') or ''}: {data.get('task') or ''}".strip(": ").strip()
     else:
-        text = str(data.get("text") or rel(data.get("path")) or rel(data.get("target")) or "").strip()
-    return text or None
+        text = str(data.get("text") or rel(data.get("path")) or rel(data.get("target")) or "")
+    text = " ".join(text.split())
+    return (text if len(text) <= DOING_MAX else text[:DOING_MAX - 1] + "\u2026") or None
 
 
 def live_runs(store: Store, who: Principal) -> list[dict]:

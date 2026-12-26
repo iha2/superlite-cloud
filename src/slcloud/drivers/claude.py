@@ -11,7 +11,7 @@ from collections.abc import Callable
 
 from slcloud.adapters import CLAUDE_ISOLATION
 from slcloud.drivers.agents import AgentTracker
-from slcloud.drivers.base import Driver, _count, _json
+from slcloud.drivers.base import STYLE_NOTE, Driver, _count, _json
 
 _TARGETS = ("file_path", "path", "command", "pattern", "url", "query")
 NO_WORKTREE_TOOLS = ("EnterWorktree", "ExitWorktree")
@@ -31,7 +31,7 @@ def headless_note(slug: str | None, workdir: str = "/work", orchestrator: str = 
                + ("a human can answer questions between turns. " if orchestrator == "human"
                   else "nobody can answer questions mid-run. "))
     note = _ai_note(slug, workdir, opening)
-    return note + " " + HUMAN_NOTE if orchestrator == "human" else note
+    return " ".join([note, *([HUMAN_NOTE] if orchestrator == "human" else []), STYLE_NOTE])
 
 
 def _ai_note(slug: str | None, workdir: str, opening: str) -> str:
