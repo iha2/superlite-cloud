@@ -197,9 +197,9 @@ def view_run(store: Store, who: Principal, ref: str, settings=None) -> dict:
     return out
 
 
-def _plans_of(cache, task: Task, sha: str) -> list[str]:
+def _plans_of(cache, task: Task, sha: str, pushed: list[str] | None = None) -> list[str]:
     """Plan documents the commit adds on top of the run's base."""
-    return files.own_plans(cache, task.id, task.base, sha)
+    return files.own_plans(cache, task.id, task.base, sha, pushed=pushed)
 
 
 def _mentioned(name: str, text: str) -> bool:
@@ -248,12 +248,13 @@ def plan_docs(store: Store, data_dir: str, who: Principal, ref: str) -> list[dic
                 raise NotFound("not found")
             if plans is None:
                 try:
-                    plans = _plans_of(cache, task, sha)
+                    plans = _plans_of(cache, task, sha, files.pushed_commits(data_dir, task.id))
                 except (RuntimeError, OSError, subprocess.TimeoutExpired):
                     plans = []
             elif plans:
                 try:  # a row can have been recorded with the plans of a merged base
-                    plans = files.own_plans(cache, task.id, task.base, sha, plans)
+                    plans = files.own_plans(cache, task.id, task.base, sha, plans,
+                                            pushed=files.pushed_commits(data_dir, task.id))
                 except (RuntimeError, OSError, subprocess.TimeoutExpired):
                     pass
             if not plans and on_plan:

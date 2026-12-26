@@ -64,8 +64,21 @@ def is_plan(path: str) -> bool:
     return path.startswith("docs/plans/") and path.endswith(".md")
 
 
+def pushed_path(data_dir: str, task_id: str) -> str:
+    """Where the worker lists the commits it was about to push for a run, a line each: sha, branch."""
+    return os.path.join(data_dir, "gitstate", task_id, "pushed")
+
+
+def pushed_commits(data_dir: str, task_id: str) -> list[str]:
+    try:
+        with open(pushed_path(data_dir, task_id)) as f:
+            return [line.split()[0] for line in f if line.strip()]
+    except OSError:
+        return []
+
+
 def own_plans(cache, task_id: str, base: str, sha: str, recorded: list[str] | None = None,
-              record: bool = False, fresh: bool = False) -> list[str]:
+              record: bool = False, fresh: bool = False, pushed: list[str] | None = None) -> list[str]:
     """The plan documents `sha` holds as the run's own work, without those it merged in from its base or
     from the default branch. Given `recorded`, that list without the ones merged in.
 
@@ -73,7 +86,8 @@ def own_plans(cache, task_id: str, base: str, sha: str, recorded: list[str] | No
     What an earlier gate or final commit in its history added counts too: the base holds that work once
     the run's pull request is merged. `record`, for a gate or hand back, keeps the commits found for
     `sha`, for when the branches have moved on. Without a `fresh` fetch of them it does so only when they
-    already hold `sha`, as they may be behind what the agent merged.
+    already hold `sha`, as they may be behind what the agent merged. `pushed` (see pushed_commits) names
+    more commits of the run, from before anything was kept.
 
     Limits, where history cannot tell the run's commits from the base's: a commit that
     reached the base before any gate or hand back recorded it (pushed there by the agent, or its pull
@@ -86,7 +100,7 @@ def own_plans(cache, task_id: str, base: str, sha: str, recorded: list[str] | No
     if not start:
         return [] if recorded is None else recorded
     try:
-        own = _own_since(cache, task_id, base, sha, start, record, fresh)
+        own = _own_since(cache, task_id, base, sha, start, record, fresh, pushed or [])
     except (RuntimeError, subprocess.TimeoutExpired):
         # Never lose a gate, a final commit or a plan request to this: all plans since the clone.
         _log.warning("cannot tell task %s's own plans from its base's", task_id, exc_info=True)
@@ -95,7 +109,7 @@ def own_plans(cache, task_id: str, base: str, sha: str, recorded: list[str] | No
 
 
 def _own_since(cache, task_id: str, base: str, sha: str, start: str, record: bool,
-               fresh: bool) -> set[str]:
+               fresh: bool, pushed: list[str]) -> set[str]:
     def revs(*args) -> list[str]:
         return _git(cache, ["rev-list", *args, "--not", start]).stdout.split()
 
@@ -140,7 +154,7 @@ def _own_since(cache, task_id: str, base: str, sha: str, start: str, record: boo
             _git(cache, ["update-ref", _picked_ref(task_id, sha, branch), against[branch]])
     now = plans(sha)
     own = {p for p, blob in now.items() if all(plans(c).get(p) != blob for c in against.values())}
-    for commit in (set(saved) | set(refs.values())) & set(revs(sha)) - {sha}:
+    for commit in (set(saved) | set(refs.values()) | set(pushed)) & set(revs(sha)) - {sha}:
         then = [plans(c) for c in compare_with(commit).values()]
         for p, blob in plans(commit).items():
             if p in now and all(t.get(p) != blob for t in then):

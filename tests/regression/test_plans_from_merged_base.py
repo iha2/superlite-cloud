@@ -249,13 +249,21 @@ def _forget_saved(cache, task):
             cache.drop_ref(ref)
 
 
-def test_a_run_finished_earlier_keeps_its_plans_when_reopened_after_its_pr(penv, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("known,plans", [
+    ("final", [PLAN]),  # finished once before this rule
+    ("pushed", [PLAN]),  # finished twice before it: the final ref holds the second commit only
+    (None, [])])  # limit: merged and brought back before the run recorded it
+def test_a_run_finished_earlier_keeps_its_plans_when_reopened_after_its_pr(penv, monkeypatch, known, plans):  # noqa: F811
     from test_worker import submit
     task = submit(penv, "build the login fix")
     done = worker.run_task(task, penv.deps)
     assert done.status == "done", done.error
     cache, sha, seed = cache_of(penv, task), done.result["sha"], penv.tmp / "seed"
     _forget_saved(cache, task)
+    if known != "final":
+        cache.drop_ref(files.final_ref(task.id))
+    if known != "pushed":
+        worker._drop_pushed(penv.deps, task.id)
     _merge_pr(penv, cache, sha, "squash")
     git("checkout", "-q", "-b", "again", sha, cwd=seed)  # reopened: the agent merges main and goes on
     git("merge", "-q", "--no-edit", "main", cwd=seed)
@@ -267,7 +275,29 @@ def test_a_run_finished_earlier_keeps_its_plans_when_reopened_after_its_pr(penv,
     again = SimpleNamespace(sha=cache.tip("again"), branch="again", pushed=True, bundle="")
     worker._keep_final(done, penv.deps, cache, again, {"fetched": True})
     assert files._ref_sha(cache, files.final_ref(task.id)) == again.sha
-    assert runviews._plans_of(cache, done, again.sha) == [PLAN]
+    pushed = files.pushed_commits(penv.deps.settings.data_dir, task.id)
+    assert runviews._plans_of(cache, done, again.sha, pushed) == plans
+    if known == "pushed":
+        _forget_saved(cache, task)
+    filestore.set_gate_sha(penv.store, task.id, again.sha, [PLAN])
+    assert _paths(penv, task) == plans
+
+
+def test_a_run_reopened_without_changes_keeps_its_plans_after_a_fast_forward_merge(penv, monkeypatch):  # noqa: F811
+    from test_worker import submit
+    done = worker.run_task(submit(penv, "build the login fix"), penv.deps)
+    assert done.status == "done", done.error
+    cache, sha = cache_of(penv, done), done.result["sha"]
+    _forget_saved(cache, done)
+    worker._drop_pushed(penv.deps, done.id)
+    _merge_pr(penv, cache, sha, "fast-forward")
+    with cache.lock():
+        cache.fetch()
+    monkeypatch.setattr(worker, "_current", lambda *a: True)
+    again = SimpleNamespace(sha=sha, branch="again", pushed=True, bundle="")
+    worker._keep_final(done, penv.deps, cache, again, {"fetched": True})
+    assert runviews._plans_of(cache, done, sha) == [PLAN]
+    assert _paths(penv, done) == [PLAN]
 
 
 def test_limit_a_plan_pushed_straight_to_the_base_counts_as_the_bases(penv):  # noqa: F811

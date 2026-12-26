@@ -201,7 +201,7 @@ def _published(cache, task_id: str) -> str:
 # Every sha an attempt or a publish was about to push to the run's branch, written before the push: a
 # stop can end git after origin took it, and origin standing there is then still this run's work.
 def _pushed_path(deps, task_id: str) -> str:
-    return os.path.join(deps.settings.data_dir, "gitstate", task_id, "pushed")
+    return files.pushed_path(deps.settings.data_dir, task_id)
 
 
 def _pushed(deps, task_id: str, branch: str) -> list[str]:
@@ -295,7 +295,8 @@ def _gate(task, deps: Deps, cache, sb, branch: str, who: dict | None = None,
             fresh = True
         except RuntimeError:  # origin unreachable: the cached base has to do
             fresh = False
-        plans = files.own_plans(cache, task.id, task.base, sha, record=True, fresh=fresh)
+        plans = files.own_plans(cache, task.id, task.base, sha, record=True, fresh=fresh,
+                                pushed=files.pushed_commits(deps.settings.data_dir, task.id))
         try:
             # Keep each gate reachable even after the run resumes.
             files._git(cache, ["update-ref", files.artifact_ref(task.id, sha), sha])
@@ -587,14 +588,15 @@ def _keep_final(task, deps: Deps, cache, hb, box: dict) -> None:
             if not _current(deps, task, box):  # it can have ended while this waited for the cache
                 return
             before = files._ref_sha(cache, files.final_ref(task.id))
-            if before and before != hb.sha:  # a reopened run: what it finished with is still its own work
+            if before:  # a reopened run: what it finished with is still its own work
                 files._git(cache, ["update-ref", files.artifact_ref(task.id, before), before], check=False)
             repocache.run(["git", "-C", cache.path, "update-ref", files.final_ref(task.id), hb.sha],
                           capture_output=True, timeout=60, check=True)
             base = files.artifact_merge_base(cache, task.id, task.base, hb.sha)
             names_ = files.changed(cache, base, hb.sha) if base else None
             plans = files.own_plans(cache, task.id, task.base, hb.sha, record=True,
-                                    fresh=bool(box.get("fetched")))
+                                    fresh=bool(box.get("fetched")),
+                                    pushed=files.pushed_commits(deps.settings.data_dir, task.id))
         if names_ is not None:
             box["changed"] = len(names_)
         with _writing(deps, task, box) as ours:
