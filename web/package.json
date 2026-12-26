@@ -27,7 +27,7 @@
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "@vitejs/plugin-react": "5.1.2",
-    "eslint": "^9",
+    "eslint": "^10",
     "eslint-config-next": "15.5.29",
     "jsdom": "31.2.0",
     "typescript": "^5",
