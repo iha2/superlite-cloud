@@ -157,16 +157,16 @@ export default function NewRunPage() {
           <TextInput label="Name" isOptional value={name} onChange={setName} />
         </HStack>
         {url && !current && <Text color="secondary">Checking that this run can open a pull request...</Text>}
-        {current?.failed && (
-          <HStack gap={3} align="center">
-            <Banner status="error" title={current.failed} />
-            <Button label="Check again" onClick={() => setRetry((n) => n + 1)} />
-          </HStack>
-        )}
+        {current?.failed && <Banner status="error" title={current.failed} />}
         {current?.result?.problems.map((p) => (
           <Banner key={p.code + p.what} status={p.blocks ? "error" : "warning"}
             title={`${sentence(p.what)} ${sentence(p.fix)}`} />
         ))}
+        {current && !clear && (
+          <HStack>
+            <Button label="Check again" onClick={() => setRetry((n) => n + 1)} />
+          </HStack>
+        )}
         <RadioList
           label="Orchestrator"
           value={orchestrator}

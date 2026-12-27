@@ -179,7 +179,37 @@ describe("run page across attempts", () => {
     expect(m(api.run).mock.calls.length).toBe(before + 1);
     await act(async () => late(detail("failed")));
     await tick(REFRESH_MS);
-    expect(m(api.run).mock.calls.length).toBe(before + 2);
+    expect(m(api.run).mock.calls.length).toBe(before + 2); // the second poll; its changed row is not fetched again
+    expect(screen.getByText("running")).toBeTruthy();
+  });
+
+  it("older_load_never_overwrites_the_reopen_the_poll_showed", async () => {
+    m(api.run).mockResolvedValue(detail("done"));
+    page();
+    await tick();
+    let late: (r: RunDetail) => void = () => {};
+    m(api.run)
+      .mockReturnValueOnce(new Promise<RunDetail>((res) => (late = res)))
+      .mockResolvedValue(detail("running"));
+    act(() => StubES.all[0].status("done", 1)); // starts a load() that stays in flight
+    await tick(REFRESH_MS);
+    expect(screen.getByText("running")).toBeTruthy();
+    await act(async () => late(detail("done")));
+    expect(screen.getByText("running")).toBeTruthy();
+    expect(screen.queryByText("done")).toBeNull();
+  });
+
+  it("unchanged_poll_keeps_a_load_in_flight", async () => {
+    m(api.run).mockResolvedValue(detail("done"));
+    page();
+    await tick();
+    let late: (r: RunDetail) => void = () => {};
+    m(api.run)
+      .mockReturnValueOnce(new Promise<RunDetail>((res) => (late = res)))
+      .mockResolvedValue(detail("done"));
+    act(() => StubES.all[0].status("done", 1));
+    await tick(REFRESH_MS);
+    await act(async () => late(detail("running")));
     expect(screen.getByText("running")).toBeTruthy();
   });
 

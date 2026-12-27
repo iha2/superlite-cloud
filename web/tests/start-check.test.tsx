@@ -112,6 +112,26 @@ describe("start check", () => {
     await waitFor(() => expect(startOff()).toBe(false));
     expect(screen.queryByText("request failed (network error)")).toBeNull();
   });
+
+  it("blocking problems offer one Check again, and hide while the new check runs", async () => {
+    check.mockResolvedValueOnce(ok([
+      problem({ code: "host", what: "Host unreachable", fix: "Retry" }),
+      problem({ code: "key", what: "No key", fix: "Add one" }),
+    ]));
+    let finish: (v: RunCheck) => void = () => {};
+    check.mockImplementationOnce(() => new Promise<RunCheck>((res) => { finish = res; }));
+    await open();
+    expect(await screen.findByText("No key. Add one.")).toBeTruthy();
+    expect(screen.getAllByRole("button", { name: "Check again" })).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+    expect(screen.queryByText("No key. Add one.")).toBeNull();
+    await waitFor(() => expect(check).toHaveBeenCalledTimes(2));
+    expect(screen.queryByText("No key. Add one.")).toBeNull();
+    expect(startOff()).toBe(true);
+    await act(async () => finish(ok()));
+    expect(startOff()).toBe(false);
+    expect(screen.queryByRole("button", { name: "Check again" })).toBeNull();
+  });
 });
 
 describe("starting branch", () => {
