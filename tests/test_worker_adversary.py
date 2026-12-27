@@ -42,8 +42,8 @@ REVIEW = textwrap.dedent('''
         open(os.path.join(tmp, "asleep"), "w").close()
         time.sleep(60)
     if "fix" in actions:
-        open("fix.txt", "a").write("fixed\\n")
-        subprocess.run(["git", "add", "-A", "fix.txt"], check=True)
+        open("fix.md", "a").write("fixed\\n")
+        subprocess.run(["git", "add", "-A", "fix.md"], check=True)
         subprocess.run(["git", "commit", "-qm", "adversary fix"], check=True)
     def sh(*a, cwd=None, **env):
         subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True, env={{**os.environ, **env}})
@@ -379,3 +379,34 @@ def test_a_nudge_marks_ready_after_a_pass_that_committed(run, monkeypatch):
     r3 = again(run, t.id)
     assert r3.status == "done", r3.error
     assert row(run, t.id, "pull_requests", "task")["draft"] == 0 and builds(run) == 5
+
+
+def test_the_background_limit_is_over_the_build_and_the_pass(run, monkeypatch):
+    given = []
+
+    class Spy(BackgroundWait):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            given.append(k.get("spent"))
+
+        def spent(self):
+            return 100.0 * len(given)
+
+    monkeypatch.setattr(worker, "BackgroundWait", Spy)
+    _, r = go(run)
+    assert r.status == "done", r.error
+    assert given == [0.0, 100.0]
+
+
+def test_the_pass_is_told_what_people_said_later(run):
+    plan(run, ["code", "proof"])  # also after the nudge: a new commit owes a new pass
+    t, r = go(run)
+    run.eng.reopen(t.id, run.chris, "also handle the footer")
+    r2 = again(run, t.id)
+    assert r2.status == "done", r2.error
+    assert "also handle the footer" in passes(run)[-1]["prompt"]
+    wake(run, t.id)
+    r3 = again(run, t.id)
+    assert r3.status == "done", r3.error
+    contract = passes(run)[-1]["prompt"].split("REQUEST-", 1)[1]
+    assert "also handle the footer" in contract and "Make one more pass" not in contract

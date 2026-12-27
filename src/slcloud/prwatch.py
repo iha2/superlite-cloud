@@ -51,6 +51,13 @@ def _stop(engine: Engine, task_id: str, state: str, text: str) -> None:
         engine.add_live_event(task_id, "notice", {"text": text})
 
 
+def _blind(engine: Engine, task_id: str, why: str, fix: str) -> None:
+    """Say once per outage that the watch cannot read the pull request."""
+    if engine.store.exec("UPDATE pull_requests SET blind=1 WHERE task=? AND blind=0", (task_id,)):
+        engine.add_live_event(task_id, "notice", {"text": (
+            f"Cannot read the pull request ({why}), so new comments no longer wake this run. {fix}")})
+
+
 def _epoch(text: str | None) -> float:
     try:
         return datetime.fromisoformat(text or "").timestamp()
@@ -89,10 +96,18 @@ def _check(engine: Engine, vault: Vault, http: Callable, now: float, row: dict) 
         return
     repo, member = found[0]["repo"], found[0]["member"]
     cred = GitCreds(engine.store, vault, None).for_run(member, hostapi.host_for_repo(repo))
-    if cred is None:
-        return  # connected again later: looked at then
+    if cred is None:  # connected again later: looked at then
+        _blind(engine, task_id, "no git host credential", "Connect one in Settings \u2192 Git hosts.")
+        return
     since = (row["synced_at"] or opened) - SLACK_S
-    pr = pullrequest.read_pr(cred, repo, row["number"], since, http)
+    try:
+        pr = pullrequest.read_pr(cred, repo, row["number"], since, http)
+    except pullrequest.PRError as e:  # an unreachable host or a 5xx passes by itself, as a rate limit does
+        if e.status in (401, 403, 404) and "rate limit" not in e.detail.lower():
+            _blind(engine, task_id, f"HTTP {e.status}",
+                   "Save a token with access to the repo in Settings \u2192 Git hosts.")
+        raise
+    engine.store.exec("UPDATE pull_requests SET blind=0 WHERE task=? AND blind=1", (task_id,))
     if pr["state"] != "open":
         _stop(engine, task_id, pr["state"], f"The pull request was {pr['state']}. No longer watching it.")
         return

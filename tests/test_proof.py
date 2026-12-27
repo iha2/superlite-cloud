@@ -2,6 +2,8 @@ import json
 import os
 import time
 
+import pytest
+
 from slcloud import proof
 
 SINCE = 1000.0
@@ -100,6 +102,18 @@ def test_paths_out_of_run_dir_not_followed(tmp_path):
 
 def test_docs_only_exempt(tmp_path):
     assert gaps(tmp_path, ["README.md", "docs/x.RST", ".superlite/plan.json"]) == []
+
+
+@pytest.mark.parametrize("name", ["requirements.txt", "requirements-dev.txt", "constraints.txt", "CMakeLists.txt",
+                                  "docs/requirements.txt", "docs/CMakeLists.txt", "data/words.txt", "notes.txt",
+                                  "docs.txt"])
+def test_these_txt_files_are_code(tmp_path, name):
+    assert gaps(tmp_path, [name], reviews=False) == ["no test run is recorded"]
+
+
+def test_these_txt_files_are_documentation(tmp_path):
+    assert gaps(tmp_path, ["docs/guide.txt", "a/doc/x/y.TXT", "README.txt", "LICENSE.txt", "NOTICE.txt",
+                           "pkg/CHANGELOG.txt", "AUTHORS.txt"]) == []
 
 
 def test_no_test_command_needs_review_only(tmp_path):

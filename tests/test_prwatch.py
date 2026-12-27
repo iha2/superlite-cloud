@@ -189,6 +189,46 @@ def test_ten_wakes_then_says_so(env):
     assert len(env.notices(tid)) == 1 and "10 times" in env.notices(tid)[0]
 
 
+def unreadable(env, monkeypatch, status, detail=""):
+    def read_pr(*a):
+        raise pullrequest.PRError(status, detail)
+
+    monkeypatch.setattr(pullrequest, "read_pr", read_pr)
+
+
+@pytest.mark.parametrize("status", [401, 403, 404])
+def test_a_pr_that_cannot_be_read_is_said_once_per_outage(env, monkeypatch, status):
+    tid = env.run()
+    with monkeypatch.context() as m:
+        unreadable(env, m, status)
+        env.sweep()
+        env.sweep(NOW + 301)
+    (said,) = env.notices(tid)
+    assert "no longer wake" in said and "Git hosts" in said
+    env.sweep(NOW + 602)  # readable again: silent
+    assert len(env.notices(tid)) == 1
+    unreadable(env, monkeypatch, status)
+    env.sweep(NOW + 903)
+    assert len(env.notices(tid)) == 2 and env.row(tid)["state"] == "open"
+
+
+def test_no_credential_is_said_once(env):
+    tid = env.run()
+    env.store.exec("DELETE FROM git_credentials")
+    env.sweep()
+    env.sweep(NOW + 301)
+    (said,) = env.notices(tid)
+    assert "no longer wake" in said and "Git hosts" in said
+
+
+@pytest.mark.parametrize("status, detail", [(500, ""), (502, ""), (429, ""), (403, "API rate limit exceeded")])
+def test_a_host_that_is_down_is_not_said(env, monkeypatch, status, detail):
+    tid = env.run()
+    unreadable(env, monkeypatch, status, detail)
+    env.sweep()
+    assert env.notices(tid) == []
+
+
 @pytest.mark.parametrize("status", ["running", "failed", "queued", "cancelled"])
 def test_only_done_runs(env, status):
     tid = env.run(status)

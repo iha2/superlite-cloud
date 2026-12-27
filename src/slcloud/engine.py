@@ -354,7 +354,7 @@ class Engine:
         return task
 
     def _move(self, task_id: str, status: str, fields: dict, *, before=None,
-              attempt: tuple | None = None) -> tuple[Task, str]:
+              attempt: tuple | None = None, said: dict | None = None) -> tuple[Task, str]:
         """Change the status under the lock; return the task and the status it left. With `attempt`,
         raise Superseded and write nothing unless that attempt still owns the run."""
         bad = set(fields) - FIELDS
@@ -387,7 +387,7 @@ class Engine:
                 db.execute(f"UPDATE tasks SET {', '.join(cols)} WHERE id=? AND status=?",
                            (status, _now(), *fields.values(), task_id, cur.status))
                 db.execute("INSERT INTO events(task,kind,data,at) VALUES(?,?,?,?)",
-                           (task_id, "status", json.dumps({"to": status}), _now()))
+                           (task_id, "status", json.dumps({"to": status, **(said or {})}), _now()))
                 task = self._load(task_id)
                 db.commit()
             except BaseException:
@@ -479,7 +479,12 @@ class Engine:
         cur = self.get(ws, task_id)
         if cur.status != "waiting":
             raise BadTransition(f"respond needs waiting, task is {cur.status}")
-        return self.transition(task_id, "queued", answer=answer, waiting_on=None)
+        # The answer stays in the log, redacted like a nudge: adversary's contract holds what people said.
+        from slcloud.adapters import redact
+        task, _ = self._move(task_id, "queued", {"answer": answer, "waiting_on": None},
+                             said={"answer": redact(str(answer)), "on": cur.waiting_on})
+        self._fire(task)
+        return task
 
     def cancel(self, ws: str, task_id: str) -> Task:
         self.get(ws, task_id)

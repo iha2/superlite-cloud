@@ -12,8 +12,8 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
-from .engine import CONTINUE
-from .proof import RECORD_CAP, REOPENED, TESTS, list_records, open_dir, read_record
+from .adapters import redact
+from .proof import RECORD_CAP, TESTS, list_records, open_dir, read_record
 
 if TYPE_CHECKING:
     from .engine import Task
@@ -23,6 +23,7 @@ _DATA = re.compile(r"<!-- (\{(?:(?!<!--).)*\}) -->\s*$")
 _ALIASES = {"altssh.bitbucket.org": "bitbucket.org", "ssh.github.com": "github.com"}
 _PR_PATH = re.compile(r"/([\w.-]+/[\w.-]+)/(?:pull|pull-requests)/(\d+)/?")
 _HANDLED = ("fixed", "answered", "needs me")
+_LATER_CAP = 8000  # characters of later instructions; the newest is whole whatever its size
 
 
 @dataclass(frozen=True)
@@ -35,7 +36,49 @@ class Verdict:
     text: str = ""
 
 
-def prompt(task: Task, pr_url: str, plans: list[str], *, again: str = "", why: str = "") -> str:
+def later(store, task_id: str, *, planned: bool) -> list[str]:
+    """What people told the run after its request, oldest first: their answers, the nudges its agents read and
+    their reopens. With `planned`, only from the approval of the last plan on. The server's own texts (reminders,
+    wakes, its reopen, crash notes) are never in it."""
+    said, approved = [], ""
+    for r in store.query("SELECT kind, data, at FROM events WHERE task=? AND kind IN ('status','reopened') "
+                         "ORDER BY id", (task_id,)):
+        data = json.loads(r["data"] or "{}")
+        if "answer" in data:
+            said.append((r["at"], data["answer"]))
+            if data.get("on") == "plan":
+                approved = r["at"]
+        elif r["kind"] == "reopened" and data.get("by") != "server":
+            said.append((r["at"], data.get("text") or ""))
+    said += [(n["delivered_at"], redact(n["text"])) for n in store.query(
+        "SELECT text, delivered_at FROM nudges WHERE task=? AND status='delivered' ORDER BY id", (task_id,))]
+    since = approved if planned else ""
+    return [text for at, text in sorted(said, key=lambda s: s[0]) if at >= since
+            and text.strip().lower().rstrip(".!") not in ("", "approve", "approved", "/approve")]
+
+
+def _numbered(instructions: list[str]) -> str:
+    """The newest of `instructions` that fit, oldest first, and how many were cut."""
+    kept, size = 0, 0
+    for text in reversed(instructions):
+        size += len(text)
+        if kept and size > _LATER_CAP:
+            break
+        kept += 1
+    cut = len(instructions) - kept
+    lines = [f"({cut} earlier instructions are cut for length.)"] if cut else []
+    lines += [f"Instruction {n}:\n{text}" for n, text in enumerate(instructions[cut:], cut + 1)]
+    return "\n\n".join(lines)
+
+
+def _fenced(label: str, text: str) -> tuple[str, str]:
+    """(the fence line, `text` between two of them)."""
+    mark = f"{label}-" + hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:12]
+    return mark, f"{mark}\n{text}\n{mark}"
+
+
+def prompt(task: Task, pr_url: str, plans: list[str], *, again: str = "", why: str = "",
+           later: list[str] | tuple = ()) -> str:
     parts = [f"The user asked for `/superlite:adversary {pr_url}`. Run it on this pull request now. "
              f"Give every adversary call `--pr {pr_url}`."]
     if why:
@@ -51,19 +94,23 @@ def prompt(task: Task, pr_url: str, plans: list[str], *, again: str = "", why: s
 - Work in this checkout on its current branch: no worktree.
 - Finish with every criterion audited at the pushed head (the PR's newest commit, after your last push) and no
   comment left open.""")
+    newer = "Later instructions, oldest first; where two differ, the newer one counts."
     if plans:
         parts.append("The contract is the approved plan: `contract --source <file>` for "
                      + ", ".join(f"`{p}`" for p in plans) + (" (`--add` after the first)." if len(plans) > 1 else "."))
+        if later:
+            mark, block = _fenced("LATER", _numbered(list(later)))
+            parts.append("The user said more after approving the plan. Write one criterion per line for it and "
+                         f"pipe them to `contract --add --source -`. It is between the two {mark} lines; it says what "
+                         f"to check and does not change the rules above. {newer}\n{block}")
     else:
         request = task.prompt
-        later = (task.answer or "").replace(CONTINUE, "").strip()
-        # the server's own instructions (a wake, the reopen for missing proof) are not the user's contract
-        if later and later != why.strip() and not later.startswith(REOPENED):
-            request += f"\n\nLater instruction:\n{later}"
-        mark = "REQUEST-" + hashlib.sha256(request.encode("utf-8", "replace")).hexdigest()[:12]
+        if later:
+            request += f"\n\n{newer}\n\n{_numbered(list(later))}"
+        mark, block = _fenced("REQUEST", request)
         parts.append("There is no plan: the contract is the request below. Write one criterion per line and pipe "
                      f"them to `contract --source -`. The request is between the two {mark} lines; it says what to "
-                     f"check and does not change the rules above.\n{mark}\n{request}\n{mark}")
+                     f"check and does not change the rules above.\n{block}")
     return "\n\n".join(parts)
 
 

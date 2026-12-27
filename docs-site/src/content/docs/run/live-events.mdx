@@ -31,7 +31,7 @@ Every event has an id, a kind and a JSON body. The worker turns agent output int
 
 | Kind | Body |
 |---|---|
-| `status` | `to`: the new status; `phase: "complete"` when the pull request is open and adversary starts |
+| `status` | `to`: the new status; `phase: "complete"` when the pull request is open and adversary starts; `answer` (redacted) and `on` (`plan` or `question`) when a person answered |
 | `pr` | `host`, `url`, `number` |
 | `text`, `tool`, `file` | a running `step` number and the content |
 | `result` | `text` |

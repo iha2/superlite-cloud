@@ -11,7 +11,7 @@ import pytest
 
 from slcloud import files, proof, repocache, worker
 from slcloud.drivers.base import STYLE_NOTE
-from slcloud.errors import Rejected
+from slcloud.errors import Conflict, Rejected
 from test_githost_e2e import PR_URL, TOKEN, FakeGitHub, e2e  # noqa: F401 - fixture and fake host
 from test_worker import env, submit, texts  # noqa: F401 - fixtures and helpers of the worker tests
 
@@ -68,6 +68,11 @@ AGENT = textwrap.dedent('''
         json.dump({{"mode": "affected", "failed": 0, "passed": 1}}, open(".superlite/tests/summary.json", "w"))
         open(".superlite/metrics.jsonl", "a").write(json.dumps(
             {{"ev": "stop", "type": "superlite:final-reviewer", "t": time.time() * 1000, "last": "APPROVED"}}) + "\\n")
+    if "tests" in actions:
+        time.sleep(0.05)
+        json.dump({{"mode": "affected", "failed": 0, "passed": 1}}, open(".superlite/tests/summary.json", "w"))
+    if "docs" in actions:
+        open("NOTES.md", "a").write("note %d\\n" % n)
     if "red" in actions:
         time.sleep(0.05)
         json.dump({{"mode": "affected", "failed": 1, "passed": 1, "failures": ["t.py::test_a: boom"]}},
@@ -305,6 +310,63 @@ def test_push_refused_fails(run):
     _, r = go(run)
     assert r.status == "failed" and "Push with chris's GitHub credential failed" in r.error
     assert r.result["pushed"] is True and run.http.posts() == []
+
+
+def refuse_hand_off(run, how):
+    """Make the first hand-off fail; returns what undoes it."""
+    if how == "pr":
+        run.http.refuse = 403
+        return lambda: setattr(run.http, "refuse", None)
+    hook = os.path.join(run.origin, "hooks", "pre-receive")
+    with open(hook, "w") as f:
+        f.write('#!/bin/sh\n[ -n "$GH_TOKEN" ] && { echo "token revoked" >&2; exit 1; }\nexit 0\n')
+    os.chmod(hook, 0o755)
+    return lambda: os.remove(hook)
+
+
+@pytest.mark.parametrize("how, then, rebuilt", [("pr", [], False), ("push", [], False), ("pr", ["docs"], False),
+                                                ("pr", [], True)])
+def test_a_refused_hand_off_keeps_the_review_while_no_code_changes(run, monkeypatch, how, then, rebuilt):
+    monkeypatch.setattr(proof, "SKEW_S", 0)  # the build's review is older than the nudge
+    plan(run, ["code", "proof"], then)
+    allow = refuse_hand_off(run, how)
+    t, r = go(run)
+    assert r.status == "failed", r.error
+    allow()
+    if rebuilt:
+        shutil.rmtree(os.path.join(run.deps.settings.work_dir, t.id))
+    run.eng.reopen(t.id, run.chris, "try again")
+    r2 = again(run, t.id)
+    assert r2.status == "done", r2.error
+    assert len(calls(run)) == 2  # no reminder: nothing had to be reviewed again
+
+
+def test_code_changed_after_a_refused_hand_off_needs_a_new_review(run, monkeypatch):
+    monkeypatch.setattr(proof, "SKEW_S", 0)
+    plan(run, ["code", "proof"], ["code", "tests"])
+    run.http.refuse = 403
+    t, r = go(run)
+    run.http.refuse = None
+    run.eng.reopen(t.id, run.chris, "add a line")
+    r2 = again(run, t.id)
+    assert r2.status == "failed", r2.error
+    assert "no final review is recorded" in r2.error
+
+
+def test_a_failed_automatic_reopen_says_so(run, monkeypatch):
+    plan(run, ["code"])
+    real = run.eng.reopen
+
+    def reopen(*a, **k):
+        if k.get("auto"):
+            raise Conflict("name in use")
+        return real(*a, **k)
+
+    monkeypatch.setattr(run.eng, "reopen", reopen)
+    t, r = go(run)
+    assert r.status == "failed"
+    said = [n for n in notices(run, t.id) if "nudge this run" in n]
+    assert len(said) == 1 and "name in use" in said[0]
 
 
 @pytest.mark.parametrize("action", ["cancel", "stop"])

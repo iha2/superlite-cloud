@@ -896,13 +896,19 @@ def _run_attempt(task, deps: Deps, box: dict):
 
 def _reopen_unproven(task, deps: Deps, text: str) -> None:
     """The one automatic reopen of a run that is not proven finished, in a fresh session."""
+    gen = getattr(task, "reopens", 0) or 0
     try:
         # Only while the row is still this attempt's: a person's own nudge wins.
         if deps.engine.store.exec("UPDATE tasks SET session=NULL WHERE id=? AND status='failed' "
-                                  "AND COALESCE(reopens,0)=?", (task.id, getattr(task, "reopens", 0) or 0)):
+                                  "AND COALESCE(reopens,0)=?", (task.id, gen)):
             deps.engine.reopen(task.id, "server", text, auto=True)
-    except Exception:  # noqa: BLE001 - the run stays failed, with its draft PR; a nudge reopens it
+    except Exception as e:  # noqa: BLE001 - the run stays failed, with its draft PR; a nudge reopens it
         _log.warning("Unable to reopen run %s", task.id, exc_info=True)
+        with contextlib.suppress(Exception):
+            if _same_gen(deps, task.id, gen):  # else someone else reopened it meanwhile
+                deps.engine.add_live_event(task.id, "notice", {"text": (
+                    f"Could not reopen this run by itself ({redact(str(e))[:200] or type(e).__name__}); "
+                    "nudge this run to finish it.")})
 
 
 def _finish(task, deps: Deps, run_dir: str, status: str | None, keep: bool, box: dict) -> None:
@@ -1995,7 +2001,8 @@ def _agent_turns(task: Task, deps: Deps, box: dict, *, prompt: str, session: str
 
     # The driver says when the agent's input is over; this only bounds how long its background work may run.
     wait = BackgroundWait(driver, kill_all, say, remind_s=_num(getattr(st, "background_remind_minutes", 15)) * 60,
-                          limit_s=_num(getattr(st, "background_max_hours", 2)) * 3600) if driver.lingers else None
+                          limit_s=_num(getattr(st, "background_max_hours", 2)) * 3600,
+                          spent=box.get("waited", 0.0)) if driver.lingers else None
     ticking = threading.Event()
 
     def tend() -> None:
@@ -2084,6 +2091,8 @@ def _agent_turns(task: Task, deps: Deps, box: dict, *, prompt: str, session: str
         ticking.set()
         watching.set()
         dog.stop()
+        if wait is not None:
+            box["waited"] = wait.spent()  # the limit is the attempt's, as the run cap is
     if not remember:  # no later attempt resumes this process: the next resume starts from the build's total
         driver.process_cost = _resume_cost(deps, task)
     sb.clear()  # the turn's container is gone; the preview is stopped
@@ -2278,8 +2287,13 @@ def _gaps(task, deps: Deps, run_dir: str, base: str, head: str) -> list[str]:
     since = datetime.fromisoformat(row["proof_since"]).timestamp() if row["proof_since"] else 0.0
     pr = deps.engine.store.query("SELECT head, draft FROM pull_requests WHERE task=?", (task.id,))
     result = task.result if isinstance(task.result, dict) else {}
-    # Nothing committed since a head that was proven: its review still counts.
-    if result.get("ready_owed") == head or (pr and pr[0]["head"] == head and not pr[0]["draft"]):
+    # No code committed since a commit that was proven: its review still counts, and a rebuilt
+    # checkout, which holds no records, has nothing to prove again.
+    proven = (result.get("proven"), pr[0]["head"] if pr and not pr[0]["draft"] else None)
+    if any(p and (p == head or _is_ancestor(run_dir, p, head) and not proof.code(_changed(run_dir, p, head)))
+           for p in proven):
+        if not proof.has_tests(run_dir):
+            return []
         since = 0.0
     return proof.missing(run_dir, _changed(run_dir, base, head), since, reviews=task.agent == "claude")
 
@@ -2310,8 +2324,6 @@ def _finish_pr(task, deps: Deps, box: dict, out, hb, host: str | None, gaps: lis
             (task.id, host, pr.number, pr.url, int(bool(out.draft or gaps)), hb.sha,
              datetime.now(timezone.utc).isoformat()))
     if not gaps:
-        if out.draft:  # proven, but the host kept it a draft: a nudge only has to mark it ready
-            result["ready_owed"] = hb.sha
         return review(result) if review is not None else _end(task, deps, "done", box, result=result)
     if not deps.engine.store.query("SELECT auto_reopens FROM tasks WHERE id=?", (task.id,))[0]["auto_reopens"]:
         box["reopen"], box["keep"] = proof.reopen_text([mask(g, secrets) for g in gaps]), True
@@ -2434,8 +2446,9 @@ def _adversary(task, deps: Deps, box: dict, run_dir: str, cache, sb, cred, tokdi
         plans = (filestore.get(eng.store, task.id) or {}).get("plans") or []
         started, again = time.time(), ""
         for last in (False, True):
+            later = adversary.later(eng.store, task.id, planned=bool(plans))
             turns = _agent_turns(task, deps, box, session=None, remember=False,
-                                 prompt=adversary.prompt(task, url, plans, again=again, why=why))
+                                 prompt=adversary.prompt(task, url, plans, again=again, why=why, later=later))
             if turns.early is not None:
                 return turns.early
             if _cancelled(task, deps):
@@ -2468,8 +2481,8 @@ def _adversary(task, deps: Deps, box: dict, run_dir: str, cache, sb, cred, tokdi
                 return failed(reason)
             again = mask(reason, secrets)
             eng.add_live_event(task.id, "notice", {"text": f"adversary did not finish: {again}; trying once more"})
-        if "ready_owed" in result:  # the pass's own commits are accepted with it
-            result = {**result, "ready_owed": tip}
+        if "proven" in result:  # the pass's own commits are accepted with it
+            result = {**result, "proven": tip}
         with _writing(deps, task, box) as ours:
             if not ours:
                 raise Superseded(f"run {task.id} moved on")
@@ -2833,6 +2846,11 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
         result = {k: mask(v, secrets) if isinstance(v, str) else v
                   for k, v in dataclasses.asdict(hb).items()}
         box["fetched"] = guarded.fresh
+        # The newest commit whose proof was complete, kept also when the hand off then fails: a nudge
+        # that changes no code needs no new review (`_gaps`).
+        proven = task.result.get("proven") if isinstance(task.result, dict) else None
+        if require_pr and (proven := hb.sha if not gaps else proven):
+            result["proven"] = proven
         _keep_final(task, deps, cache, hb, box)
         if not _current(deps, task, box):  # right before the pull request
             return abandon()

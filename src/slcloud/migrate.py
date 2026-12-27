@@ -79,6 +79,8 @@ OLD_COLUMNS = [("tasks", "orchestrator", "TEXT"), ("tasks", "waiting_on", "TEXT"
                ("workspaces", "purging", "TEXT"),
                ("tasks", "phase", "TEXT"), ("tasks", "needs_you", "INTEGER NOT NULL DEFAULT 0"),
                ("tasks", "auto_reopens", "INTEGER NOT NULL DEFAULT 0"), ("tasks", "proof_since", "TEXT"),
+               # 1 while the watch cannot read the pull request and has said so
+               ("pull_requests", "blind", "INTEGER NOT NULL DEFAULT 0"),
                ("repos", "start_branch", "TEXT")]
 PENDING_MOVES = "cache_moves.pending"  # meta key: raw-URL caches still to carry to their canonical path
 

@@ -131,8 +131,60 @@ def test_mark_ready_refused_keeps_draft():
 
 def test_reused_draft_with_gaps_stays_draft():
     http = gh_host(found=[{**NEW, "draft": True, "node_id": "PR_abc"}])
-    assert go(http, gaps=GAPS).draft is True
+    http.routes[("PATCH", "/pulls/7")] = (200, {})
+    out = go(http, gaps=GAPS)
+    assert out.draft is True and [k for k, _ in out.events] == ["pr"]
     assert not http.bodies("POST")
+
+
+OLD_BODY = "Opened by superlite-cloud for ada.\n\nNot finished. Missing:\n- an old gap\n\nMy note"
+NEW_BODY = ("Opened by superlite-cloud for ada.\n\nMy note\n\nNot finished. Missing:\n"
+            "- no final review\n- tests are older than the last change")
+
+
+def test_reused_ready_pr_with_gaps_goes_back_to_draft():
+    for body in (OLD_BODY, OLD_BODY.replace("\n", "\r\n"), NEW_BODY):
+        http = gh_host(found=[{**NEW, "draft": False, "node_id": "PR_abc", "title": "t", "body": body}])
+        http.routes[("PATCH", "/pulls/7")] = (200, {})
+        out = go(http, gaps=GAPS)
+        (asked,) = http.bodies("POST")
+        assert "convertPullRequestToDraft" in asked["query"] and asked["variables"] == {"id": "PR_abc"}
+        assert http.bodies("PATCH") == ([] if body == NEW_BODY else [{"body": NEW_BODY}])
+        assert out.draft is True and out.failed is None
+
+
+def test_reused_pr_that_cannot_be_a_draft_is_titled_not_finished():
+    no = (200, {"errors": [{"message": "Draft pull requests are not supported in this repository."}]})
+    http = gh_host(found=[{**NEW, "title": "t", "body": "hi"}], graphql=no)
+    http.routes[("PATCH", "/pulls/7")] = (200, {})
+    out = go(http, gaps=GAPS)
+    (patch,) = http.bodies("PATCH")
+    assert patch["title"] == "Not finished: t" and patch["body"].startswith("hi\n\nNot finished. Missing:\n- ")
+    assert out.draft is False and out.failed is None
+    assert out.events[-1][0] == "notice" and "not supported" in out.events[-1][1]["text"]
+
+
+def test_a_refused_update_of_a_reused_pr_is_a_notice():
+    for draft in (True, False):
+        http = gh_host(found=[{**NEW, "draft": draft, "node_id": "n", "title": "t", "body": "hi"}])
+        http.routes[("PATCH", "/pulls/7")] = (403, {"message": "Resource not accessible"})
+        out = go(http, gaps=GAPS)
+        assert out.draft is True and out.failed is None and out.pr.number == 7
+        assert out.events[-1][0] == "notice" and "Resource not accessible" in out.events[-1][1]["text"]
+
+
+@pytest.mark.parametrize("put, title", [
+    ([(200, {"draft": True})], None),
+    ([(200, {"draft": False}), (200, {})], "Not finished: t"),
+    ([(400, {"error": {"message": "draft is not supported"}}), (200, {})], "Not finished: t")])
+def test_reused_bitbucket_pr_with_gaps(put, title):
+    found = {**BBNEW, "title": "t", "description": OLD_BODY, "source": {"repository": {"full_name": "ws/r"}}}
+    http = bb_host(found=[found], put=list(put))
+    out = go(http, BB, "bitbucket", BBURL, gaps=GAPS)
+    sent = http.bodies("PUT")
+    assert sent[0] == {"title": "t", "description": NEW_BODY, "draft": True}
+    assert sent[1:] == ([] if title is None else [{"title": title, "description": NEW_BODY}])
+    assert out.draft is (title is None) and out.failed is None
 
 
 def test_reused_pr_other_base_kept():

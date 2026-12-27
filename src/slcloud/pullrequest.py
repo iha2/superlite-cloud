@@ -50,6 +50,8 @@ _MISSING = "\n\nNot finished. Missing:\n"
 _SETTINGS = "Fix the token in Settings \u2192 Git hosts, then nudge this run."
 _READY = ("mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) "
           "{ pullRequest { isDraft } } }")
+_UNREADY = ("mutation($id: ID!) { convertPullRequestToDraft(input: {pullRequestId: $id}) "
+            "{ pullRequest { isDraft } } }")
 
 
 def _split(repo_url: str) -> tuple[str, str, str]:
@@ -151,13 +153,62 @@ def open_pr(cred: RunCred, repo_url: str, branch: str, base: str, title: str, bo
 
 def _without_gaps(body: str) -> str:
     """The body without the list of what was missing; whatever else was written there stays."""
-    head, mark, rest = body.replace("\r\n", "\n").partition(_MISSING)
-    if not mark:
-        return body
-    lines = rest.split("\n")
-    while lines and lines[0].startswith("- "):
-        del lines[0]
-    return "\n".join([head, *lines]).rstrip()
+    text = body.replace("\r\n", "\n")
+    while _MISSING in text:
+        head, _, rest = text.partition(_MISSING)
+        lines = rest.split("\n")
+        while lines and lines[0].startswith("- "):
+            del lines[0]
+        text = "\n".join([head, *lines]).rstrip()
+    return body if text == body.replace("\r\n", "\n") else text
+
+
+def _graphql(http, cred: RunCred, query: str, data: dict) -> None:
+    out = _call(http, "POST", "https://api.github.com/graphql", cred,
+                {"query": query, "variables": {"id": data.get("node_id")}})
+    if out.get("errors"):
+        raise PRError(200, _detail(out, cred.token))
+
+
+def _why(e: Exception) -> str:
+    return (e.detail or str(e)) if isinstance(e, PRError) else type(e).__name__
+
+
+def _mark_unfinished(cred: RunCred, repo_url: str, pr: PR, data: dict, missing: str, http) -> str:
+    """A reused PR that is not proven: a draft again, or titled "Not finished:" where the host will not, with
+    the new list of what is missing. `data["draft"]` follows the host; returns why it is not a draft."""
+    path = _split(repo_url)[2]
+    title = data.get("title") or ""
+    marked = _NOT_FINISHED + title.removeprefix(_NOT_FINISHED)
+    key = "description" if pr.host == "bitbucket" else "body"
+    old = (data.get(key) or "").replace("\r\n", "\n")
+    body = _without_gaps(old) + missing
+    why = ""
+    if pr.host == "bitbucket":
+        url = f"https://api.bitbucket.org/2.0/repositories/{path}/pullrequests/{pr.number}"
+        try:
+            out = _call(http, "PUT", url, cred, {"title": title, key: body, "draft": True})
+            data["draft"] = bool(out.get("draft"))
+        except PRError as e:
+            if e.status not in (400, 422):
+                raise
+            why = _why(e)
+        if not data.get("draft"):
+            _call(http, "PUT", url, cred, {"title": marked, key: body})
+            return why or "drafts are not available"
+        return ""
+    changes = {key: body} if body != old else {}
+    if not data.get("draft"):
+        try:
+            _graphql(http, cred, _UNREADY, data)
+            data["draft"] = True
+        except PRError as e:
+            why = _why(e)
+            if marked != title:
+                changes["title"] = marked
+    if changes:
+        _call(http, "PATCH", f"https://api.github.com/repos/{path}/pulls/{pr.number}", cred, changes)
+    return why
 
 
 def _mark_ready(cred: RunCred, repo_url: str, pr: PR, data: dict, http) -> None:
@@ -172,12 +223,11 @@ def _mark_ready(cred: RunCred, repo_url: str, pr: PR, data: dict, http) -> None:
         if data.get("draft") or clean != title or changes:
             url = f"https://api.bitbucket.org/2.0/repositories/{path}/pullrequests/{pr.number}"
             _call(http, "PUT", url, cred, {"title": clean, "draft": False, **changes})
+            data["draft"] = False
         return
     if data.get("draft"):  # REST cannot undraft a pull request
-        out = _call(http, "POST", "https://api.github.com/graphql", cred,
-                    {"query": _READY, "variables": {"id": data.get("node_id")}})
-        if out.get("errors"):
-            raise PRError(200, _detail(out, cred.token))
+        _graphql(http, cred, _READY, data)
+        data["draft"] = False
     if clean != title:
         changes["title"] = clean
     if changes:
@@ -212,9 +262,10 @@ def hand_off(cred: RunCred | None, host: str | None, handle: str, repo_url: str,
     if not pushed:
         detail = mask(push_msg, [cred.token]).strip()
         return _no_pr(f"Push with {handle}'s {name} credential failed ({detail}): {tail(worker_pushed)}", _SETTINGS)
-    body = f"Opened by superlite-cloud for {handle}."
+    body, missing = f"Opened by superlite-cloud for {handle}.", ""
     if gaps:
-        body += _MISSING + "\n".join(f"- {' '.join(mask(g, [cred.token]).split())}" for g in gaps)
+        missing = _MISSING + "\n".join(f"- {' '.join(mask(g, [cred.token]).split())}" for g in gaps)
+        body += missing
     try:
         pr, data = _open(cred, repo_url, branch, base, f"superlite: {branch}", body, http, bool(gaps))
     except PRError as e:
@@ -230,7 +281,6 @@ def hand_off(cred: RunCred | None, host: str | None, handle: str, repo_url: str,
         why = f" {mask(str(e), [cred.token])[:200]}." if isinstance(e, Rejected) else ""
         return HandOff(_notice(text), f"{text}{why} Nudge this run to try again.")
     events = [("pr", {"host": pr.host, "url": pr.url, "number": pr.number})]
-    draft = bool(data.get("draft"))
     if pr.reused:
         into = ((data.get("base") or (data.get("destination") or {}).get("branch")) or {})
         into = into.get("ref") or into.get("name")
@@ -239,11 +289,18 @@ def hand_off(cred: RunCred | None, host: str | None, handle: str, repo_url: str,
         if not gaps:
             try:
                 _mark_ready(cred, repo_url, pr, data, http)
-                draft = False
-            except Exception as e:  # noqa: BLE001 - the PR is open; only the draft flag is left
-                why = (e.detail or str(e)) if isinstance(e, PRError) else type(e).__name__
-                events += _notice(f"Could not mark the pull request ready ({why}). Mark it ready on {name}.")
-    return HandOff(events, pr=pr, draft=draft)
+            except Exception as e:  # noqa: BLE001 - the PR is open; only its marks are left
+                left = "Mark it ready" if data.get("draft") else "Update its title and description"
+                events += _notice(f"Could not mark the pull request ready ({_why(e)}). {left} on {name}.")
+        else:
+            try:
+                why = _mark_unfinished(cred, repo_url, pr, data, missing, http)
+                if why:
+                    events += _notice(f"The pull request is not a draft ({why}); its title says Not finished.")
+            except Exception as e:  # noqa: BLE001 - the PR is open and the run says what is missing
+                events += _notice(f"Could not mark the pull request as not finished ({_why(e)}). "
+                                  f"Do it on {name}.")
+    return HandOff(events, pr=pr, draft=bool(data.get("draft")))
 
 
 # --- reading an open PR ---

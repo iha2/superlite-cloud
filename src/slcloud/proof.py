@@ -7,9 +7,12 @@ import json
 import os
 import stat
 from contextlib import suppress
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
-DOCS = (".md", ".mdx", ".txt", ".rst")
+DOCS = (".md", ".mdx", ".rst")
+# a .txt is documentation only under one of these folders or with one of these names
+_DOC_FOLDERS = {"docs", "doc"}
+_DOC_NAMES = {"readme", "license", "notice", "changelog", "authors"}
 REVIEWERS = ("final-reviewer", "package-reviewer")
 RECORD_CAP = 2 * 1024 * 1024
 SKEW_S = 60  # a review is timed by the container's clock, `since` by the host's
@@ -171,17 +174,31 @@ def _tests_gap(tests: tuple[float, dict] | None, edited: float) -> str:
     return ""
 
 
+def _documents(name: str) -> bool:
+    path = PurePosixPath(name.lower())
+    if path.suffix in DOCS:
+        return True
+    if path.suffix != ".txt" or path.name.startswith(("requirements", "constraints", "cmakelists")):
+        return False
+    return path.stem in _DOC_NAMES or not _DOC_FOLDERS.isdisjoint(path.parts[:-1])
+
+
+def code(names: list[str]) -> list[str]:
+    """The files of `names` whose change needs proof."""
+    return [n for n in names if not _documents(n) and not n.startswith(".superlite/")]
+
+
 def missing(run_dir: str, names: list[str], since: float, *, reviews: bool = True) -> list[str]:
     """What is not proven, as sentences for the agent and the user; [] when the finish is honest."""
-    code = [n for n in names if not n.lower().endswith(DOCS) and not n.startswith(".superlite/")]
-    if not code:
+    changed = code(names)
+    if not changed:
         return []
     tests = _newest_tests(run_dir)
     failures = tests[1].get("failures") if tests else None
     # run_tests' own words for it; a failing test that only mentions them is not the same
     no_command = (isinstance(failures, list) and bool(failures) and not tests[1].get("passed")
                   and all(str(f).startswith("no test command found") for f in failures))
-    gap = "" if no_command else _tests_gap(tests, _last_edit(run_dir, code))
+    gap = "" if no_command else _tests_gap(tests, _last_edit(run_dir, changed))
     out = [gap] if gap else []
     if reviews:
         review = _last_review(run_dir, since)

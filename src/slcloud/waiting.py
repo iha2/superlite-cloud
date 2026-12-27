@@ -25,15 +25,18 @@ def _what(running: list[tuple[str, str]]) -> str:
 
 class BackgroundWait:
     """The worker calls line() after each output line and tick() about every second from another thread. No
-    stdin write happens under the lock or on the reader. A nudge the agent reads restarts the clock."""
+    stdin write happens under the lock or on the reader. `spent` is what the attempt's earlier processes waited:
+    it counts towards the limit. A nudge the agent reads restarts the clock."""
 
     def __init__(self, driver: Driver, kill: Callable[[], None], say: Callable[[str], None], *, remind_s: float,
-                 limit_s: float, grace_s: float = 60, clock: Callable[[], float] = time.monotonic) -> None:
+                 limit_s: float, grace_s: float = 60, clock: Callable[[], float] = time.monotonic,
+                 spent: float = 0.0) -> None:
         self.driver, self._kill, self._say, self._clock = driver, kill, say, clock
         self.remind_s, self.limit_s, self.grace_s = remind_s, limit_s, grace_s  # 0 = off (remind, limit)
         self.gave_up = False  # the limit was reached: the work was stopped and a last turn asked for
         self.why: str | None = None  # why this killed the agent
         self._lock = threading.Lock()
+        self._before = spent  # what the earlier processes waited
         self._waited = 0.0  # waiting time of the waits that ended
         self._since: float | None = None  # the current wait's start
         self._reminded = False
@@ -43,6 +46,14 @@ class BackgroundWait:
     @property
     def waiting(self) -> bool:
         return self._since is not None
+
+    def spent(self) -> float:
+        """What the attempt has waited, this process and the earlier ones."""
+        with self._lock:
+            return self._before + self._total(self._clock())
+
+    def _total(self, now: float) -> float:
+        return self._waited + (now - self._since if self._since is not None else 0)
 
     def line(self) -> None:
         with self._lock:
@@ -71,7 +82,7 @@ class BackgroundWait:
             self._since = None
         if self.driver.in_turn and self.driver.nudges_read != self._read:
             self._read = self.driver.nudges_read
-            self._waited, self.gave_up = 0.0, False  # someone uses what runs: the clock starts afresh
+            self._before, self._waited, self.gave_up = 0.0, 0.0, False  # someone uses what runs: start afresh
         if not between or not (self.gave_up or self.driver.stopped and not running):
             self._quiet = None
         elif self._quiet is None:
@@ -87,8 +98,8 @@ class BackgroundWait:
             return self._kill
         if not running:
             return None
-        total = self._waited + (now - self._since if self._since is not None else 0)
-        if self.limit_s and total >= self.limit_s:
+        total = self._total(now)
+        if self.limit_s and self._before + total >= self.limit_s:
             self.gave_up = True
             if self.driver.stopped:  # started by a turn after the close: nothing can be written
                 self.why = f"stopped background work after {_took(self.limit_s)}: {_what(running)}"

@@ -25,14 +25,14 @@ class FakeProc:
 
 
 class Run:
-    def __init__(self, remind_s=900, limit_s=7200, grace_s=60):
+    def __init__(self, remind_s=900, limit_s=7200, grace_s=60, **kw):
         self.t, self.kills, self.said = 1000.0, 0, []
         self.proc = FakeProc()
         self.driver = get_driver("claude", lambda argv: self.proc)
         self.driver._clock = lambda: self.t
         self.driver.start("go")
         self.wait = BackgroundWait(self.driver, self.kill, self.said.append, remind_s=remind_s, limit_s=limit_s,
-                                   grace_s=grace_s, clock=lambda: self.t)
+                                   grace_s=grace_s, clock=lambda: self.t, **kw)
 
     def kill(self):
         self.kills += 1
@@ -395,3 +395,14 @@ def test_the_reminder_keeps_the_input_open_for_its_turn():
     assert run.driver.end_input() is False
     run.t += 2
     assert run.driver.end_input() is True  # no turn came
+
+
+def test_the_limit_counts_what_earlier_processes_waited():
+    first = waiting_run()
+    first.after(5000)
+    assert first.wait.spent() == 5000
+    later = waiting_run(spent=first.wait.spent())
+    later.after(2199)
+    assert later.said == ["still waiting for background work: npm run dev"]  # reminded by its own wait
+    later.after(1)
+    assert later.said[-1] == "stopped background work after 2 h: npm run dev"
