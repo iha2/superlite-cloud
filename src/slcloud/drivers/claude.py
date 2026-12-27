@@ -110,7 +110,9 @@ class ClaudeDriver(Driver):
         self._nested_tools: set[str] = set()  # tool_use ids of subagents' own calls
         self._nested: set[str] = set()  # their task ids: they report to the subagent, in no turn of ours
         self._reporting: set[str] = set()  # what was unreported when the current turn started
-        self._settled = False  # stdin was closed with a turn still owed: none came in the grace
+        self._withheld = False  # the last result gave no event: a turn was to follow
+        self._writing = False  # a nudge is being written
+        self._read_early = False  # claude echoed a nudge between turns: its turn is about to start
         self._quiet_since: float | None = None  # the last result, or what may start a turn since
         self._req = 0
         self.on_resume: Callable[[int], None] | None = None  # nudges the agent read, oldest first
@@ -131,9 +133,9 @@ class ClaudeDriver(Driver):
             return self._input_over()
 
     def _input_over(self) -> bool:
-        if self._quiet_since is None or self._in_turn or self._background or self._held:
+        if self._quiet_since is None or self._in_turn or self._background or self._held or self._writing:
             return False
-        if self._unreported or self._owed or any(n for _, n in self._sent):
+        if self._unreported or self._owed or self._read_early or any(n for _, n in self._sent):
             return self._clock() - self._quiet_since >= self.report_grace
         return True
 
@@ -142,13 +144,12 @@ class ClaudeDriver(Driver):
             if self.stopped or not self._input_over():
                 return False
             self.stopped = True
-            self._settled = bool(self._owed)
             return True
 
     @property
     def withheld(self) -> bool:
         with self._lock:
-            return self._settled and not self._in_turn
+            return self._withheld and not (self._in_turn or self._held or self._background)
 
     def start(self, prompt: str) -> None:
         with self._lock:
@@ -163,8 +164,7 @@ class ClaudeDriver(Driver):
             if self.stopped:  # the close was decided meanwhile
                 return "unsupported"
             self._sent.append(entry)  # before the write, so its echo always finds it
-            if self._quiet_since is not None:
-                self._quiet_since = self._clock()
+            self._writing = True
         try:
             with self._wlock:
                 self.proc.write(self.user_line(text))
@@ -173,6 +173,11 @@ class ClaudeDriver(Driver):
                 if entry in self._sent:
                     self._sent.remove(entry)
             raise
+        finally:
+            with self._lock:
+                self._writing = False
+                if self._quiet_since is not None:
+                    self._quiet_since = self._clock()
         try:
             self.tick()
         except Exception:  # noqa: BLE001 - the nudge is sent; the pump's next tick tries the move again
@@ -221,6 +226,7 @@ class ClaudeDriver(Driver):
             # can arrive between turns.
             if not self._in_turn and ((kind == "assistant" and top) or (kind == "system" and sub == "init")):
                 self._in_turn, self._turn_owed = True, set(self._owed)  # a turn starts
+                self._withheld = self._read_early = False
                 self._reporting = set(self._unreported)
             msg = e.get("message") if isinstance(e.get("message"), dict) else {}
             blocks = msg.get("content") if isinstance(msg.get("content"), list) else []
@@ -241,6 +247,8 @@ class ClaudeDriver(Driver):
                 text = _replayed_text(e)
                 if text is not None:
                     resumed = self._echoed(text) or None
+                    if resumed and not self._in_turn and self._quiet_since is not None:
+                        self._read_early, self._quiet_since = True, self._clock()
                 if top:
                     for b in blocks:
                         if isinstance(b, dict) and b.get("type") == "tool_result":
@@ -311,6 +319,7 @@ class ClaudeDriver(Driver):
                     self._owed -= self._turn_owed
                 self._unreported -= self._reporting
                 self._in_turn, self._turn_owed, self._reporting = False, set(), set()
+                self._withheld = self._read_early = False
                 self._quiet_since = self._clock()
         if resumed and self.on_resume is not None:
             self.on_resume(resumed)
@@ -405,6 +414,7 @@ class ClaudeDriver(Driver):
                 # A call a nudge moved still runs, or claude still owes the turn that reports its end:
                 # that turn follows, so this one is not the end. Errors are never deferred.
                 if (self._held or self._owed) and not e.get("is_error"):
+                    self._withheld = True
                     return []
             return [{"kind": "status", "status": "error" if e.get("is_error") else "done"}]
         msg = e.get("message")

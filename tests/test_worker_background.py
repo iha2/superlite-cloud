@@ -169,13 +169,20 @@ task('task_notification', status='completed')
 """
 
 
-@pytest.mark.parametrize("after, status", [("", "done"), ("sys.exit(1)\n", "failed")])
-def test_a_moved_call_that_ends_in_its_turn_does_not_hold_the_run(env, monkeypatch, after, status):
+UPDATED = "task('task_updated', patch={'is_backgrounded': True})\n"
+LATE_NO = ("say({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': m['request_id'],"
+           " 'response': {'backgrounded': False}}})\n")
+
+
+@pytest.mark.parametrize("told", [UPDATED, ""])  # claude may confirm the move only in its answer
+@pytest.mark.parametrize("after, status", [("", "done"), (LATE_NO, "done"), ("sys.exit(1)\n", "failed")])
+def test_a_moved_call_that_ends_in_its_turn_does_not_hold_the_run(env, monkeypatch, told, after, status):
     monkeypatch.setattr(ClaudeDriver, "report_grace", 0.5)
     env.deps.settings.run_idle_minutes = 0.2  # 12 s
     env.deps.settings.nudge_background_seconds = 0.01
     up = env.tmp / "up"
-    set_claude(env, f"UP = {str(up)!r}\n" + FIRST + MOVED_CALL + "result('all good')\n" + UNTIL_EOF + after)
+    set_claude(env, f"UP = {str(up)!r}\n" + FIRST + MOVED_CALL.replace(UPDATED, told) + "result('all good')\n"
+               + (after + UNTIL_EOF if after == LATE_NO else UNTIL_EOF + after))
     t = submit(env, "Fix the login redirect")
     th, _ = add_nudges(env, t, (up, "use v2"))
     r = worker.run_task(t, env.deps)
@@ -432,10 +439,43 @@ def test_a_nudge_taken_first_holds_the_close():
             assert not d.stopped
 
     d = ClaudeDriver(lambda argv: None)
+    d.report_grace = 0  # as under a very short idle limit
     d.proc = P()
     for e in (TURN, RESULT):
         d.observe(json.dumps(e))
     assert d.nudge("hi") == "queued"
+
+
+def test_a_failed_nudge_write_does_not_hold_the_close():
+    class P:
+        def write(self, text):
+            raise BrokenPipeError
+
+    d = ClaudeDriver(lambda argv: None)
+    d.proc = P()
+    for e in (TURN, RESULT):
+        d.observe(json.dumps(e))
+    with pytest.raises(BrokenPipeError):
+        d.nudge("hi")
+    assert d.input_over() is True
+
+
+def test_an_echo_before_the_turn_starts_holds_the_close():
+    class P:
+        def write(self, text):
+            pass
+
+    d, clock = ClaudeDriver(lambda argv: None), [1000.0]
+    d.proc, d._clock = P(), lambda: clock[0]
+    for e in (TURN, RESULT):
+        d.observe(json.dumps(e))
+    d.nudge("hi")
+    clock[0] += 3
+    d.observe(json.dumps(SENT))  # read, but no init or message yet
+    clock[0] += 3
+    assert d.input_over() is False
+    clock[0] += d.report_grace
+    assert d.input_over() is True  # no turn came: the echo was late, for the turn before
 
 
 def test_the_input_stays_open_for_the_turn_of_an_unread_nudge():
