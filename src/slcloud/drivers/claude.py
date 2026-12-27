@@ -69,12 +69,18 @@ class ClaudeDriver(Driver):
     `background_after` seconds or more while a nudge waits, the driver moves that call to the
     background (`background_tasks` control request): it keeps running and the agent reads the nudge
     at once. A turn that ends while such a call still runs is not the end of the run: claude starts a
-    new turn when the call finishes."""
+    new turn when the call finishes.
+
+    Between turns a message on stdin starts a new turn, so stdin stays open while background work runs (a
+    server may never end). With stdin open claude never exits by itself: `input_over` says when to close it."""
 
     name = "claude"
     lingers = True
     orchestrator = "ai"  # the worker sets it from the task
     background_after: float = 30  # the worker sets it from SLCLOUD_NUDGE_BACKGROUND_SECONDS; 0 = never
+    # Claude starts the turn for ended background work, or for a message, at once. The stream does not say
+    # whether it will (it may have used the result in the turn before), so stdin stays open this long for it.
+    report_grace: float = 5
 
     def __init__(self, *a, **kw) -> None:
         super().__init__(*a, **kw)
@@ -104,6 +110,7 @@ class ClaudeDriver(Driver):
         self._nested_tools: set[str] = set()  # tool_use ids of subagents' own calls
         self._nested: set[str] = set()  # their task ids: they report to the subagent, in no turn of ours
         self._reporting: set[str] = set()  # what was unreported when the current turn started
+        self._quiet_since: float | None = None  # the last result, or what may start a turn since
         self._req = 0
         self.on_resume: Callable[[int], None] | None = None  # nudges the agent read, oldest first
         self.on_notice: Callable[[str], None] | None = None
@@ -118,6 +125,14 @@ class ClaudeDriver(Driver):
         with self._lock:
             return bool(self._background or self._unreported)
 
+    def input_over(self) -> bool:
+        with self._lock:
+            if self._quiet_since is None or self._in_turn or self._background or self._held or self._owed:
+                return False
+            if self._unreported or any(n for _, n in self._sent):
+                return self._clock() - self._quiet_since >= self.report_grace
+            return True
+
     def start(self, prompt: str) -> None:
         with self._lock:
             self._sent.append((prompt, False))
@@ -129,6 +144,8 @@ class ClaudeDriver(Driver):
         entry = (text, True)
         with self._lock:
             self._sent.append(entry)  # before the write, so its echo always finds it
+            if self._quiet_since is not None:
+                self._quiet_since = self._clock()
         try:
             with self._wlock:
                 self.proc.write(self.user_line(text))
@@ -275,6 +292,7 @@ class ClaudeDriver(Driver):
                     self._owed -= self._turn_owed
                 self._unreported -= self._reporting
                 self._in_turn, self._turn_owed, self._reporting = False, set(), set()
+                self._quiet_since = self._clock()
         if resumed and self.on_resume is not None:
             self.on_resume(resumed)
         if notice and self.on_notice is not None:
@@ -300,6 +318,8 @@ class ClaudeDriver(Driver):
             self._background.discard(task_id)
             if task_id not in self._nested:
                 self._unreported.add(task_id)
+                if self._quiet_since is not None:
+                    self._quiet_since = self._clock()
                 self._reporting.discard(task_id)  # it ran again: the current turn reports its first end
         ended = {t for t in self._held if self._task_of.get(t) == task_id}
         self._held -= ended

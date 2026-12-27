@@ -1351,6 +1351,13 @@ def _kill(driver) -> None:
         driver.stop()
 
 
+def _close_input(driver) -> None:
+    """End a lingering agent's input, so it exits once its work is over. On another thread: closing waits
+    for a nudge write blocked on a full pipe."""
+    driver.stopped = True
+    threading.Thread(target=driver.stop, daemon=True).start()
+
+
 def _pump_nudges(task, deps: Deps, driver, stop: threading.Event, secrets: list[str],
                  cancel: threading.Event | None = None) -> None:
     eng, off = deps.engine, False
@@ -1451,6 +1458,8 @@ def _pump_nudges(task, deps: Deps, driver, stop: threading.Event, secrets: list[
                     eng.add_live_event(task.id, "notice", {"text": "nudges are off"})
             if hasattr(driver, "tick"):
                 driver.tick()  # a nudge still unread may now move a long tool call to the background
+            if getattr(driver, "lingers", False) and not driver.stopped and driver.input_over():
+                _close_input(driver)  # no turn came for the last background work; no line would tell the reader
         except Exception:  # noqa: BLE001 - polling must never kill the run
             pass
         stop.wait(deps.poll)
@@ -2092,11 +2101,10 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
                         end = None  # a later turn started: the last result is not the outcome
                     if cancel.is_set() or end == "error" or (end and not driver.lingers):
                         break
-                    if end and not driver.stopped:
-                        # claude exits once its background work is over; read until then. Its input is
-                        # closed on another thread: a nudge write blocked on a full pipe holds it up.
-                        driver.stopped = True
-                        threading.Thread(target=driver.stop, daemon=True).start()
+                    if end and not driver.stopped and driver.input_over():
+                        # Not while background work runs: it may never end (a preview's server), and a
+                        # nudge then starts a new turn. Claude exits once this is closed; read until then.
+                        _close_input(driver)
             finally:
                 stop.set()
                 pump.join(5)

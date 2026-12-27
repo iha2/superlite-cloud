@@ -54,8 +54,9 @@ def usage_of(result: object) -> dict | None:
 class Driver:
     name = ""
     supports_nudge = True
-    # True when the process can start new turns after a turn ends, even with its stdin closed (background
-    # work finishing): the worker then reads on to EOF, and asks `in_turn` whether a new turn started.
+    # True when the process can start new turns after a turn ends (background work finishing, or a nudge),
+    # the former even with its stdin closed: the worker then reads on to EOF, asks `in_turn` whether a new
+    # turn started, and closes stdin once `input_over()`.
     lingers = False
     in_turn = False
     unfinished = False  # background work still runs, or ended with no turn to report it yet
@@ -157,6 +158,11 @@ class Driver:
             return "unsupported"
         self.proc.write(self.user_line(text))
         return "delivered"
+
+    def input_over(self) -> bool:
+        """For a lingering driver: a turn ended and nothing is left that keeps the agent going, so its stdin
+        can be closed for it to exit."""
+        return True
 
     def stop(self) -> None:
         self.stopped = True

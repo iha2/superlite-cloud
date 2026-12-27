@@ -1,5 +1,6 @@
-"""claude -p with its stdin closed keeps running while background work (a subagent, Bash, Monitor) is
-going, and starts new turns as it finishes: the worker reads on to EOF, and the last turn counts."""
+"""claude -p keeps running while background work (a subagent, Bash, Monitor) is going, and starts new
+turns as it finishes: the worker reads on to EOF, and the last turn counts. Its stdin stays open while
+such work runs, so a nudge starts a new turn."""
 import json
 import threading
 import time
@@ -63,27 +64,96 @@ def test_killed_between_turns_fails(env):
     assert r.error == "agent was killed (exit -9), probably because the machine ran out of memory"
 
 
-def test_nudge_while_lingering_stays_queued(env):
-    closed = env.tmp / "stdin-closed"
-    set_claude(env, FIRST + AUDIT + WAIT + "while sys.stdin.readline():\n    pass\n"
-                            f"open({str(closed)!r}, 'w').close()\n"
-                            "time.sleep(1.5)\n" + SECOND)
-    t = submit(env, "Fix the login redirect")
+REPLY = """
+def reply():
+    m = json.loads(sys.stdin.readline())
+    say({'type': 'system', 'subtype': 'init', 'session_id': 's_1'})
+    say({'type': 'user', 'isReplay': True, 'session_id': 's_1', 'message': m['message']})
+    text('read: ' + m['message']['content'])
+    result('read: ' + m['message']['content'])
+"""
+
+
+def add_nudges(env, t, *steps):
+    """Add each (file, text) nudge once its file is there; returns the thread and the nudge ids."""
     added = []
 
     def nudge():
-        end = time.monotonic() + 20
-        while time.monotonic() < end and not closed.exists():
-            time.sleep(0.02)
-        added.append(env.eng.add_nudge(t.id, env.chris, "use v2"))
+        for path, text in steps:
+            end = time.monotonic() + 20
+            while time.monotonic() < end and not path.exists():
+                time.sleep(0.02)
+            added.append(env.eng.add_nudge(t.id, env.chris, text))
 
-    adder = threading.Thread(target=nudge)
-    adder.start()
+    th = threading.Thread(target=nudge)
+    th.start()
+    return th, added
+
+
+def nudge_status(env, nid):
+    return env.store.query("SELECT status FROM nudges WHERE id=?", (nid,))[0]["status"]
+
+
+def test_nudges_while_a_server_runs_start_new_turns(env):
+    """A background server (a plan preview) never ends: every nudge must still reach the agent."""
+    env.deps.settings.run_idle_minutes = 0.05  # 3 s: ends the run, as nothing else does
+    one, two = env.tmp / "one", env.tmp / "two"
+    set_claude(env, FIRST + REPLY + AUDIT + WAIT +
+               f"time.sleep(0.5)\nopen({str(one)!r}, 'w').close()\nreply()\n"
+               f"time.sleep(0.5)\nopen({str(two)!r}, 'w').close()\nreply()\ntime.sleep(30)\n")
+    t = submit(env, "Fix the login redirect")
+    th, added = add_nudges(env, t, (one, "use v2"), (two, "use v3"))
     r = worker.run_task(t, env.deps)
-    adder.join()
+    th.join()
+    assert r.status == "done", r.error
+    assert [nudge_status(env, n) for n in added] == ["delivered", "delivered"]
+    got = texts(env, t.id)
+    assert ("text", "read: use v2") in got and ("result", "read: use v3") in got
+    assert ("notice", "nudges are off") not in got
+    assert ("notice", "background work was stopped: no output for 0.05 min") in got
+
+
+def test_a_nudge_resets_the_idle_limit_of_a_lingering_run(env):
+    env.deps.settings.run_idle_minutes = 0.04  # 2.4 s; the nudge is answered 1.5 s in, the run goes on past it
+    up = env.tmp / "up"
+    set_claude(env, FIRST + REPLY + AUDIT + WAIT + f"time.sleep(1.5)\nopen({str(up)!r}, 'w').close()\nreply()\n"
+               "time.sleep(1.5)\ntask('task_notification', status='completed')\n" + SECOND)
+    t = submit(env, "Fix the login redirect")
+    th, _ = add_nudges(env, t, (up, "use v2"))
+    r = worker.run_task(t, env.deps)
+    th.join()
     assert r.status == "done", r.error
     assert ("result", "all good") in texts(env, t.id)
-    assert env.store.query("SELECT status FROM nudges WHERE id=?", (added[0],))[0]["status"] == "queued"
+
+
+UNTIL_EOF = "while sys.stdin.readline():\n    pass\n"
+
+
+@pytest.mark.parametrize("before, body", [
+    ("", UNTIL_EOF),
+    (AUDIT, "task('task_notification', status='completed')\n" + SECOND + UNTIL_EOF),
+    # ended during the turn: claude starts no turn for it, and says nothing more
+    (AUDIT + "task('task_notification', status='completed')\n", UNTIL_EOF),
+    # said to have ended between turns, and no turn follows
+    (AUDIT, "task('task_notification', status='completed')\n" + UNTIL_EOF),
+])
+def test_input_is_closed_once_no_background_work_is_left(env, monkeypatch, before, body):
+    monkeypatch.setattr(ClaudeDriver, "report_grace", 0.5, raising=False)
+    env.deps.settings.run_idle_minutes = 0.2  # 12 s
+    t, r = run(env, body, before)
+    assert r.status == "done", r.error
+    assert not any(k == "notice" and "no output" in str(v) for k, v in texts(env, t.id))
+
+
+def test_nudge_after_the_input_is_closed_stays_queued(env):
+    closed = env.tmp / "stdin-closed"
+    set_claude(env, FIRST + WAIT + UNTIL_EOF + f"open({str(closed)!r}, 'w').close()\ntime.sleep(1.5)\n")
+    t = submit(env, "Fix the login redirect")
+    th, added = add_nudges(env, t, (closed, "use v2"))
+    r = worker.run_task(t, env.deps)
+    th.join()
+    assert r.status == "done", r.error
+    assert nudge_status(env, added[0]) == "queued"
     assert ("notice", "nudges are off") not in texts(env, t.id)
 
 
@@ -255,6 +325,46 @@ RESULT = {"type": "result", "result": "ok", "is_error": False}
 ])
 def test_what_counts_as_unfinished_background_work(events, unfinished):
     assert track(*events).unfinished is unfinished
+
+
+SENT = {"type": "user", "isReplay": True, "message": {"role": "user", "content": "hi"}}
+
+
+@pytest.mark.parametrize("events, now, later", [
+    ([], False, False),  # no turn yet
+    ([TURN], False, False),
+    ([TURN, RESULT], True, True),
+    ([TURN, START, RESULT], False, False),  # still running
+    ([TURN, START, RESULT, ENDED], False, True),  # claude is about to start the turn that reports it
+    ([TURN, START, ENDED, RESULT], False, True),  # or it did so already
+    ([TURN, START, RESULT, ENDED, TURN], False, False),
+    ([TURN, START, RESULT, ENDED, TURN, RESULT], True, True),
+])
+def test_when_the_input_is_over(events, now, later):
+    d, clock = ClaudeDriver(lambda argv: None), [1000.0]
+    d._clock = lambda: clock[0]
+    for e in events:
+        d.observe(json.dumps(e))
+    assert d.input_over() is now
+    clock[0] += d.report_grace
+    assert d.input_over() is later
+
+
+def test_the_input_stays_open_for_the_turn_of_an_unread_nudge():
+    class P:
+        def write(self, text):
+            pass
+
+    d, clock = ClaudeDriver(lambda argv: None), [1000.0]
+    d.proc, d._clock = P(), lambda: clock[0]
+    d.observe(json.dumps(TURN))
+    d.nudge("hi")  # too late for this turn
+    d.observe(json.dumps(RESULT))
+    assert d.input_over() is False
+    for e in (TURN, SENT, START, RESULT):
+        d.observe(json.dumps(e))
+    clock[0] += 1000
+    assert d.input_over() is False  # that turn left a server running
 
 
 @pytest.mark.parametrize("depth", [{}, {"spawn_depth": 2}])
