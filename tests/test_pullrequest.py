@@ -1,3 +1,5 @@
+import pytest
+
 from slcloud.githost_types import RunCred
 from slcloud.pullrequest import hand_off
 
@@ -258,3 +260,17 @@ def test_member_push_failed_worker_push_failed_too():
     out = hand_off(CRED, "github", "ada", URL, BR, "main", False, "refused by origin", Fake(), worker_pushed=False)
     assert out[0][1]["text"] == ("Push with ada's GitHub credential failed (refused by origin): "
                                  "not pushed (handed back as a bundle), no PR opened.")
+
+
+@pytest.mark.parametrize("bitbucket", [False, True])
+def test_another_runs_pull_request_is_never_reused(bitbucket):
+    if bitbucket:
+        url = BBPR["links"]["html"]["href"]
+        found = {**BBPR, "source": {"repository": {"full_name": "ws/r"}}}
+        cred, repo, http = BBCRED, BBURL, BBFake([found])
+    else:
+        url = "https://github.com/o/r/pull/7"
+        cred, repo, http = CRED, URL, Fake([{"html_url": url, "number": 7}])
+    out = hand_off(cred, cred.host, "ada", repo, BR, "main", True, "", http, others={url})
+    assert out.pr is None and "another run" in out.failed
+    assert not [c for c in http.calls if c[0] != "GET"]

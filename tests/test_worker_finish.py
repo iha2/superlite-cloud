@@ -7,10 +7,11 @@ from types import SimpleNamespace
 import textwrap
 import threading
 import time
+from urllib.parse import unquote
 
 import pytest
 
-from slcloud import files, proof, repocache, worker
+from slcloud import files, filestore, names, proof, repocache, worker
 from slcloud.drivers.base import STYLE_NOTE
 from slcloud.errors import Conflict, Rejected
 from test_githost_e2e import PR_URL, TOKEN, FakeGitHub, e2e  # noqa: F401 - fixture and fake host
@@ -104,7 +105,8 @@ AGENT = textwrap.dedent('''
     if "sleep" in actions:
         open(os.path.join(tmp, "asleep"), "w").close()
         time.sleep(60)
-    say({{"type": "result", "session_id": "s_abc", "result": "all done", "is_error": False,
+    say({{"type": "result", "session_id": "s_abc", "is_error": False,
+         "result": "Reply approve to start" if "plan" in actions else "all done",
          "total_cost_usd": 0.1 * n, "usage": {{"input_tokens": 100, "output_tokens": 10}}}})
 ''')
 
@@ -872,3 +874,206 @@ def test_what_others_pushed_stays_accepted_so_a_rewrite_drops_it(run):
     assert r3.status == "done", r3.error
     assert "newer.py" in calls(run)[2]["files"] and "theirs.py" not in calls(run)[2]["files"]
     assert r3.result["sha"] == newer == row(run, t.id, "pull_requests", "task")["head"]
+
+
+class PerBranch(Host):
+    """A pull request per head branch, as the real host keeps them."""
+
+    def __init__(self):
+        super().__init__()
+        self.prs = {}
+
+    def __call__(self, method, url, headers, body):
+        if method == "POST" and url.endswith("/pulls"):
+            self.calls.append((method, url, headers, body))
+            n = 6 + len(self.posts())
+            self.prs[body["head"]] = {"html_url": f"https://github.com/acme/web/pull/{n}", "number": n,
+                                      "draft": bool(body.get("draft")), "node_id": "n1", "title": body["title"]}
+            return 201, self.prs[body["head"]]
+        if "/pulls?" in url:
+            self.calls.append((method, url, headers, body))
+            head = unquote(url.split("head=")[1]).split(":", 1)[1]
+            return 200, [self.prs[head]] if head in self.prs else []
+        return super().__call__(method, url, headers, body)
+
+
+def tip(env, branch):  # noqa: F811
+    return subprocess.run(["git", "-C", str(env.origin), "rev-parse", "--verify", "-q", f"refs/heads/{branch}"],
+                          capture_output=True, text=True).stdout.strip()
+
+
+def merged(env, task_id, branch):  # noqa: F811
+    """The run's pull request is merged and its branch deleted."""
+    env.http.prs.pop(branch, None)
+    env.store.exec("UPDATE pull_requests SET state='merged' WHERE task=?", (task_id,))
+    subprocess.run(["git", "-C", str(env.origin), "branch", "-q", "-D", branch], check=True)
+
+
+def named(env, name):  # noqa: F811
+    t = submit(env, "Fix the login redirect", name=name)
+    return t, worker.run_task(t, env.deps)
+
+
+def nudge(env, task_id):  # noqa: F811
+    env.eng.reopen(task_id, env.chris, "more")
+    return again(env, task_id)
+
+
+@pytest.fixture
+def hosted(run):
+    run.http = run.deps.githost_http = PerBranch()
+    return run
+
+
+@pytest.mark.parametrize("elsewhere", [False, True])
+def test_a_branch_a_later_run_took_is_not_the_earlier_runs(hosted, elsewhere):
+    run = hosted
+    a, ra = go(run)
+    branch = ra.result["branch"]
+    merged(run, a.id, branch)
+    b, rb = named(run, a.name)
+    assert rb.status == "done" and rb.result["branch"] == branch, rb.error
+    theirs, pr = tip(run, branch), dict(row(run, b.id, "pull_requests", "task"))
+    if elsewhere:  # the branch lives on the host: any workspace, any form of the address
+        run.store.exec("UPDATE tasks SET workspace='w2', repo='git@github.com:Acme/Web.git' WHERE id=?", (b.id,))
+    r = nudge(run, a.id)
+    assert r.status == "done", r.error
+    assert r.result["branch"] == f"{branch}-2" and r.result["pr_url"] not in (ra.result["pr_url"], pr["url"])
+    assert tip(run, branch) == theirs and dict(row(run, b.id, "pull_requests", "task")) == pr
+    assert theirs not in subprocess.run(["git", "-C", str(run.origin), "rev-list", r.result["branch"]],
+                                        capture_output=True, text=True, check=True).stdout.split()
+
+
+def test_the_newer_claim_on_a_reused_branch_keeps_it(hosted):
+    run = hosted
+    b, rb = go(run)
+    branch = rb.result["branch"]
+    merged(run, b.id, branch)
+    a, ra = named(run, b.name)
+    assert ra.result["branch"] == branch, ra.error
+    r = nudge(run, a.id)
+    assert r.status == "done" and r.result["branch"] == branch and r.result["pr_url"] == ra.result["pr_url"], r.error
+    theirs = tip(run, branch)
+    r = nudge(run, b.id)
+    assert r.status == "done" and r.result["branch"] == f"{branch}-2" and tip(run, branch) == theirs, r.error
+
+
+def claims(env, branch):  # noqa: F811
+    """Another run, whose row says it has `branch`."""
+    other = env.eng.submit("w1", env.remote, "other", "claude", "main", owner=env.chris, name="b_side")
+    env.store.exec("UPDATE tasks SET status='done', result=? WHERE id=?",
+                   (json.dumps({"branch": branch, "pushed": True}), other.id))
+    subprocess.run(["git", "-C", str(env.origin), "branch", "-q", "-f", branch, "main"], check=True)
+    return others_push(env, branch)
+
+
+def test_a_branch_taken_while_the_run_builds_is_left_alone(hosted, monkeypatch):
+    run = hosted
+    a, ra = go(run)
+    branch = ra.result["branch"]
+    merged(run, a.id, branch)
+    real, theirs = worker._agent_turns, []
+
+    def turns(*args, **kwargs):
+        got = real(*args, **kwargs)
+        theirs.append(claims(run, branch))
+        return got
+
+    monkeypatch.setattr(worker, "_agent_turns", turns)
+    r = nudge(run, a.id)
+    assert r.status == "done", r.error
+    assert r.result["branch"] == f"{branch}-2" and tip(run, branch) == theirs[0]
+
+
+def test_a_branch_claimed_just_before_the_push_is_left_alone(hosted, monkeypatch):
+    run = hosted
+    a = submit(run, "Fix the login redirect")
+    branch = f"superlite/sessions/{names.slug(a.name)}"
+    real, taken = repocache.RepoCache.fetch_from, []
+
+    def fetch_from(cache, run_dir, name, into):
+        sha = real(cache, run_dir, name, into=into)
+        if into == f"refs/runs/{a.id}" and not taken:  # after the clash check: about to push, not there yet
+            other = run.eng.submit("w1", run.remote, "other", "claude", "main", owner=run.chris, name="b_side")
+            worker._record_push(run.deps, cache, other.id, into, branch)
+            taken.append(other.id)
+        return sha
+
+    monkeypatch.setattr(repocache.RepoCache, "fetch_from", fetch_from)
+    r = worker.run_task(a, run.deps)
+    assert taken and r.status == "done", r.error
+    assert r.result["branch"] == f"{branch}-2" and not tip(run, branch)
+
+
+@pytest.mark.parametrize("during", [False, True])
+def test_the_pass_of_a_run_whose_branch_was_taken_pushes_nothing(hosted, monkeypatch, during):
+    run = hosted
+    a, ra = go(run)
+    branch = ra.result["branch"]
+    run.deps.settings.adversary = True
+    real, theirs = worker._agent_turns, []
+
+    def turns(*args, **kwargs):
+        got = real(*args, **kwargs)
+        theirs.append(claims(run, branch))
+        return got
+
+    if during:
+        monkeypatch.setattr(worker, "_agent_turns", turns)
+    else:
+        theirs.append(claims(run, branch))
+    run.eng.reopen(a.id, "server", "wake", phase="complete")
+    r = again(run, a.id)
+    assert r.status == "failed" and "another run" in r.error, r.error
+    assert tip(run, branch) == theirs[0] and r.result["sha"] == ra.result["sha"]
+    assert len(calls(run)) == (2 if during else 1)
+
+
+def publish(env, task_id):  # noqa: F811
+    filestore.request_publish(env.store, task_id)
+    assert worker.publish_pending(env.deps)
+    return filestore.get(env.store, task_id)["pushed"]
+
+
+def test_a_refused_plan_publish_does_not_take_another_runs_branch(hosted):
+    run = hosted
+    plan(run, ["code", "proof"], ["code", "plan"], ["code", "proof"])
+    a, ra = go(run)
+    branch = ra.result["branch"]
+    b, rb = named(run, a.name)
+    assert rb.status == "waiting", rb.error
+    assert publish(run, b.id) is False
+    run.eng.cancel("w1", b.id)
+    r = nudge(run, a.id)
+    assert r.status == "done" and r.result["branch"] == branch, r.error
+
+
+def test_a_branch_published_at_a_plan_with_nothing_committed_is_the_runs(hosted):
+    run = hosted
+    plan(run, ["plan"], ["push theirs.py", "code", "proof"], ["proof"])
+    t, r = go(run)
+    assert r.status == "waiting", r.error
+    assert publish(run, t.id) is True
+    branch = f"superlite/sessions/{names.slug(t.name)}"
+    run.eng.respond("w1", t.id, "approve")
+    r = again(run, t.id)
+    assert r.status == "failed" and f"{branch} moved" in r.error, r.error
+    r = nudge(run, t.id)
+    assert r.status == "done", r.error
+    assert r.result["branch"] == branch and "theirs" in subjects(run, branch)
+
+
+def test_an_automatic_reopen_leaves_a_newer_generation_alone(run, monkeypatch):
+    plan(run, ["code"])
+    real = run.eng.reopen
+
+    def reopen(task_id, *a, **k):
+        if k.get("auto"):  # a person's nudge gets in first, and that attempt fails too
+            run.store.exec("UPDATE tasks SET reopens=COALESCE(reopens,0)+1, session='newer' WHERE id=?", (task_id,))
+        return real(task_id, *a, **k)
+
+    monkeypatch.setattr(run.eng, "reopen", reopen)
+    t, _ = go(run)
+    got = row(run, t.id)
+    assert (got["status"], got["auto_reopens"], got["session"]) == ("failed", 0, "newer")
+    assert not [n for n in notices(run, t.id) if "nudge this run" in n]

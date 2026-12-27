@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 from contextlib import suppress
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
 DOCS = (".md", ".mdx", ".rst")
@@ -19,6 +21,7 @@ SKEW_S = 60  # a review is timed by the container's clock, `since` by the host's
 REOPENED = "A draft pull request is open because the work is not proven finished."
 _RUNS, _SUMMARIES = 50, 200
 _STALE = "code changed after the last test run"
+_RUN_ID = re.compile(r"([0-9]{8}T[0-9]{6})-[0-9]+-[0-9a-f]+")  # run_tests': its start time first, in UTC
 _CLI = "bash /opt/superlite/skills/swarm/scripts/superlite-cli"
 # how an agent gets a test run recorded
 TESTS = f"`{_CLI} run_tests --affected --base <base>`, where <base> is the commit this work started from"
@@ -124,18 +127,36 @@ def _last_edit(root: str, names: list[str]) -> float:
     return latest
 
 
+def _started(run_id: object) -> float | None:
+    """When the run of this id started; None when it is not such an id."""
+    found = _RUN_ID.fullmatch(run_id) if isinstance(run_id, str) else None
+    if not found:
+        return None
+    try:
+        return datetime.strptime(found[1], "%Y%m%dT%H%M%S").replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return None
+
+
 def newest_tests(root: str) -> tuple[float, dict] | None:
-    """(mtime, summary) of the newest full or affected run."""
-    best = None
+    """(mtime, summary) of the full or affected run that started last: a run that started earlier and
+    finished later does not replace it. A record is ordered by (its start time, else its mtime; its mtime),
+    one key for all, so records with and without a run id mix."""
+    best = None  # (key, mtime, summary)
     for folder in _folders(root):
-        runs = [n for n in list_records(root, f"{folder}/tests/runs") if n.endswith(".json")][-_SUMMARIES:]
-        for rel in ["tests/summary.json", *(f"tests/runs/{n}" for n in runs)]:
-            got = _read(root, f"{folder}/{rel}", RECORD_CAP)
+        runs = [n for n in list_records(root, f"{folder}/tests/runs") if n.endswith(".json")]
+        # ids sort by their start, so the bound keeps the newest started; other names go first
+        runs = sorted(runs, key=lambda n: (_started(n[:-5]) is not None, n))[-_SUMMARIES:]
+        for name in ["summary.json", *(f"runs/{n}" for n in runs)]:
+            got = _read(root, f"{folder}/tests/{name}", RECORD_CAP)
             s = got and _json(got[0])
-            if (isinstance(s, dict) and type(s.get("failed")) is int and s.get("mode") in ("full", "affected")
-                    and (best is None or got[1] >= best[0])):
-                best = (got[1], s)
-    return best
+            if not (isinstance(s, dict) and type(s.get("failed")) is int and s.get("mode") in ("full", "affected")):
+                continue
+            at = _started(s.get("run_id", name.removeprefix("runs/").removesuffix(".json")))
+            key = (got[1] if at is None else at, got[1])
+            if best is None or key >= best[0]:
+                best = (key, got[1], s)
+    return None if best is None else (best[1], best[2])
 
 
 def has_tests(run_dir: str) -> bool:

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from urllib.parse import quote
@@ -105,8 +105,11 @@ def _create(http, url: str, cred: RunCred, payload: dict, draft: bool) -> tuple[
     return _call(http, "POST", url, cred, {**payload, "title": _NOT_FINISHED + payload["title"]}), False
 
 
+_ANOTHERS = "the open pull request of this branch belongs to another run"
+
+
 def _open_bitbucket(cred: RunCred, path: str, branch: str, base: str, title: str, body: str, http,
-                    draft: bool) -> tuple[PR, dict]:
+                    draft: bool, others: Collection[str]) -> tuple[PR, dict]:
     api = f"https://api.bitbucket.org/2.0/repositories/{path}"
     esc = branch.replace("\\", "\\\\").replace('"', '\\"')
     repo = path.replace("\\", "\\\\").replace('"', '\\"')
@@ -116,7 +119,10 @@ def _open_bitbucket(cred: RunCred, path: str, branch: str, base: str, title: str
     found = [v for v in values
              if (((v.get("source") or {}).get("repository") or {}).get("full_name") or "").lower() == path.lower()]
     if found:
-        return PR("bitbucket", found[0]["links"]["html"]["href"], int(found[0]["id"]), True), found[0]
+        url = found[0]["links"]["html"]["href"]
+        if url in others:
+            raise Rejected(_ANOTHERS)
+        return PR("bitbucket", url, int(found[0]["id"]), True), found[0]
     if base == "HEAD":
         base = _call(http, "GET", api, cred)["mainbranch"]["name"]
     d, is_draft = _create(http, f"{api}/pullrequests", cred, {
@@ -127,17 +133,20 @@ def _open_bitbucket(cred: RunCred, path: str, branch: str, base: str, title: str
 
 
 def _open(cred: RunCred, repo_url: str, branch: str, base: str, title: str, body: str, http,
-          draft: bool) -> tuple[PR, dict]:
-    """The open PR for `branch` (reused, whatever its base) or a new one, with the host's data for it."""
+          draft: bool, others: Collection[str] = ()) -> tuple[PR, dict]:
+    """The open PR for `branch` (reused, whatever its base) or a new one, with the host's data for it.
+    `others`: the URLs of other runs' PRs, never reused."""
     host, owner, path = _split(repo_url)
     if cred.host != host:
         raise Rejected("credential host does not match repo host")
     if host == "bitbucket":
-        return _open_bitbucket(cred, path, branch, base, title, body, http, draft)
+        return _open_bitbucket(cred, path, branch, base, title, body, http, draft, others)
     api = f"https://api.github.com/repos/{path}"
     head = f"{quote(owner, safe='')}:{quote(branch, safe='')}"
     found = _call(http, "GET", f"{api}/pulls?state=open&head={head}", cred)
     if found:
+        if found[0]["html_url"] in others:
+            raise Rejected(_ANOTHERS)
         return PR("github", found[0]["html_url"], int(found[0]["number"]), True), found[0]
     if base == "HEAD":
         base = _call(http, "GET", api, cred)["default_branch"]
@@ -244,7 +253,7 @@ def _no_pr(text: str, next_step: str) -> HandOff:
 
 def hand_off(cred: RunCred | None, host: str | None, handle: str, repo_url: str, branch: str, base: str,
              pushed: bool, push_msg: str, http: Callable, worker_pushed: bool = True, *,
-             gaps: list[str] = ()) -> HandOff:
+             gaps: list[str] = (), others: Collection[str] = ()) -> HandOff:
     """`pushed`: the branch reached origin (with the member's credential when `cred` is given).
     `worker_pushed`: after a failed member push, whether the worker-credential retry landed.
     `gaps`: what is not proven finished; a new PR is then a draft that names them."""
@@ -267,7 +276,7 @@ def hand_off(cred: RunCred | None, host: str | None, handle: str, repo_url: str,
         missing = _MISSING + "\n".join(f"- {' '.join(mask(g, [cred.token]).split())}" for g in gaps)
         body += missing
     try:
-        pr, data = _open(cred, repo_url, branch, base, f"superlite: {branch}", body, http, bool(gaps))
+        pr, data = _open(cred, repo_url, branch, base, f"superlite: {branch}", body, http, bool(gaps), others)
     except PRError as e:
         if e.status == 401:
             return _no_pr(f"{name} rejected {handle}'s token: no PR opened. "

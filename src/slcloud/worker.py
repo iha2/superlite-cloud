@@ -216,14 +216,18 @@ def _pushed_path(deps, task_id: str) -> str:
     return files.pushed_path(deps.settings.data_dir, task_id)
 
 
-def _pushed(deps, task_id: str, branch: str) -> list[str]:
-    """The shas recorded for `branch`, the latest last."""
+def _pushed_rows(deps, task_id: str) -> list[list[str]]:
     try:
         with open(_pushed_path(deps, task_id)) as f:
             rows = [line.split() for line in f]
     except FileNotFoundError:
         return []
-    return [r[0] for r in rows if len(r) == 2 and r[1] == branch]
+    return [r for r in rows if len(r) == 2]
+
+
+def _pushed(deps, task_id: str, branch: str) -> list[str]:
+    """The shas recorded for `branch`, the latest last."""
+    return [sha for sha, to in _pushed_rows(deps, task_id) if to == branch]
 
 
 def _nothing_new(cache, task_id: str, commit: str) -> bool:
@@ -232,14 +236,76 @@ def _nothing_new(cache, task_id: str, commit: str) -> bool:
     return files._has(cache, base) and _is_ancestor(cache.path, commit, base)
 
 
-def _record_push(deps, cache, task_id: str, ref: str, branch: str) -> None:
-    """Record what `ref` holds as about to go to `branch`, if only this run can have put it there: not
-    its base, and nothing a branch of origin already holds, where another run's branch may stand too.
-    The caller holds the cache lock, as every writer of this record does."""
+# A branch lives on the host, so every run of its repo, in any workspace, can come to hold its name. It
+# is the run's that claimed it last. A claim is timed right before the push, so that whoever sees the
+# commits on origin sees the claim too; "when branch" lines, 0 for a push origin refused.
+def _claims_path(deps, task_id: str) -> str:
+    return os.path.join(deps.settings.data_dir, "gitstate", task_id, "claims")
+
+
+def _stamps(deps, task_id: str) -> dict[str, float]:
+    try:
+        with open(_claims_path(deps, task_id)) as f:
+            return {branch: float(at) for at, branch in (line.split() for line in f)}
+    except FileNotFoundError:
+        return {}
+
+
+def _stamp(deps, task_id: str, branch: str, at: float) -> None:
+    _replace_file(_claims_path(deps, task_id),
+                  "".join(f"{t} {b}\n" for b, t in {**_stamps(deps, task_id), branch: at}.items()))
+
+
+def _claims(deps, row) -> dict[str, float]:
+    """Branch -> when the run of `row` claimed it. A branch that only its result, records or pull request
+    name, with no time of a claim, counts from when the run was made."""
+    last = json.loads(row["result"]) if row["result"] else None
+    branch = last.get("branch") if isinstance(last, dict) else None
+    named = [*_own_branches(deps, row["id"]), *(to for _, to in _pushed_rows(deps, row["id"]))]
+    if branch:
+        named.append(branch)
+    elif row["pr"]:
+        named.append(_PREFIX + names.slug(row["name"]))
+    created = datetime.fromisoformat(row["created"]).timestamp()
+    return {**dict.fromkeys(named, created), **_stamps(deps, row["id"])}
+
+
+_CLAIMANTS = ("SELECT t.id, t.repo, t.name, t.created, t.result, p.task IS NOT NULL AS pr "
+              "FROM tasks t LEFT JOIN pull_requests p ON p.task=t.id")
+
+
+def _lost_branches(deps, task_id: str) -> set[str]:
+    """The branches another run of the repo claimed after this one did, or, where this one never did,
+    after it was made. They are not this run's: it neither takes them in nor pushes to them."""
+    rows = deps.engine.store.query(_CLAIMANTS)
+    me = next((r for r in rows if r["id"] == task_id), None)
+    if me is None:
+        return set()
+    repo, mine = repos.repo_id(me["repo"]), _claims(deps, me)
+    made = datetime.fromisoformat(me["created"]).timestamp()
+    return {branch for r in rows if r["id"] != task_id and repos.repo_id(r["repo"]) == repo
+            for branch, at in _claims(deps, r).items() if at > (mine.get(branch) or made)}
+
+
+def _record_push(deps, cache, task_id: str, ref: str, branch: str):
+    """Claim `branch` and record what `ref` holds as about to go to it, if only this run can have put it
+    there: not its base, and nothing a branch of origin already holds, where another run's branch may
+    stand too. The caller holds the cache lock, as every writer of this record does.
+
+    False when the branch is another run's: do not push. Else what to call when the push was refused."""
+    if branch in _lost_branches(deps, task_id):
+        return False
+    row = deps.engine.store.query(f"{_CLAIMANTS} WHERE t.id=?", (task_id,))
+    had = _claims(deps, row[0]).get(branch, 0.0) if row else 0.0
+    _stamp(deps, task_id, branch, time.time())
+
+    def refused() -> None:
+        _stamp(deps, task_id, branch, had)
+
     sha = files._git(cache, ["rev-parse", "--verify", ref]).stdout.strip()
     if (_nothing_new(cache, task_id, sha)
             or not files._git(cache, ["rev-list", "-n1", sha, "--not", "--branches"]).stdout.strip()):
-        return
+        return refused
     try:
         with open(_pushed_path(deps, task_id)) as f:
             lines = f.read().splitlines()
@@ -247,6 +313,7 @@ def _record_push(deps, cache, task_id: str, ref: str, branch: str) -> None:
         lines = []
     line = f"{sha} {branch}"
     _replace_file(_pushed_path(deps, task_id), "".join(f"{x}\n" for x in [*(x for x in lines if x != line), line]))
+    return refused
 
 
 def _own_path(deps, task_id: str) -> str:
@@ -416,10 +483,12 @@ def publish_pending(deps: Deps) -> bool:
                 if not sha:
                     cache.drop_ref(f"refs/runs/{tid}")  # as in _gate
                     sha = cache.fetch_from(os.path.join(st.work_dir, tid), branch, into=gref)
-                _record_push(deps, cache, tid, gref, branch)
-                pushed = (not _anothers_branch(cache, task, gref, branch)
+                refused = _record_push(deps, cache, tid, gref, branch)
+                pushed = (refused is not False and not _anothers_branch(cache, task, gref, branch)
                           and (cache.push(gref, branch, expect=_published(cache, tid))
                                or _push_over_own(deps, cache, tid, gref, branch)))
+                if not pushed and refused:
+                    refused()
                 if pushed:
                     with repocache.late():  # it was pushed: recorded even as the worker stops
                         repocache.run(["git", "-C", cache.path, "update-ref", _pub_ref(tid), sha],
@@ -911,15 +980,18 @@ def _run_attempt(task, deps: Deps, box: dict):
 def _reopen_unproven(task, deps: Deps, text: str) -> None:
     """The one automatic reopen of a run that is not proven finished, in a fresh session."""
     gen = getattr(task, "reopens", 0) or 0
+    still = "id=? AND status='failed' AND COALESCE(reopens,0)=?"  # the row is still this attempt's
+
+    def claim(db) -> None:  # in the reopen's own transaction: a person's nudge wins
+        if not db.execute(f"UPDATE tasks SET session=NULL WHERE {still}", (task.id, gen)).rowcount:
+            raise BadTransition("the run moved on")
+
     try:
-        # Only while the row is still this attempt's: a person's own nudge wins.
-        if deps.engine.store.exec("UPDATE tasks SET session=NULL WHERE id=? AND status='failed' "
-                                  "AND COALESCE(reopens,0)=?", (task.id, gen)):
-            deps.engine.reopen(task.id, "server", text, auto=True)
+        deps.engine.reopen(task.id, "server", text, auto=True, before=claim)
     except Exception as e:  # noqa: BLE001 - the run stays failed, with its draft PR; a nudge reopens it
         _log.warning("Unable to reopen run %s", task.id, exc_info=True)
         with contextlib.suppress(Exception):
-            if _same_gen(deps, task.id, gen):  # else someone else reopened it meanwhile
+            if deps.engine.store.query(f"SELECT 1 FROM tasks WHERE {still}", (task.id, gen)):
                 deps.engine.add_live_event(task.id, "notice", {"text": (
                     f"Could not reopen this run by itself ({redact(str(e))[:200] or type(e).__name__}); "
                     "nudge this run to finish it.")})
@@ -1137,7 +1209,8 @@ class _Sandbox:
 
 class _PushGuard:
     """The repo cache as safe_hand_back sees it: `check`, then `record`, run right before every push, and
-    `fetched` after every fetch of origin."""
+    `fetched` after every fetch of origin. `record` may answer as `_record_push` does; the branches
+    `fetched` returns read as taken on origin, whether they are there or not."""
 
     def __init__(self, cache, check: Callable[[], None],
                  record: Callable[[str, str], None] = lambda ref, branch: None,
@@ -1151,13 +1224,17 @@ class _PushGuard:
     def fetch(self) -> set[str]:
         branches = self._cache.fetch()
         self.fresh = True
-        self._fetched()
-        return branches
+        return branches | (self._fetched() or set())
 
     def push(self, ref: str, branch: str, *args, **kwargs) -> bool:
         self._check()
-        self._record(ref, branch)
-        return self._cache.push(ref, branch, *args, **kwargs)
+        refused = self._record(ref, branch)
+        if refused is False:
+            return False
+        ok = self._cache.push(ref, branch, *args, **kwargs)
+        if not ok and refused:
+            refused()
+        return ok
 
     def drop_ref(self, ref: str) -> None:
         # The hand back's last step, after it let the cache lock go: a newer attempt imports this same
@@ -2443,8 +2520,11 @@ def _take_pr_in(task, deps: Deps, box: dict, run_dir: str, cache, sb, who: dict,
     marks = _own_branches(deps, task.id)
     named = (branch in marks or bool(last.get("pushed")) and last.get("branch") == branch
              or bool(rows) and last.get("branch") in (None, branch))
-    recorded = _pushed(deps, task.id, branch)  # about to be pushed: its own once origin holds one
-    if not (named or recorded):
+    # about to be pushed, or published at a plan pause (maybe with nothing of its own, so in no record):
+    # its own once origin holds one
+    published = _published(cache, task.id)
+    recorded = [*_pushed(deps, task.id, branch), *([published] if published else [])]
+    if not (named or recorded) or branch in _lost_branches(deps, task.id):
         return ""
     accepted = (rows[0]["head"] if rows else "") or ""
     what = "pull request branch" if rows else "run's branch"
@@ -2467,7 +2547,7 @@ def _take_pr_in(task, deps: Deps, box: dict, run_dir: str, cache, sb, who: dict,
     except RuntimeError:
         say(f"could not read the {what}")
         return ""
-    if not tip:
+    if not tip or branch in _lost_branches(deps, task.id):  # asked again: claimed before it was pushed
         return ""
     if not named:
         if not any(_is_ancestor(cache.path, sha, tip) for sha in recorded):
@@ -2516,7 +2596,8 @@ def _push_leftovers(task, deps: Deps, box: dict, cache, sb, run_dir: str, branch
     with cache.lock():
         _require(deps, task, box)
         cache.fetch()
-        tip = cache.tip(branch)
+        # another run's: what stands there is not this run's, and nothing goes to it
+        tip = "" if branch in _lost_branches(deps, task.id) else cache.tip(branch)
         try:
             sha = cache.fetch_from(run_dir, branch, into=ref)
             if tip and _is_ancestor(cache.path, sha, tip):
@@ -2597,6 +2678,9 @@ def _adversary(task, deps: Deps, box: dict, run_dir: str, cache, sb, cred, tokdi
         sb.sh(["sh", "-c", _PR_REMOTE, "sh", push_url, branch])
         with cache.lock():
             cache.fetch()
+        taken = "another run of this repo has its branch now"
+        if branch in _lost_branches(deps, task.id):
+            return failed(taken)
         try:
             sb.sh(["sh", "-c", _PR_CATCH_UP, "sh", cache.path, branch, pr["head"] or "", ""])
         except RuntimeError:
@@ -2625,6 +2709,8 @@ def _adversary(task, deps: Deps, box: dict, run_dir: str, cache, sb, cred, tokdi
             if local or tip:
                 _keep_final(task, deps, cache,
                             local or gitops.HandBack(branch, tip, True, None, result.get("fetch")), box)
+            if branch in _lost_branches(deps, task.id):
+                return failed(taken)
             verdict = adversary.read(run_dir, url, tip)
             # since the accepted head, so what an interrupted pass pushed is still checked
             untested = proof.missing(run_dir, _pass_code(cache, task.base, pr["head"], tip), 0.0,
@@ -2984,7 +3070,7 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
         member_failed: list[str] = []  # set when the member push was refused (worker retry followed)
         kept_own = set(own)
 
-        def adopt() -> None:
+        def adopt() -> set[str]:
             # Origin standing exactly where this run was pushing it, and the checkout built on that, is
             # the run's own: an attempt cut after origin took the push. Never any other sha.
             branch = _PREFIX + names.slug(state["name"])
@@ -2994,6 +3080,10 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
             if (tip and tip in _pushed(deps, task.id, branch) and not _nothing_new(cache, task.id, tip)
                     and _is_ancestor(run_dir, tip, "HEAD")):
                 own.add(state["name"])
+            # asked after the fetch: a claim is made before its push, and the lease refuses a later one
+            others = _lost_branches(deps, task.id)
+            own.difference_update({n for n in own if _PREFIX + names.slug(n) in others})
+            return others
 
         seen = _published(cache, task.id)
         guarded = _PushGuard(cache, lambda: _require(deps, task, box),
@@ -3080,6 +3170,10 @@ def _hand_off(task, deps: Deps, cred, host, hb, notes: list[str], secrets: list[
             "SELECT COALESCE(started_by, owner) AS m FROM tasks WHERE id=?", (task.id,))
         handle = _handle(deps, starter[0]["m"]) if starter else ""
         extra = {"gaps": [mask(g, secrets) for g in gaps]} if gaps else {}
+        others = {r["url"] for r in deps.engine.store.query("SELECT url FROM pull_requests WHERE task!=?",
+                                                             (task.id,))}
+        if others:
+            extra["others"] = others
         if member_failed:  # member push refused; hb.pushed says whether the worker retry landed
             out = pullrequest.hand_off(cred, host, handle, task.repo, hb.branch, task.base, False,
                                        member_failed[-1], http, worker_pushed=hb.pushed, **extra)

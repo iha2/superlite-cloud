@@ -245,3 +245,49 @@ def test_code_changed_after_the_approving_review(tmp_path):
     assert gaps(tmp_path) == []
     review(tmp_path, t=NOW - 180, last="Verdict: CHANGES_REQUESTED, not APPROVED")  # fixed, then tested
     assert gaps(tmp_path) == []
+
+
+def run_id(at, pid=1):
+    return f"{time.strftime('%Y%m%dT%H%M%S', time.gmtime(at))}-{pid}-0a1b2c"
+
+
+def recorded(root, started, at, failed=0, published=False):
+    ident = run_id(started)
+    rel = ".superlite/tests/summary.json" if published else f".superlite/tests/runs/{ident}.json"
+    rec(root, at, rel, run_id=ident, failed=failed, failures=["t.py::test_a: boom"] * failed)
+
+
+def newest(root):
+    at, s = proof.newest_tests(str(root))
+    return round(at - NOW), s["failed"]
+
+
+def test_the_run_that_started_last_decides(tmp_path):
+    recorded(tmp_path, NOW - 100, NOW - 20, failed=1)  # started last, finished first
+    recorded(tmp_path, NOW - 200, NOW - 10)
+    recorded(tmp_path, NOW - 200, NOW - 9, published=True)  # its published copy is the same run
+    assert newest(tmp_path) == (-20, 1)  # with the finish time, not the start
+    assert proof.red_since(str(tmp_path), None, NOW - 50)
+
+
+def test_runs_started_in_the_same_second_go_by_their_finish(tmp_path):
+    rec(tmp_path, NOW - 5, f".superlite/tests/runs/{run_id(NOW - 100, 9)}.json", run_id=run_id(NOW - 100, 9))
+    rec(tmp_path, NOW - 8, f".superlite/tests/runs/{run_id(NOW - 100)}.json", run_id=run_id(NOW - 100), failed=1)
+    assert newest(tmp_path) == (-5, 0)
+
+
+@pytest.mark.parametrize("ident", [None, "nonsense", "99999999T999999-1-0a1b2c", "00000101T000000-1-0a1b2c", 7])
+def test_a_record_without_a_start_time_is_placed_by_its_mtime(tmp_path, ident):
+    recorded(tmp_path, NOW - 100, NOW - 90)
+    rec(tmp_path, NOW - 50, failed=1, run_id=ident)
+    assert newest(tmp_path) == (-50, 1)
+    rec(tmp_path, NOW - 150, failed=1, run_id=ident)
+    assert newest(tmp_path) == (-90, 0)
+
+
+def test_the_summaries_bound_keeps_the_newest_started(tmp_path, monkeypatch):
+    monkeypatch.setattr(proof, "_SUMMARIES", 1)
+    recorded(tmp_path, NOW - 100, NOW - 90, failed=1)
+    recorded(tmp_path, NOW - 200, NOW - 10)
+    rec(tmp_path, NOW - 300, ".superlite/tests/runs/zzz.json")
+    assert newest(tmp_path) == (-90, 1)
