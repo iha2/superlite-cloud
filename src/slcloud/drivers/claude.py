@@ -120,7 +120,7 @@ class ClaudeDriver(Driver):
         self._withheld = False  # the last result gave no event: a turn was to follow
         self._writing = False  # a nudge is being written
         self._reported = False  # the last turn only reported background work: an unread prompt comes next
-        self._read_early = False  # claude echoed a nudge between turns: its turn is about to start
+        self._read_early = False  # claude echoed a message between turns: its turn is about to start
         self._quiet_since: float | None = None  # the last result, or what may start a turn since
         self._req = 0
         self.on_resume: Callable[[int], None] | None = None  # nudges the agent read, oldest first
@@ -130,6 +130,16 @@ class ClaudeDriver(Driver):
     def in_turn(self) -> bool:
         """A turn started (claude's init or its own message) and its result has not arrived."""
         return self._in_turn
+
+    @property
+    def working(self) -> bool:
+        with self._lock:
+            return bool(self._background or self._held)
+
+    @property
+    def unread(self) -> bool:
+        with self._lock:
+            return any(n for _, n in self._sent)
 
     @property
     def unfinished(self) -> bool:
@@ -263,8 +273,9 @@ class ClaudeDriver(Driver):
             elif kind == "user":
                 text = _replayed_text(e)
                 if text is not None:
+                    unread = len(self._sent)
                     resumed = self._echoed(text) or None
-                    if resumed and not self._in_turn and self._quiet_since is not None:
+                    if len(self._sent) < unread and not self._in_turn and self._quiet_since is not None:
                         self._read_early, self._quiet_since = True, self._clock()
                 if top:
                     for b in blocks:
@@ -343,6 +354,19 @@ class ClaudeDriver(Driver):
             self.on_resume(resumed)
         if notice and self.on_notice is not None:
             self.on_notice(notice)
+
+    def acknowledge(self, line: str) -> None:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            return
+        text = _replayed_text(e) if isinstance(e, dict) else None
+        if text is None:
+            return
+        with self._lock:
+            read = self._echoed(text)
+        if read and self.on_resume is not None:
+            self.on_resume(read)
 
     def _echoed(self, text: str) -> int:
         """Match one replayed user message against the messages sent, oldest first, as whole messages

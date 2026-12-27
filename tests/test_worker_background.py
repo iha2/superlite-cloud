@@ -156,6 +156,71 @@ def test_a_nudge_after_a_plan_beside_a_server_does_not_replace_it(env):
     assert nudge_status(env, added[0]) == "queued"  # for the attempt after the approval
 
 
+UNREAD = """
+open(UP, 'w').close()
+line = sys.stdin.readline()  # the fake has it, claude has not said so
+text(PLAN)
+"""
+ECHO = ("{'type': 'user', 'isReplay': True, 'session_id': 's_1', 'message': json.loads(line)['message']}")
+
+
+def pause_with_unread(env, end, before=AUDIT):
+    env.deps.settings.run_idle_minutes = 0.25  # 15 s
+    up = env.tmp / "up"
+    set_claude(env, f"UP, PLAN = {str(up)!r}, '{PLAN}'\n" + FIRST + before + UNREAD + end)
+    t = submit(env, "Fix the login redirect")
+    th, added = add_nudges(env, t, (up, "make the button blue"))
+    r = worker.run_task(t, env.deps)
+    th.join()
+    assert (r.status, r.waiting_on) == ("waiting", "plan"), r.error
+    return t, added[0]
+
+
+def test_a_nudge_read_as_the_run_pauses_is_not_sent_again(env):
+    # In one write, so the echo is there however soon the sandbox is stopped.
+    t, nid = pause_with_unread(env, "res = {'type': 'result', 'session_id': 's_1', 'result': PLAN, 'is_error': False}\n"
+                               f"sys.stdout.write(json.dumps(res) + '\\n' + json.dumps({ECHO}) + '\\n')\n"
+                               "sys.stdout.flush()\ntime.sleep(60)\n")
+    assert nudge_status(env, nid) == "delivered"
+
+
+@pytest.mark.parametrize("before", [AUDIT, ""])
+def test_an_unread_nudge_starts_no_turn_before_the_approval(env, before):
+    acted = env.tmp / "acted"
+    t, nid = pause_with_unread(env, f"result(PLAN)\ntime.sleep(1)\nopen({str(acted)!r}, 'w').close()\n"
+                               f"say({ECHO})\ntime.sleep(60)\n", before)
+    assert not acted.exists()
+    assert nudge_status(env, nid) == "queued"
+    assert any("waits for you" in str(v) for k, v in texts(env, t.id) if k == "notice") is bool(before)
+
+
+def test_a_plan_without_background_work_lets_the_agent_exit_by_itself(env):
+    left = env.tmp / "left"
+    set_claude(env, FIRST + f"text('{PLAN}')\nresult('{PLAN}')\nsys.stdin.read()\ntime.sleep(3)\n"
+               f"open({str(left)!r}, 'w').close()\n")
+    t = submit(env, "Fix the login redirect")
+    r = worker.run_task(t, env.deps)
+    assert (r.status, r.waiting_on) == ("waiting", "plan"), r.error
+    assert left.exists()
+    assert not any(k == "notice" for k, _ in texts(env, t.id))
+
+
+def test_a_blocked_nudge_write_does_not_hold_the_pause(env):
+    env.deps.settings.run_idle_minutes = 0.25  # 15 s
+    up = env.tmp / "up"
+    set_claude(env, FIRST + AUDIT + f"open({str(up)!r}, 'w').close()\ntime.sleep(1.5)\n"
+               f"text('{PLAN}')\nresult('{PLAN}')\ntime.sleep(60)\n")
+    t = submit(env, "Fix the login redirect")
+    th, added = add_nudges(env, t, (up, "x" * 1_000_000))  # more than the pipe takes, and nobody reads it
+    r = worker.run_task(t, env.deps)
+    th.join()
+    assert (r.status, r.waiting_on) == ("waiting", "plan"), r.error
+    notices = [str(v) for k, v in texts(env, t.id) if k == "notice"]
+    assert any("waits for you" in v for v in notices)
+    assert not any("no output" in v for v in notices)
+    assert nudge_status(env, added[0]) == "queued"
+
+
 # What claude 2.1.358 prints first when it resumes a session whose background work was killed with it: the
 # end of that work, as a turn of its own with an empty result, before it reads the prompt.
 LEFTOVER = """
@@ -576,6 +641,22 @@ def test_an_echo_before_the_turn_starts_holds_the_close():
     assert d.input_over() is False
     clock[0] += d.report_grace
     assert d.input_over() is True  # no turn came: the echo was late, for the turn before
+
+
+def test_the_echo_of_the_prompt_after_a_report_of_killed_work_holds_the_close():
+    class P:
+        def write(self, text):
+            pass
+
+    d, clock = ClaudeDriver(lambda argv: P()), [1000.0]
+    d._clock = lambda: clock[0]
+    d.start("hi")
+    d.observe(json.dumps({**RESULT, "result": "", "origin": {"kind": "task-notification"}}))
+    clock[0] += d.report_grace + 1
+    d.observe(json.dumps(SENT))  # the prompt is read, but no init or message yet
+    assert d.input_over() is False
+    clock[0] += d.report_grace
+    assert d.input_over() is True
 
 
 def test_the_input_stays_open_for_the_turn_of_an_unread_nudge():

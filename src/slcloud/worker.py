@@ -2099,7 +2099,7 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
         pump = threading.Thread(target=_pump_nudges, args=(task, deps, driver, stop, secrets, cancel),
                                 daemon=True)
         pump.start()
-        end, asked = None, False
+        end, asked, late, serving, ours = None, False, None, False, threading.Event()
         try:  # the limits hold through teardown too: agent jobs have no timeout of their own
             try:
                 for line in driver.lines():
@@ -2123,6 +2123,13 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
                         # The run waits for a person now. Other work, such as a preview's server, may never
                         # end, and a nudge's turn would replace the plan: nudges stay for the next attempt.
                         end, asked, driver.stopped = "done", True, True
+                        serving = driver.working
+                        if serving or driver.unread or driver.unfinished:
+                            # At once with an unread nudge: its turn must not start before the answer. Started
+                            # here, before anything that a nudge write blocked on a full pipe can hold.
+                            late = threading.Timer(0 if driver.unread else _LEAVE_S, lambda: (ours.set(), kill_all()))
+                            late.daemon = True
+                            late.start()
                         break
                     if end:
                         # Not while background work runs: it may never end (a preview's server), and a
@@ -2136,19 +2143,21 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
                     _kill(driver)
                 else:
                     cap.flush()
-                    driver.stop()
+                    if asked:  # not here: closing waits for a blocked nudge write, and the output must be read
+                        threading.Thread(target=driver.stop, daemon=True).start()
+                    else:
+                        driver.stop()
             proc = getattr(driver, "proc", None)
-            if asked and not cancel.is_set():
-                ours = threading.Event()
-                late = threading.Timer(_LEAVE_S, lambda: (ours.set(), kill_all()))
-                late.start()
-                for _ in proc.lines():  # drained, so it can exit; the answer above stands
-                    pass
+            if asked:
+                for line in proc.lines():  # drained, so it can exit; the answer above stands
+                    driver.acknowledge(line)
+            r = proc.wait() if proc is not None else None
+            if late is not None:
                 late.cancel()
-                if ours.is_set() and not cancel.is_set():
+                late.join()  # a kill under way ends before the run is saved
+                if ours.is_set() and serving and not cancel.is_set():
                     eng.add_live_event(task.id, "notice", {
                         "text": "background work was stopped (a preview too): the run waits for you"})
-            r = proc.wait() if proc is not None else None
         finally:
             watching.set()
             dog.stop()

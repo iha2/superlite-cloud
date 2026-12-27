@@ -61,6 +61,8 @@ class Driver:
     in_turn = False
     between_turns = False  # a turn ended and no other one started, also when its result was held back
     withheld = False  # the last turn's result was held back for a turn that never came: it is the outcome
+    working = False  # background work runs now
+    unread = False  # a nudge was handed over, or is being written, and the agent has not shown it read it
     unfinished = False  # background work still runs, or ended with no turn to report it yet
     handshake = False  # True when start() returns only after the agent answered (it has started)
     # True once the agent has shown it took the prompt: starting, or opening a session, shows nothing.
@@ -197,6 +199,9 @@ class Driver:
 
     def observe(self, line: str) -> None:
         """Remember the final result and session from one output line."""
+
+    def acknowledge(self, line: str) -> None:
+        """Take from a line only which nudges the agent has read: for output after the run's outcome is set."""
 
     def events(self, line: str) -> list[dict]:
         return []
