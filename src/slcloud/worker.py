@@ -2200,9 +2200,23 @@ _OTHER_DIRTY = ('git worktree list --porcelain | sed -n "s/^worktree //p" | sed 
                 'printf "dirty-worktree:%.200s\\n" "$w" >&2; exit 3; fi; done')
 
 
+# Reflog subjects of a commit made in the checkout; a fetch, clone, checkout or fast-forward makes none.
+_MADE = re.compile(r"(commit( \([^)]*\))?|cherry-pick|revert|am):|(merge|pull)[^:]*: Merge made|"
+                   r"(rebase|pull)[^:]*\((pick|reword|edit|squash|fixup|continue)\):")
+
+
+def _made_here(run_dir: str) -> set[str]:
+    """The commits the checkout's own reflogs say were made in it."""
+    out = _run_git(run_dir, "log", "--walk-reflogs", "--max-count=5000", "--format=%H %<(300,trunc)%gs",
+                   "--all", "HEAD", "--", check=False)
+    return {sha for sha, _, what in (ln.partition(" ") for ln in out.splitlines())
+            if _MADE.match(what) and what.strip() != "cherry-pick: fast-forward"}
+
+
 def _elsewhere(cache, sb, run_dir: str, head: str, base: str) -> list[str]:
-    """Work of the checkout that the session branch does not hold, one line each: commits neither origin nor
-    `head` has, on a local branch or a detached HEAD, and uncommitted changes in another worktree."""
+    """Work of the checkout that the session branch does not hold, one line each: commits `head` lacks that
+    were made in the checkout or that origin does not have, on a local branch or a detached HEAD, and
+    uncommitted changes in another worktree."""
     def shown(name: str) -> str:
         return "".join(c if c.isprintable() else "?" for c in name)[:100]
 
@@ -2210,13 +2224,16 @@ def _elsewhere(cache, sb, run_dir: str, head: str, base: str) -> list[str]:
         return [head, base, *_run_git(run_dir, "for-each-ref", "--format=%(objectname)", "refs/remotes").split(),
                 *files._git(cache, ["for-each-ref", "--format=%(objectname)", "refs/heads"]).stdout.split()]
 
-    def new(shas: list[str], old: list[str]) -> bool:
-        p = repocache.run(["git", "-C", run_dir, "rev-list", "-n1", "--ignore-missing", "--stdin"],
+    def new(shas: list[str], old: list[str], most: int = 1) -> list[str]:
+        p = repocache.run(["git", "-C", run_dir, "rev-list", f"-n{most}", "--ignore-missing", "--stdin"],
                           input="\n".join([*shas, *("^" + o for o in old)]), capture_output=True, text=True,
                           timeout=60)
         if p.returncode != 0:
             raise RuntimeError(f"git rev-list failed: {p.stderr.strip()[:300]}")
-        return bool(p.stdout.strip())
+        return p.stdout.split()
+
+    def mine(shas: list[str]) -> bool:  # pushed by the agent itself, origin has it and it is still its work
+        return bool(made) and not made.isdisjoint(new(shas, [head, base], 5000))
 
     trees = [dict(ln.partition(" ")[::2] for ln in block.splitlines())
              for block in _run_git(run_dir, "worktree", "list", "--porcelain").split("\n\n")]
@@ -2224,15 +2241,20 @@ def _elsewhere(cache, sb, run_dir: str, head: str, base: str) -> list[str]:
     tips = [ln.split(" ", 1) for ln in refs.splitlines()]
     tips += [[t["HEAD"], f"a detached HEAD in {t['worktree']}"] for t in trees if "detached" in t]
     found: list[str] = []
+    made = _made_here(run_dir)
+    shas = [sha for sha, _ in tips]
     old = known()
-    if new([sha for sha, _ in tips], old):
+    unknown = new(shas, old)
+    if unknown:
         try:  # commits the agent fetched from upstream itself are not its work
             with cache.lock():
                 cache.fetch()
         except RuntimeError:
             pass
         old = known()
-        found = list(islice((f"commits are on {shown(n)}" for sha, n in tips if new([sha], old)), 3))
+    if unknown or mine(shas):
+        found = list(islice((f"commits are on {shown(n)}" for sha, n in tips
+                             if new([sha], old) or mine([sha])), 3))
     if len(trees) > 1:
         try:
             sb.sh(["sh", "-c", _OTHER_DIRTY])
@@ -2320,7 +2342,13 @@ def _finish_pr(task, deps: Deps, box: dict, out, hb, host: str | None, gaps: lis
             "INSERT INTO pull_requests(task, host, number, url, state, draft, head, opened) "
             "VALUES(?,?,?,?,'open',?,?,?) ON CONFLICT(task) DO UPDATE SET host=excluded.host, "
             "number=excluded.number, url=excluded.url, state='open', draft=excluded.draft, head=excluded.head, "
-            "synced_at=NULL",  # a new hand off owes a pass
+            "synced_at=NULL, "  # a new hand off owes a pass
+            # another pull request is watched from the start
+            "opened=CASE WHEN number IS excluded.number THEN opened ELSE excluded.opened END, "
+            "checked=CASE WHEN number IS excluded.number THEN checked END, "
+            "wakes=CASE WHEN number IS excluded.number THEN wakes ELSE 0 END, "
+            "seen_checks=CASE WHEN number IS excluded.number THEN seen_checks END, "
+            "checklist=CASE WHEN number IS excluded.number THEN checklist END",
             (task.id, host, pr.number, pr.url, int(bool(out.draft or gaps)), hb.sha,
              datetime.now(timezone.utc).isoformat()))
     if not gaps:
@@ -2356,9 +2384,10 @@ def _pr_closed(task, deps: Deps, cred, number: int) -> str:
 
 
 def _push_leftovers(task, deps: Deps, box: dict, cache, sb, run_dir: str, branch: str,
-                    push_env: dict | None) -> tuple[str, bool]:
+                    push_env: dict | None) -> tuple[str, bool, gitops.HandBack | None]:
     """Push what the checkout holds beyond the PR branch with the member's credential, never forced.
-    (The branch's newest commit on origin, False when commits of the checkout are not on it.)"""
+    (The branch's newest commit on origin, False when commits of the checkout are not on it, and then
+    those commits as a bundled hand back.)"""
     sb.sh(["sh", "-c", _ON_BRANCH, "sh", branch])
     ref = f"refs/runs/{task.id}"
     guarded = _PushGuard(cache, lambda: _require(deps, task, box),
@@ -2369,13 +2398,14 @@ def _push_leftovers(task, deps: Deps, box: dict, cache, sb, run_dir: str, branch
         tip = cache.tip(branch)
         try:
             sha = cache.fetch_from(run_dir, branch, into=ref)
-            if not tip:
-                return "", False
-            if _is_ancestor(cache.path, sha, tip):
-                return tip, True
-            if push_env and _is_ancestor(cache.path, tip, sha) and guarded.push(ref, branch, tip, env=push_env):
-                return sha, True
-            return tip, False
+            if tip and _is_ancestor(cache.path, sha, tip):
+                return tip, True, None
+            if (tip and push_env and _is_ancestor(cache.path, tip, sha)
+                    and guarded.push(ref, branch, tip, env=push_env)):
+                return sha, True, None
+            path = cache.bundle(ref, os.path.join(deps.settings.data_dir, "bundles", f"{task.id}.bundle"))
+            return tip, False, gitops.HandBack(branch, sha, False, path,
+                                               f"git fetch <bundle-url> {ref}:refs/heads/{branch}")
         finally:
             cache.drop_ref(ref)
 
@@ -2454,10 +2484,16 @@ def _adversary(task, deps: Deps, box: dict, run_dir: str, cache, sb, cred, tokdi
             if _cancelled(task, deps):
                 return _gone(task, deps)
             commit()
-            tip, pushed = _push_leftovers(task, deps, box, cache, sb, run_dir, branch, push_env)
+            tip, pushed, local = _push_leftovers(task, deps, box, cache, sb, run_dir, branch, push_env)
             if tip:
                 result = {**result, "sha": tip}
-                _keep_final(task, deps, cache, gitops.HandBack(branch, tip, True, None, result.get("fetch")), box)
+            if local:  # kept as a failed hand back is: fetched from the bundle, rebuilt from the final ref
+                result = {**result, "bundle": local.bundle, "fetch": local.fetch}
+            elif result.get("bundle"):
+                result = {**result, "bundle": None, "fetch": f"git fetch origin {branch}"}
+            if local or tip:
+                _keep_final(task, deps, cache,
+                            local or gitops.HandBack(branch, tip, True, None, result.get("fetch")), box)
             verdict = adversary.read(run_dir, url, tip)
             # since the accepted head, so what an interrupted pass pushed is still checked
             untested = proof.missing(run_dir, _pass_code(cache, task.base, pr["head"], tip), 0.0,

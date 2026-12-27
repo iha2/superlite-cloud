@@ -10,7 +10,7 @@ import time
 
 import pytest
 
-from slcloud import proof, worker
+from slcloud import files, proof, repocache, worker
 from slcloud.waiting import BackgroundWait
 from test_githost_e2e import PR_URL, TOKEN, e2e  # noqa: F401 - fixture
 from test_worker import env, git, submit  # noqa: F401 - fixtures and helpers of the worker tests
@@ -57,6 +57,13 @@ REVIEW = textwrap.dedent('''
         sh("push", "-q", os.path.join(tmp, "origin.git"), "HEAD:refs/heads/" + branch, cwd=other)
         sh("fetch", "-q", os.path.join(tmp, "origin.git"), branch)
         sh("merge", "-q", "--ff-only", "FETCH_HEAD")
+    if "diverge" in actions:  # someone else pushes during the pass, and the pass does not take it in
+        branch = subprocess.run(["git", "branch", "--show-current"], capture_output=True, text=True).stdout.strip()
+        other = os.path.join(tmp, "apart")
+        sh("clone", "-q", "-b", branch, os.path.join(tmp, "origin.git"), other)
+        sh("commit", "-q", "--allow-empty", "-m", "apart", cwd=other, GIT_COMMITTER_NAME="rev",
+           GIT_COMMITTER_EMAIL="rev@x")
+        sh("push", "-q", os.path.join(tmp, "origin.git"), "HEAD:refs/heads/" + branch, cwd=other)
     if "code" in actions:
         time.sleep(0.05)
         open("fix.py", "a").write("fixed = 1\\n")
@@ -410,3 +417,27 @@ def test_the_pass_is_told_what_people_said_later(run):
     assert r3.status == "done", r3.error
     contract = passes(run)[-1]["prompt"].split("REQUEST-", 1)[1]
     assert "also handle the footer" in contract and "Make one more pass" not in contract
+
+
+def test_commits_the_pass_cannot_push_are_kept(run):
+    review(run, ["fix", "diverge", "list"], ["list"])
+    t, r = go(run)
+    assert r.status == "failed" and "could not be pushed" in r.error, r.error
+    branch = r.result["branch"]
+    cache = repocache.cache_for(run.deps.settings.data_dir, "w1", t.repo).path
+
+    def kept(where, ref):
+        return subprocess.run(["git", "-C", str(where), "log", "--format=%s", ref], capture_output=True,
+                              text=True, check=True).stdout
+
+    assert "adversary fix" in kept(cache, files.final_ref(t.id))
+    assert r.result["sha"] == tip(run, branch) and "adversary fix" not in log_of(run, branch)
+    assert row(run, t.id, "pull_requests", "task")["head"] != r.result["sha"]
+    assert r.result["bundle"] == os.path.join(run.deps.settings.data_dir, "bundles", f"{t.id}.bundle")
+    assert r.result["fetch"] == f"git fetch <bundle-url> refs/runs/{t.id}:refs/heads/{branch}"
+    git("bundle", "verify", r.result["bundle"], cwd=cache)
+    checkout = os.path.join(run.deps.settings.work_dir, t.id)
+    shutil.rmtree(checkout)  # as after the retention
+    wake(run, t.id)
+    again(run, t.id)
+    assert "adversary fix" in kept(checkout, "HEAD")

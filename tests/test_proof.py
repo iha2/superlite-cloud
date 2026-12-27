@@ -124,6 +124,12 @@ def test_no_test_command_needs_review_only(tmp_path):
     assert gaps(tmp_path) == []
 
 
+def test_code_changed_after_no_test_command_was_recorded(tmp_path):
+    code(tmp_path)
+    rec(tmp_path, at=NOW - 200, passed=0, failed=1, mode="full", failures=["no test command found: add x"])
+    assert gaps(tmp_path, reviews=False) == ["code changed after the last test run"]
+
+
 def test_a_failing_test_beside_a_missing_command_is_a_gap(tmp_path):
     code(tmp_path)
     rec(tmp_path, passed=0, failed=2, mode="full", failures=["no test command found: add x", "t.py::test_a: boom"])

@@ -18,6 +18,7 @@ RECORD_CAP = 2 * 1024 * 1024
 SKEW_S = 60  # a review is timed by the container's clock, `since` by the host's
 REOPENED = "A draft pull request is open because the work is not proven finished."
 _RUNS, _SUMMARIES = 50, 200
+_STALE = "code changed after the last test run"
 _CLI = "bash /opt/superlite/skills/swarm/scripts/superlite-cli"
 # how an agent gets a test run recorded
 TESTS = f"`{_CLI} run_tests --affected --base <base>`, where <base> is the commit this work started from"
@@ -166,7 +167,7 @@ def _tests_gap(tests: tuple[float, dict] | None, edited: float) -> str:
     if s["failed"]:
         return f"the last test run has {s['failed']} failing: {'; '.join(map(str, failures))[:200]}"
     if at < edited:
-        return "code changed after the last test run"
+        return _STALE
     # nothing selected for real changes is green, as run_tests says
     empty = s.get("mode") == "affected" and s.get("selected") == [] and s.get("reason") == "" and s.get("changed_count")
     if not (s.get("passed") or s.get("skipped") or empty):
@@ -198,7 +199,11 @@ def missing(run_dir: str, names: list[str], since: float, *, reviews: bool = Tru
     # run_tests' own words for it; a failing test that only mentions them is not the same
     no_command = (isinstance(failures, list) and bool(failures) and not tests[1].get("passed")
                   and all(str(f).startswith("no test command found") for f in failures))
-    gap = "" if no_command else _tests_gap(tests, _last_edit(run_dir, changed))
+    edited = _last_edit(run_dir, changed)
+    if no_command:  # nothing to be green, but the record must still follow the last change
+        gap = _STALE if tests[0] < edited else ""
+    else:
+        gap = _tests_gap(tests, edited)
     out = [gap] if gap else []
     if reviews:
         review = _last_review(run_dir, since)

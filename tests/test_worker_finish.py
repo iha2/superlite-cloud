@@ -61,6 +61,15 @@ AGENT = textwrap.dedent('''
         git("push", "-q", origin, "HEAD:refs/heads/theirs", cwd=other)  # not "origin": the pushurl is set
         git("fetch", "-q", origin, "theirs")
         git("branch", "theirs", "FETCH_HEAD")
+    if "forward" in actions:  # a local branch moved onto the fetched one
+        git("checkout", "-q", "-b", "side")
+        git("merge", "-q", "theirs")
+        git("checkout", "-q", session())
+    if "shipped" in actions:  # its own commit on a side branch, pushed by itself
+        git("checkout", "-q", "-b", "side")
+        git("commit", "-q", "--allow-empty", "-m", "mine")
+        git("push", "-q", os.path.join(tmp, "origin.git"), "side")
+        git("checkout", "-q", session())
     if "code" in actions:
         open("app.py", "a").write("x = %d\\n" % n)
     if "proof" in actions:
@@ -92,6 +101,8 @@ AGENT = textwrap.dedent('''
 class Host(FakeGitHub):
     """Remembers the PR it opened; `refuse` answers the POST, `down` makes it unreachable."""
 
+    number = 7
+
     def __init__(self):
         super().__init__()
         self.pr, self.refuse, self.down = None, None, False
@@ -104,7 +115,7 @@ class Host(FakeGitHub):
             self.calls.append((method, url, headers, body))
             if self.refuse:
                 return self.refuse, {"message": "Resource not accessible"}
-            self.pr = {"html_url": PR_URL, "number": 7, "draft": bool(body.get("draft")), "node_id": "n1",
+            self.pr = {"html_url": PR_URL, "number": self.number, "draft": bool(body.get("draft")), "node_id": "n1",
                        "title": body["title"]}
             return 201, self.pr
         if "/pulls?" in url:
@@ -474,8 +485,16 @@ def test_a_stray_branch_does_not_block_a_run_with_its_own_changes(run):
     assert f"not part of {session_branch(run, t.id)}: commits are on side" in notices(run, t.id)
 
 
-def test_a_fetched_upstream_branch_is_still_changed_nothing(run):
-    plan(run, ["upstream", "proof"])
+def test_commits_the_agent_pushed_on_a_side_branch_are_not_changed_nothing(run):
+    plan(run, ["shipped", "proof"], [])
+    t, r = go(run)
+    assert r.status == "failed", r.result
+    assert f"commits are on side, not on {session_branch(run, t.id)}" in r.error and run.http.posts() == []
+
+
+@pytest.mark.parametrize("actions", [["upstream"], ["upstream", "forward"]])
+def test_a_fetched_upstream_branch_is_still_changed_nothing(run, actions):
+    plan(run, [*actions, "proof"])
     t, r = go(run)
     assert r.status == "done", r.error
     assert r.result == {"changed": 0} and len(calls(run)) == 1
@@ -492,3 +511,22 @@ def test_rebuilt_from_the_base_with_an_open_draft_is_not_done(run):
     r2 = again(run, t.id)
     assert r2.status == "failed", r2.result
     assert r2.error == f"the earlier changes were lost; the draft PR {PR_URL} is still open"
+
+
+@pytest.mark.parametrize("number", [7, 8])
+def test_only_another_pull_request_starts_the_watch_anew(run, number):
+    t, r = go(run)
+    assert r.status == "done", r.error
+    run.store.exec("UPDATE pull_requests SET opened='2000-01-01', checked='2000-01-02', wakes=3, "
+                   "seen_checks='[\"a\"]', checklist='old', synced_at=1.0 WHERE task=?", (t.id,))
+    run.http.pr, run.http.number = None, number
+    run.eng.reopen(t.id, run.chris, "more")
+    r2 = again(run, t.id)
+    assert r2.status == "done", r2.error
+    pr = row(run, t.id, "pull_requests", "task")
+    kept = (pr["opened"], pr["checked"], pr["wakes"], pr["seen_checks"], pr["checklist"])
+    assert pr["number"] == number and pr["synced_at"] is None
+    if number == 7:
+        assert kept == ("2000-01-01", "2000-01-02", 3, '["a"]', "old")
+    else:
+        assert kept[0] > "2001" and kept[1:] == (None, 0, None, None)
