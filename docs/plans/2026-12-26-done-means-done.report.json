@@ -1,0 +1,522 @@
+{
+ "projection_note": "projection: fixed forecast saved at lint 2026-12-26T14:20:19 (plan edited since)",
+ "headline": {
+  "wall_min": {
+   "projected": 41.257,
+   "actual": 271.975
+  },
+  "cost_usd_agents": {
+   "projected": 2.542827,
+   "actual": 10.940752
+  },
+  "task_min": {
+   "projected": 147.962,
+   "actual": 142.528
+  },
+  "agents": {
+   "projected": 16,
+   "actual": 32
+  }
+ },
+ "feature": {
+  "topic": "done-means-done",
+  "status": "approved",
+  "run_id": "20261224-225311-done-means-done",
+  "sandbox": ".superlite/sandboxes/done-means-done/done-means-done",
+  "prototype": {
+   "wall_min": {
+    "projected": null,
+    "actual": null
+   },
+   "cost_usd": {
+    "projected": null,
+    "actual": null
+   }
+  },
+  "integration": {
+   "wall_min": {
+    "projected": 41.257,
+    "actual": 271.975
+   },
+   "cost_usd": {
+    "projected": 2.542827,
+    "actual": 10.940752
+   }
+  },
+  "prototype_tasks": null,
+  "share_pct": null,
+  "cap_pct": 25
+ },
+ "cost_split": {
+  "agents_usd": 9.353868,
+  "rework_usd": 1.586884,
+  "coordinator_usd": 8.251094,
+  "total_usd": 19.191846
+ },
+ "concurrency": {
+  "peak": 8,
+  "projected_peak": 8
+ },
+ "critical_path": {
+  "actual": [
+   "T4",
+   "T11"
+  ],
+  "projected": [
+   "T1",
+   "T9",
+   "T10",
+   "T16"
+  ],
+  "projected_min": 41.257
+ },
+ "model_mix": {
+  "sonnet": {
+   "tasks": 14,
+   "cost_usd": 10.940752
+  }
+ },
+ "coordinator_cost_by_model": {
+  "opus": 8.251094
+ },
+ "quality": {
+  "tests": {
+   "passed": 3011,
+   "failed": 3,
+   "skipped": 11,
+   "seconds": 1500.1,
+   "mode": "affected",
+   "failures": [
+    "-::SUSPECT HANG: STALLED test run - no output for 37s (no output and no child changes; CPU time unavailable here); process tree: unknown"
+   ],
+   "skipped_tests": [],
+   "selected": [],
+   "reason": "full: pyproject.toml",
+   "changed_count": 96,
+   "untested": [],
+   "tree": "08078e61ac37ac15",
+   "verdict": "SUSPECT HANG",
+   "suspect_hang": {
+    "verdict": "stalled",
+    "flat_s": 37.3,
+    "cpu_pct": null,
+    "cpu_method": "none",
+    "test_file": null,
+    "recovered": true,
+    "tree": [],
+    "elapsed_s": 493.8,
+    "line": "SUSPECT HANG: STALLED test run - no output for 37s (no output and no child changes; CPU time unavailable here); process tree: unknown"
+   },
+   "run_id": "20261226T185318-7770-fc5747",
+   "superlite_run": "20261224-225311-done-means-done"
+  },
+  "first_time_pass": 5,
+  "first_time_n": 5,
+  "rework_dispatches": 5,
+  "open_incidents": 51
+ },
+ "tasks": [
+  {
+   "task": "T9",
+   "model": "sonnet",
+   "pred_min": 10.115,
+   "actual_min": 40.447,
+   "delta": {
+    "abs": 30.3317,
+    "pct": 299.9
+   },
+   "cost_usd": 2.962091,
+   "first_time_pass": null
+  },
+  {
+   "task": "T13",
+   "model": "sonnet",
+   "pred_min": 15.005,
+   "actual_min": 1.742,
+   "delta": {
+    "abs": -13.2633,
+    "pct": -88.4
+   },
+   "cost_usd": 0.257546,
+   "first_time_pass": true
+  },
+  {
+   "task": "T5",
+   "model": "sonnet",
+   "pred_min": 10.115,
+   "actual_min": 19.395,
+   "delta": {
+    "abs": 9.28,
+    "pct": 91.7
+   },
+   "cost_usd": 0.745535,
+   "first_time_pass": null
+  },
+  {
+   "task": "T1",
+   "model": "sonnet",
+   "pred_min": 10.115,
+   "actual_min": 1.89,
+   "delta": {
+    "abs": -8.225,
+    "pct": -81.3
+   },
+   "cost_usd": 0.347298,
+   "first_time_pass": null
+  },
+  {
+   "task": "T4",
+   "model": "sonnet",
+   "pred_min": 10.115,
+   "actual_min": 2.02,
+   "delta": {
+    "abs": -8.095,
+    "pct": -80.0
+   },
+   "cost_usd": 0.400779,
+   "first_time_pass": null
+  },
+  {
+   "task": "T10",
+   "model": "sonnet",
+   "pred_min": 10.115,
+   "actual_min": 17.562,
+   "delta": {
+    "abs": 7.4467,
+    "pct": 73.6
+   },
+   "cost_usd": 1.372877,
+   "first_time_pass": null
+  },
+  {
+   "task": "T2",
+   "model": "sonnet",
+   "pred_min": 10.115,
+   "actual_min": 2.855,
+   "delta": {
+    "abs": -7.26,
+    "pct": -71.8
+   },
+   "cost_usd": 0.316427,
+   "first_time_pass": true
+  },
+  {
+   "task": "T11",
+   "model": "sonnet",
+   "pred_min": 10.115,
+   "actual_min": 4.125,
+   "delta": {
+    "abs": -5.99,
+    "pct": -59.2
+   },
+   "cost_usd": 1.021413,
+   "first_time_pass": null
+  },
+  {
+   "task": "T16",
+   "model": "sonnet",
+   "pred_min": 10.912,
+   "actual_min": 16.015,
+   "delta": {
+    "abs": 5.103,
+    "pct": 46.8
+   },
+   "cost_usd": 0.825657,
+   "first_time_pass": true
+  },
+  {
+   "task": "T12",
+   "model": "sonnet",
+   "pred_min": 10.115,
+   "actual_min": 14.068,
+   "delta": {
+    "abs": 3.9533,
+    "pct": 39.1
+   },
+   "cost_usd": 0.677163,
+   "first_time_pass": null
+  },
+  {
+   "task": "T7",
+   "model": "sonnet",
+   "pred_min": 5.224,
+   "actual_min": 6.113,
+   "delta": {
+    "abs": 0.8893,
+    "pct": 17.0
+   },
+   "cost_usd": 0.346874,
+   "first_time_pass": null
+  },
+  {
+   "task": "T3",
+   "model": "sonnet",
+   "pred_min": 5.224,
+   "actual_min": 5.85,
+   "delta": {
+    "abs": 0.626,
+    "pct": 12.0
+   },
+   "cost_usd": 0.606793,
+   "first_time_pass": null
+  },
+  {
+   "task": "T15",
+   "model": "sonnet",
+   "pred_min": 5.224,
+   "actual_min": 4.997,
+   "delta": {
+    "abs": -0.2273,
+    "pct": -4.4
+   },
+   "cost_usd": 0.684362,
+   "first_time_pass": true
+  },
+  {
+   "task": "T6",
+   "model": "sonnet",
+   "pred_min": 5.224,
+   "actual_min": 5.45,
+   "delta": {
+    "abs": 0.226,
+    "pct": 4.3
+   },
+   "cost_usd": 0.375937,
+   "first_time_pass": true
+  }
+ ],
+ "trend": "trend (last 10 runs): first-time pass n/a -> n/a -> n/a -> n/a -> n/a -> n/a -> n/a -> n/a -> 100% -> 100%; findings 0 -> 0 -> 5 -> 0 -> 0 -> 0 -> 0 -> 0 -> 0 -> 3; rework+fixer cost 0% -> 0% -> 4% -> 66% -> 37% -> 0% -> 4% -> 0% -> 30% -> 15%",
+ "lessons": "lessons: 45 cached, 0 proven",
+ "cost_table": {
+  "source": "est",
+  "usd": 15.2691,
+  "tokens": 33046379,
+  "wall_min": 299719738.5899,
+  "rows": [
+   {
+    "agent": "a1466c7ecead36bc5",
+    "model": "sonnet",
+    "wall_min": 1.05,
+    "tokens": 53189,
+    "usd": 0.0666
+   },
+   {
+    "agent": "a17caa0a8ff9a6e7c",
+    "model": "sonnet",
+    "wall_min": 98.2688,
+    "tokens": 6193715,
+    "usd": 2.876
+   },
+   {
+    "agent": "a203016552ce8786a",
+    "model": "sonnet",
+    "wall_min": 4.7721,
+    "tokens": 1473333,
+    "usd": 0.7334
+   },
+   {
+    "agent": "a2442a1888f3b5cf2",
+    "model": "sonnet",
+    "wall_min": 29972094.9073,
+    "tokens": 0,
+    "usd": 0.0
+   },
+   {
+    "agent": "a43dc4e1f05e4f776",
+    "model": "sonnet",
+    "wall_min": 4.4365,
+    "tokens": 1011479,
+    "usd": 0.5476
+   },
+   {
+    "agent": "a48c9540179a67b8f",
+    "model": "sonnet",
+    "wall_min": 4.1264,
+    "tokens": 839817,
+    "usd": 0.4825
+   },
+   {
+    "agent": "a498b41dd097447dd",
+    "model": "sonnet",
+    "wall_min": 5.4512,
+    "tokens": 372739,
+    "usd": 0.3759
+   },
+   {
+    "agent": "a4e11c97f84e00a12",
+    "model": "sonnet",
+    "wall_min": 19.3969,
+    "tokens": 2280444,
+    "usd": 0.7455
+   },
+   {
+    "agent": "a561fc5a4ed212c0e",
+    "model": "sonnet",
+    "wall_min": 5.0079,
+    "tokens": 1745953,
+    "usd": 0.6844
+   },
+   {
+    "agent": "a66d2c65a15f18cbe",
+    "model": "sonnet",
+    "wall_min": 29971871.6132,
+    "tokens": 0,
+    "usd": 0.0
+   },
+   {
+    "agent": "a699dda6c934f1d3c",
+    "model": "sonnet",
+    "wall_min": 16.0445,
+    "tokens": 2337722,
+    "usd": 0.8257
+   },
+   {
+    "agent": "a720e9a5fa0b5ffbc",
+    "model": "sonnet",
+    "wall_min": 2.8563,
+    "tokens": 179619,
+    "usd": 0.3164
+   },
+   {
+    "agent": "a74dc659a7b0b1c00",
+    "model": "sonnet",
+    "wall_min": 25.6238,
+    "tokens": 1336173,
+    "usd": 0.4625
+   },
+   {
+    "agent": "a7b807b743fa6d4af",
+    "model": "sonnet",
+    "wall_min": 9.0061,
+    "tokens": 751026,
+    "usd": 0.3895
+   },
+   {
+    "agent": "a811ab571f3fdc2ff",
+    "model": "sonnet",
+    "wall_min": 29971804.9591,
+    "tokens": 0,
+    "usd": 0.0
+   },
+   {
+    "agent": "a8fce195f9233fd2b",
+    "model": "sonnet",
+    "wall_min": 2.0213,
+    "tokens": 518940,
+    "usd": 0.4008
+   },
+   {
+    "agent": "a90ffeac2a264de22",
+    "model": "sonnet",
+    "wall_min": 1.7433,
+    "tokens": 388194,
+    "usd": 0.2575
+   },
+   {
+    "agent": "a933b30b13623c073",
+    "model": "opus",
+    "wall_min": 0.3548,
+    "tokens": 32922,
+    "usd": 0.1712
+   },
+   {
+    "agent": "a972827e15faa3aa2",
+    "model": "sonnet",
+    "wall_min": 29972100.5468,
+    "tokens": 0,
+    "usd": 0.0
+   },
+   {
+    "agent": "a9a9eb88c1a1e11c7",
+    "model": "sonnet",
+    "wall_min": 15.3126,
+    "tokens": 1042819,
+    "usd": 0.5855
+   },
+   {
+    "agent": "aa1355711c2e21147",
+    "model": "sonnet",
+    "wall_min": 2.3942,
+    "tokens": 121258,
+    "usd": 0.0829
+   },
+   {
+    "agent": "aa44276f2a58c310e",
+    "model": "sonnet",
+    "wall_min": 29972156.8794,
+    "tokens": 0,
+    "usd": 0.0
+   },
+   {
+    "agent": "aa551debda753c9f8",
+    "model": "sonnet",
+    "wall_min": 6.1439,
+    "tokens": 530907,
+    "usd": 0.3469
+   },
+   {
+    "agent": "ab332f4ab78985a9e",
+    "model": "sonnet",
+    "wall_min": 16.4415,
+    "tokens": 3871273,
+    "usd": 1.0245
+   },
+   {
+    "agent": "ab3e55a93025fa18c",
+    "model": "sonnet",
+    "wall_min": 29971928.8636,
+    "tokens": 0,
+    "usd": 0.0
+   },
+   {
+    "agent": "ab4a6118bf79aa7f0",
+    "model": "sonnet",
+    "wall_min": 17.5739,
+    "tokens": 2538939,
+    "usd": 0.9104
+   },
+   {
+    "agent": "ac9589ec9b092b3ae",
+    "model": "sonnet",
+    "wall_min": 29971885.2545,
+    "tokens": 0,
+    "usd": 0.0
+   },
+   {
+    "agent": "ad71ab217153ce149",
+    "model": "sonnet",
+    "wall_min": 5.8513,
+    "tokens": 1045824,
+    "usd": 0.6068
+   },
+   {
+    "agent": "ae1e73f6665a1b4a0",
+    "model": "sonnet",
+    "wall_min": 29971813.4585,
+    "tokens": 0,
+    "usd": 0.0
+   },
+   {
+    "agent": "ae691b4dc165e6355",
+    "model": "sonnet",
+    "wall_min": 40.4536,
+    "tokens": 4380094,
+    "usd": 2.3766
+   },
+   {
+    "agent": "afb7eab6854be05ef",
+    "model": "sonnet",
+    "wall_min": 29971912.6125,
+    "tokens": 0,
+    "usd": 0.0
+   },
+   {
+    "agent": "afe44521dad69d9e2",
+    "model": "sonnet",
+    "wall_min": 29971865.1641,
+    "tokens": 0,
+    "usd": 0.0
+   }
+  ]
+ }
+}
