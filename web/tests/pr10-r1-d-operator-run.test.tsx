@@ -75,7 +75,7 @@ describe("operator run view", () => {
     expect(screen.queryByRole("tab", { name: /files/i })).toBeNull();
     expect(screen.queryByRole("tab", { name: /sharing/i })).toBeNull();
     expect(screen.queryByRole("button", { name: "Give…" })).toBeNull();
-    expect(feed).toHaveBeenCalledWith("pat/csv_export", true, "acme");
+    expect(feed).toHaveBeenCalledWith("pat/csv_export", true, "acme", expect.anything());
     fireEvent.click(await screen.findByRole("button", { name: "Cancel run" }));
     await waitFor(() => expect(calls.some((x) => x.method === "POST" && x.url.endsWith("/cancel"))).toBe(true));
   });

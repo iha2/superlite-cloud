@@ -1,7 +1,7 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api";
-import type { RunEvent, RunSummary, Status, StatusEvent } from "./types";
+import type { RunDetail, RunEvent, RunSummary, Status, StatusEvent } from "./types";
 
 const FINAL: Status[] = ["done", "failed", "cancelled"];
 // EventSource delivers a named event only to a listener registered for that name, so every kind the
@@ -118,22 +118,37 @@ export function useRuns(scope: "team" | "mine" | "shared"): {
   return { runs, live, refresh };
 }
 
+// A run can end more than once (the server's own retry, a PR comment), so a terminal status in the
+// events does not end the feed by itself. `row` is the run as the page loaded it.
 export function useRunFeed(
   ref: string,
   enabled: boolean,
   ws?: string,
+  row?: Pick<RunDetail, "status" | "updated">,
 ): { events: RunEvent[]; open: boolean } {
   const [events, setEvents] = useState<RunEvent[]>([]);
   const [open, setOpen] = useState(false);
-  const seen = useRef(new Set<number>());
+  const [attempt, setAttempt] = useState(0);
+  // What is kept when a run's feed is subscribed again.
+  const feed = useRef({ key: "", lastId: 0, status: undefined as Status | undefined, ended: false, seen: new Set<number>() });
+  // Read by the stream's handlers, so a change of the row does not reconnect a live stream.
+  const unfinished = useRef(false);
+  unfinished.current = !!row && !FINAL.includes(row.status);
+  const state = row ? `${row.status} ${row.updated}` : "";
 
   useEffect(() => {
     if (!enabled) return;
-    seen.current = new Set();
-    setEvents([]);
+    const key = `${ws ?? ""} ${ref}`;
+    if (feed.current.key !== key) {
+      feed.current = { key, lastId: 0, status: undefined, ended: false, seen: new Set() };
+      setEvents([]);
+    }
+    const f = feed.current;
+    f.ended = false;
     // An operator reads runs of any workspace through the operator path.
     const base = ws ? `/web/api/operator/workspaces/${encodeURIComponent(ws)}/run-events` : "/web/api/run-events";
-    const es = new EventSource(`${base}?ref=${encodeURIComponent(ref)}`);
+    const after = f.lastId ? `&after=${f.lastId}` : "";
+    const es = new EventSource(`${base}?ref=${encodeURIComponent(ref)}${after}`);
     es.onopen = () => setOpen(true);
     const onEv = (kind: string) => (m: Event) => {
       const me = m as MessageEvent;
@@ -144,21 +159,32 @@ export function useRunFeed(
         data = { text: String(me.data) };
       }
       const id = Number(me.lastEventId);
-      if (seen.current.has(id)) return;
-      seen.current.add(id);
+      if (f.seen.has(id)) return;
+      f.seen.add(id);
+      f.lastId = Math.max(f.lastId, id);
+      if (kind === "status") f.status = data.to as Status;
       const at = typeof data.at === "string" ? data.at : new Date().toISOString();
       setEvents((cur) => [...cur, { id, kind, data, at }]);
-      if (kind === "status" && FINAL.includes(data.to as Status)) {
-        es.close();
-        setOpen(false);
-      }
     };
     for (const k of KINDS) es.addEventListener(k, onEv(k));
     es.onerror = () => {
-      if (es.readyState === 2) setOpen(false);
+      // The server ends the stream when a terminal status is still current; EventSource would then
+      // reconnect for ever, so close it. While the row says the run is going on, let it reconnect.
+      if (f.status && FINAL.includes(f.status) && !unfinished.current) es.close();
+      if (es.readyState === 2) {
+        f.ended = true;
+        setOpen(false);
+      }
     };
     return () => es.close();
-  }, [ref, enabled, ws]);
+  }, [ref, enabled, ws, attempt]);
+
+  // A feed that has ended is subscribed again when the row changes: the run was reopened.
+  useEffect(() => {
+    if (!feed.current.ended) return;
+    feed.current.ended = false;
+    setAttempt((n) => n + 1);
+  }, [state]);
 
   return { events, open: enabled && open };
 }

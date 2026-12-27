@@ -37,6 +37,7 @@ const TAB_LABEL: Record<TabId, string> = {
 };
 
 const FINAL = ["done", "failed", "cancelled"];
+const POLL_MS = 10_000;
 
 function decodeRef(parts: string | string[] | undefined): string {
   const list = Array.isArray(parts) ? parts : parts ? [parts] : [];
@@ -206,14 +207,29 @@ export function RunView({ ws }: { ws?: string }) {
   }, [load, allowed]);
 
   const canSee = !!run && run.access !== "none";
-  const { events, open } = useRunFeed(ref, canSee, ws);
+  const { events, open } = useRunFeed(ref, canSee, ws, canSee ? run : undefined);
 
   // A status change or a preview announce (new or relabelled) changes the header, so either refetches the run.
-  const last = events[events.length - 1];
-  const lastId = last?.kind === "status" || last?.kind === "preview" ? last.id : null;
+  // Others may follow it in the same batch, so it is looked for from the end.
+  const lastId = events.findLast((e) => e.kind === "status" || e.kind === "preview")?.id ?? null;
   useEffect(() => {
     if (lastId !== null) void load();
   }, [lastId, load]);
+
+  // A finished run can be reopened after its stream has ended, so its row is polled while the page is
+  // visible. Only a changed row is taken: a failed poll leaves the page as it is.
+  const finished = canSee && FINAL.includes(run.status);
+  useEffect(() => {
+    if (!finished) return;
+    const poll = setInterval(async () => {
+      if (document.visibilityState === "hidden") return;
+      const mine = generation.current;
+      const r = await client.run(ref);
+      if (mine !== generation.current || !r) return;
+      if (r.status !== run?.status || r.updated !== run?.updated) setRun(r);
+    }, POLL_MS);
+    return () => clearInterval(poll);
+  }, [finished, run?.status, run?.updated, client, ref]);
 
   const given = useCallback(
     async () => {

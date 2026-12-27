@@ -96,7 +96,7 @@ describe("run detail", () => {
     expect(screen.getAllByRole("tab").map(label)).toEqual(["Overview"]);
     expect(screen.queryByText(/hello feed/)).toBeNull();
     expect(screen.queryByRole("button", { name: /Cancel run|Approve|Send nudge/ })).toBeNull();
-    expect(m(useRunFeed)).toHaveBeenLastCalledWith("chris/login_fix", false, undefined);
+    expect(m(useRunFeed)).toHaveBeenLastCalledWith("chris/login_fix", false, undefined, undefined);
   });
 
   it("view_no_controls", async () => {
