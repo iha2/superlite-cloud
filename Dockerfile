@@ -1,5 +1,5 @@
 # Server image: REST API, setup page and the MCP app at /mcp.
-FROM python:3.12-slim-bookworm
+FROM python:3.15-slim-bookworm
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
