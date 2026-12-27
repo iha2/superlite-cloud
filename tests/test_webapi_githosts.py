@@ -455,3 +455,21 @@ def test_put_non_object_body_still_origin_checked(env):
     login(env.c)
     r = env.c.put(BASE + "/github", content=json.dumps(SECRET), headers={"content-type": "application/json"})
     assert r.status_code == 403 and SECRET not in r.text
+
+
+@pytest.mark.parametrize("why", ["cannot reach api.github.com", "This token can read acme/web but not push"])
+def test_callback_refusal_reason_reaches_the_settings_page(env, monkeypatch, why):
+    def save(member, host, token, email=None, source="pat"):
+        raise Rejected(f"{why} {token}")
+
+    monkeypatch.setattr(env.creds, "save", save)
+    login(env.c)
+    state, _ = _connect(env)
+    r = _finish(env.c, code="abc", state=state)
+    assert r.headers["location"] == "/settings?tab=git-hosts&error=rejected"
+    login(env.c, "bob")
+    assert "error" not in env.c.get(BASE).json()[0]
+    login(env.c)
+    listed = env.c.get(BASE)
+    assert listed.json()[0]["error"].startswith(why) and "gho_oauthtoken9999" not in listed.text
+    assert "error" not in env.c.get(BASE).json()[0]

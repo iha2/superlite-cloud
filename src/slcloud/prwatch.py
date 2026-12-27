@@ -29,7 +29,7 @@ def sweep(engine: Engine, vault: Vault, http: Callable, now: float, *, limit: in
     due = datetime.fromtimestamp(now - EVERY_S, timezone.utc).isoformat()
     rows = store.query(
         "SELECT p.* FROM pull_requests p JOIN tasks t ON t.id=p.task "
-        "WHERE p.state='open' AND p.draft=0 AND t.status='done' AND (p.checked IS NULL OR p.checked<?) "
+        "WHERE p.state='open' AND t.status='done' AND (p.checked IS NULL OR p.checked<?) "
         "AND NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.id=t.workspace "
         "AND (w.deleted_at IS NOT NULL OR w.purging IS NOT NULL)) ORDER BY p.checked LIMIT ?", (due, limit))
     taken = 0

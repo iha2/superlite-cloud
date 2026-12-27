@@ -42,10 +42,7 @@ def check_base(store, vault, settings, http, ws: str, member: str, repo: str, ag
     Without require_pr there is nothing to check and only the repo's starting branch applies."""
     if not getattr(settings, "require_pr", False):
         if base in ("", "HEAD") and isinstance(repo, str):
-            key = repos._key(repos.expand_shorthand(repo))
-            for r in store.query("SELECT * FROM repos WHERE workspace=?", (ws,)):
-                if repos._key(r["url"]) == key:
-                    return r.get("start_branch") or base, []
+            return repos.start_branch(store, ws, repo) or base, []
         return base, []
     from slcloud import baseline
     return baseline.for_submit(store, vault or Vault(store, settings.master_key), ws, member, repo, agent, base,

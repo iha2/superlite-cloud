@@ -9,7 +9,7 @@ import time
 
 import pytest
 
-from slcloud import files, repocache, worker
+from slcloud import files, proof, repocache, worker
 from slcloud.drivers.base import STYLE_NOTE
 from slcloud.errors import Rejected
 from test_githost_e2e import PR_URL, TOKEN, FakeGitHub, e2e  # noqa: F401 - fixture and fake host
@@ -68,6 +68,10 @@ AGENT = textwrap.dedent('''
         json.dump({{"mode": "affected", "failed": 0, "passed": 1}}, open(".superlite/tests/summary.json", "w"))
         open(".superlite/metrics.jsonl", "a").write(json.dumps(
             {{"ev": "stop", "type": "superlite:final-reviewer", "t": time.time() * 1000, "last": "APPROVED"}}) + "\\n")
+    if "red" in actions:
+        time.sleep(0.05)
+        json.dump({{"mode": "affected", "failed": 1, "passed": 1, "failures": ["t.py::test_a: boom"]}},
+                  open(".superlite/tests/summary.json", "w"))
     if "leak" in actions:
         key = os.environ["ANTHROPIC_API_KEY"]
         json.dump({{"mode": "affected", "failed": 1, "passed": 1, "failures": [key]}},
@@ -224,6 +228,58 @@ def test_nudge_with_no_new_commit_keeps_the_pr(run):
     assert r2.status == "done", r2.error
     assert r2.result["pr_url"] == PR_URL and r2.result["sha"] == r.result["sha"]
     assert len(run.http.posts()) == 1
+
+
+def test_a_nudge_that_records_a_red_suite_is_not_done(run):
+    plan(run, ["code", "proof"], ["red"])
+    t, r = go(run)
+    assert r.status == "done", r.error
+    run.eng.reopen(t.id, run.chris, "run the tests")
+    r2 = again(run, t.id)
+    assert r2.status == "failed" and "1 failing" in r2.error, r2.error
+    assert len(calls(run)) == 4  # the build, the nudge and two reminders
+
+
+def test_a_nudge_in_a_rebuilt_checkout_without_records_keeps_the_pr(run):
+    plan(run, ["code", "proof"], [])
+    t, r = go(run)
+    assert r.status == "done", r.error
+    shutil.rmtree(os.path.join(run.deps.settings.work_dir, t.id))
+    run.eng.reopen(t.id, run.chris, "thanks")
+    r2 = again(run, t.id)
+    assert r2.status == "done", r2.error
+    assert r2.result["pr_url"] == PR_URL and len(calls(run)) == 2
+
+
+class StuckDraft(Host):
+    """Refuses to take the pull request out of draft while `stuck`."""
+    stuck = True
+
+    def __call__(self, method, url, headers, body):
+        if url.endswith("/graphql"):
+            self.calls.append((method, url, headers, body))
+            if self.stuck:
+                return 200, {"errors": [{"message": "not allowed"}]}
+            self.pr["draft"] = False
+            return 200, {"data": {}}
+        return super().__call__(method, url, headers, body)
+
+
+def test_a_pr_that_stays_a_draft_is_stored_so_and_a_nudge_retries(run, monkeypatch):
+    monkeypatch.setattr(proof, "SKEW_S", 0)  # the build's review is older than the nudge
+    run.http = run.deps.githost_http = StuckDraft()
+    plan(run, ["code"], ["code"], ["code"], ["proof"], [])
+    t, r = go(run)
+    assert r.status == "failed" and row(run, t.id)["status"] == "queued", r.error
+    r2 = again(run, t.id)
+    assert r2.status == "done", r2.error
+    assert row(run, t.id, "pull_requests", "task")["draft"] == 1
+    run.http.stuck = False
+    run.eng.reopen(t.id, run.chris, "thanks")
+    r3 = again(run, t.id)
+    assert r3.status == "done", r3.error
+    assert row(run, t.id, "pull_requests", "task")["draft"] == 0 and run.http.pr["draft"] is False
+    assert len(calls(run)) == 5
 
 
 def test_refused_pr_fails_keeps_fetch_and_a_nudge_finishes(run):

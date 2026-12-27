@@ -10,11 +10,11 @@ import time
 
 import pytest
 
-from slcloud import worker
+from slcloud import proof, worker
 from slcloud.waiting import BackgroundWait
 from test_githost_e2e import PR_URL, TOKEN, e2e  # noqa: F401 - fixture
 from test_worker import env, git, submit  # noqa: F401 - fixtures and helpers of the worker tests
-from test_worker_finish import AGENT, Host, again, go, notices, plan, row
+from test_worker_finish import AGENT, Host, StuckDraft, again, go, notices, plan, row
 
 # The build follows test_worker_finish's plan; the pass takes its actions from review.json (the last repeats).
 REVIEW = textwrap.dedent('''
@@ -45,6 +45,27 @@ REVIEW = textwrap.dedent('''
         open("fix.txt", "a").write("fixed\\n")
         subprocess.run(["git", "add", "-A", "fix.txt"], check=True)
         subprocess.run(["git", "commit", "-qm", "adversary fix"], check=True)
+    def sh(*a, cwd=None, **env):
+        subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True, env={{**os.environ, **env}})
+    if "theirs" in actions:  # someone else pushes during the pass, and the pass takes it in
+        branch = subprocess.run(["git", "branch", "--show-current"], capture_output=True, text=True).stdout.strip()
+        other = os.path.join(tmp, "during")
+        sh("clone", "-q", "-b", branch, os.path.join(tmp, "origin.git"), other)
+        open(os.path.join(other, "theirs.py"), "w").write("z = 1\\n")
+        sh("add", "-A", cwd=other)
+        sh("commit", "-qm", "theirs", cwd=other, GIT_COMMITTER_NAME="rev", GIT_COMMITTER_EMAIL="rev@x")
+        sh("push", "-q", os.path.join(tmp, "origin.git"), "HEAD:refs/heads/" + branch, cwd=other)
+        sh("fetch", "-q", os.path.join(tmp, "origin.git"), branch)
+        sh("merge", "-q", "--ff-only", "FETCH_HEAD")
+    if "code" in actions:
+        time.sleep(0.05)
+        open("fix.py", "a").write("fixed = 1\\n")
+        sh("add", "-A", "fix.py")
+        sh("commit", "-qm", "adversary code")
+    if "test" in actions:
+        time.sleep(0.05)
+        os.makedirs(".superlite/tests", exist_ok=True)
+        json.dump({{"mode": "affected", "failed": 0, "passed": 1}}, open(".superlite/tests/summary.json", "w"))
     if "list" in actions:
         head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
         items = [{{"id": "C1", "state": "fixed", "head": head}}]
@@ -303,3 +324,58 @@ def test_cost_counts_the_build_session_once_after_a_pass(run):
     assert again(run, t.id).status == "done"
     got = run.store.query("SELECT cost_usd FROM run_metrics WHERE task=?", (t.id,))[0]
     assert got["cost_usd"] == pytest.approx(0.25)  # build 0.1, pass 0.05, nudge 0.1
+
+
+def test_a_pass_that_changes_code_records_tests_on_its_retry(run):
+    review(run, ["code", "list"], ["test", "list"])
+    t, r = go(run)
+    assert r.status == "done", r.error
+    assert len(passes(run)) == 2 and "code changed after the last test run" in passes(run)[1]["prompt"]
+
+
+def test_a_pass_that_changes_code_without_tests_fails_and_keeps_the_pr(run):
+    review(run, ["code", "list"])
+    t, r = go(run)
+    assert r.status == "failed" and "code changed after the last test run" in r.error, r.error
+    assert r.result["pr_url"] == PR_URL and row(run, t.id, "pull_requests", "task")["state"] == "open"
+    assert len(passes(run)) == 2
+
+
+def test_a_pass_that_tests_its_code_is_done_at_once(run):
+    review(run, ["code", "test", "list"])
+    t, r = go(run)
+    assert r.status == "done", r.error
+    assert len(passes(run)) == 1
+
+
+def test_code_pushed_by_others_during_the_pass_needs_no_test_of_it(run):
+    review(run, ["theirs", "list"])
+    t, r = go(run)
+    assert r.status == "done", r.error
+    assert len(passes(run)) == 1 and log_of(run, r.result["branch"]).splitlines()[0] == "theirs"
+
+
+def test_a_woken_pass_does_not_announce_complete_again(run, monkeypatch):
+    review(run, ["list"])
+    t, r = go(run)
+    assert r.status == "done", r.error
+    fired, real = [], run.eng._fire
+    monkeypatch.setattr(run.eng, "_fire", lambda task: (fired.append((task.status, task.phase)), real(task)))
+    wake(run, t.id)
+    assert again(run, t.id).status == "done"
+    assert fired.count(("running", "complete")) == 1  # the claim's
+
+
+def test_a_nudge_marks_ready_after_a_pass_that_committed(run, monkeypatch):
+    monkeypatch.setattr(proof, "SKEW_S", 0)  # the build's review is older than the nudge
+    run.http = run.deps.githost_http = StuckDraft()
+    plan(run, ["code"], ["code"], ["code"], ["proof"], [])
+    t, r = go(run)
+    assert r.status == "failed", r.error
+    r2 = again(run, t.id)
+    assert r2.status == "done", r2.error
+    run.http.stuck = False
+    run.eng.reopen(t.id, run.chris, "thanks")
+    r3 = again(run, t.id)
+    assert r3.status == "done", r3.error
+    assert row(run, t.id, "pull_requests", "task")["draft"] == 0 and builds(run) == 5

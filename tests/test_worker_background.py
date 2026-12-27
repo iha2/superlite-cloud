@@ -281,6 +281,35 @@ def test_a_blocked_nudge_write_does_not_hold_the_pause(env):
     assert nudge_status(env, added[0]) == "queued"
 
 
+@pytest.mark.parametrize("before", [AUDIT, ""])
+def test_a_blocked_server_write_does_not_hold_the_pause(env, monkeypatch, before):
+    """The server's own message (a reminder) holds the write lock on a full pipe: nothing may wait for it first."""
+    env.deps.settings.run_idle_minutes = 0.5  # 30 s
+    made, real = [], worker.get_driver
+    monkeypatch.setattr(worker, "get_driver", lambda *a, **kw: made.append(real(*a, **kw)) or made[-1])
+    up = env.tmp / "up"
+    set_claude(env, FIRST + before + f"open({str(up)!r}, 'w').close()\ntime.sleep(1.5)\n"
+               f"text('{PLAN}')\nresult('{PLAN}')\ntime.sleep(60)\n")
+    t = submit(env, "Fix the login redirect")
+
+    def write():
+        end = time.monotonic() + 20
+        while time.monotonic() < end and not up.exists():
+            time.sleep(0.02)
+        try:
+            made[0].server_message("x" * 1_000_000)
+        except (OSError, ValueError):  # the kill broke the pipe
+            pass
+
+    writer = threading.Thread(target=write)
+    writer.start()
+    began = time.monotonic()
+    r = worker.run_task(t, env.deps)
+    writer.join()
+    assert (r.status, r.waiting_on) == ("waiting", "plan"), r.error
+    assert time.monotonic() - began < 20  # the grace, not the idle limit
+
+
 # What claude 2.1.358 prints first when it resumes a session whose background work was killed with it: the
 # end of that work, as a turn of its own with an empty result, before it reads the prompt.
 LEFTOVER = """

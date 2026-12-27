@@ -110,6 +110,12 @@ def test_no_test_command_needs_review_only(tmp_path):
     assert gaps(tmp_path) == []
 
 
+def test_a_failing_test_beside_a_missing_command_is_a_gap(tmp_path):
+    code(tmp_path)
+    rec(tmp_path, passed=0, failed=2, mode="full", failures=["no test command found: add x", "t.py::test_a: boom"])
+    assert gaps(tmp_path, reviews=False)[0].startswith("the last test run has 2 failing")
+
+
 def test_review_before_since_does_not_count(tmp_path):
     code(tmp_path)
     rec(tmp_path)

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import base64
+import time
+from concurrent.futures import ThreadPoolExecutor, wait
 from http import client as http_client
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable
@@ -24,7 +26,9 @@ WRITE = {"github": "Contents: write", "bitbucket": "write:repository:bitbucket"}
 PR_WRITE = {"github": "Pull requests: write", "bitbucket": "write:pullrequest:bitbucket"}
 PROVIDER_NAMES = {"anthropic": "Anthropic", "openai": "OpenAI", "gemini": "Gemini", "cursor": "Cursor"}
 TOKEN_SETTINGS = "Settings, Git hosts"
-MAX_CHECKED = 20  # repos asked when a token is saved
+CHECK_AT_ONCE = 5  # repos asked at a time when a token is saved
+CHECK_SECONDS = 20  # and for how long, all of them together
+MOVED = (301, 302, 307, 308)  # the repo (or branch) was renamed or transferred
 
 
 @dataclass(frozen=True)
@@ -55,14 +59,15 @@ def _ask(http: Callable, url: str, headers: dict) -> tuple[int, dict]:
         status, data = http("GET", url, headers, None)
     except http_client.HTTPException:  # a cut or garbled answer
         raise Rejected("the git host did not answer") from None
-    if status not in (200, 401, 403, 404) or _rate_limited(status, data):
+    if status not in (200, 401, 403, 404, *MOVED) or _rate_limited(status, data):
         raise Rejected("the git host did not answer")
     return status, data if isinstance(data, dict) else {}
 
 
 def _push_status(cred: RunCred, url: str, http: Callable) -> int:
     """git's own question, which writes nothing: 200 may push, 401 bad token, 403/404 may not."""
-    return _ask(http, url + "/info/refs?service=git-receive-pack", _basic(cred.username, cred.token))[0]
+    return _ask(http, url + "/info/refs?service=git-receive-pack",
+                hostapi.Direct(_basic(cred.username, cred.token)))[0]
 
 
 def _rejected_token(name: str) -> Problem:
@@ -77,12 +82,15 @@ def _git_access(cred: RunCred, url: str, branch: str, fallback: bool, http: Call
     name = NAMES[host]
     no_access = Problem("no_access", f"Your {name} token may not use {path} (HTTP 403)",
                         "Authorize it for the organisation (SSO), or give a fine-grained token access to this repo")
-    auth = (_basic(cred.email or "", cred.token) if host == "bitbucket"
-            else {"Authorization": f"Bearer {cred.token}", "Accept": "application/vnd.github+json"})
+    auth = hostapi.Direct(_basic(cred.email or "", cred.token) if host == "bitbucket"
+                          else {"Authorization": f"Bearer {cred.token}", "Accept": "application/vnd.github+json"})
     out: list[Problem] = []
     try:
         push = _push_status(cred, url, http)
         status, repo = _ask(http, API[host] + path, auth)
+        if push in MOVED or status in MOVED:
+            return branch, [Problem("repo_moved", f"This repo has moved: {path} was renamed or transferred on {name}",
+                                    f"Use its new address, as {name} shows it now")]
         if 401 in (push, status):
             return branch, [_rejected_token(name)]
         if status == 403:
@@ -109,6 +117,8 @@ def _git_access(cred: RunCred, url: str, branch: str, fallback: bool, http: Call
         found, got = _ask(http, API[host] + path + ref + quote(branch, safe=""), auth)
         if found == 200 and got.get("name", branch) != branch:
             found = 404  # a renamed branch: GitHub redirects to the new one
+        if found in MOVED:
+            found = 404
         if found == 401:
             out = [_rejected_token(name)]
         elif found == 403:
@@ -137,8 +147,7 @@ def _check(store: Store, vault: Vault, ws: str, member: str, repo: str, agent: s
     handle, email = (rows[0]["handle"], (rows[0]["email"] or "").strip()) if rows else (member, "")
     named = base not in ("", "HEAD")
     if not named and setting:
-        start = next((dict(r).get("start_branch") for r in store.query(
-            "SELECT * FROM repos WHERE workspace=?", (ws,)) if repos._key(r["url"]) == repos._key(url)), None)
+        start = repos.start_branch(store, ws, url)
         base, named = (start, True) if start else (base, False)
     base = base if named else "HEAD"
     out: list[Problem] = []
@@ -190,25 +199,61 @@ def token_access(store: Store, ws: str, cred: RunCred, http: Callable) -> tuple[
     """(may be saved, note) for a new token against the workspace's repos on its host; writes nothing."""
     if cred.host not in USERNAMES:
         return True, "not checked yet"
-    found = [u for u in (hostapi.push_url(r["url"]) for r in store.query(
+    urls = [u for u in (hostapi.push_url(r["url"]) for r in store.query(
         "SELECT url FROM repos WHERE workspace=? ORDER BY url", (ws,))
         if hostapi.host_for_repo(r["url"]) == cred.host) if u]
-    urls = found[:MAX_CHECKED]
     if not urls:
         return True, "not checked yet"
-    name, denied = NAMES[cred.host], []
-    for url in urls:
-        try:
-            status = _push_status(cred, url, http)
-        except Rejected:
-            return False, f"{name} could not be reached, try again in a few minutes"
-        if status == 401:
-            return False, f"{name} rejected this token: it is wrong, expired or revoked"
-        if status != 200:
-            denied.append(_path(url))
-    note = f"This token can read {', '.join(denied)} but not push" if denied else ""
-    # "read-only on all of them" cannot be said of repos that were not asked about
-    return len(denied) < len(urls) or len(found) > len(urls), note
+    name, denied, moved, unsure = NAMES[cred.host], [], [], []
+    accepted = late = unreachable = False
+    end = time.monotonic() + CHECK_SECONDS
+    pool = ThreadPoolExecutor(CHECK_AT_ONCE)
+    try:  # until one repo accepts a push or all have refused
+        for i in range(0, len(urls), CHECK_AT_ONCE):
+            batch = urls[i:i + CHECK_AT_ONCE]
+            asked = [pool.submit(_push_status, cred, url, http) for url in batch]
+            done = wait(asked, timeout=max(0, end - time.monotonic()))[0]
+            lost = 0
+            for url, answer in zip(batch, asked):
+                if answer not in done:
+                    late = True
+                    continue
+                try:
+                    status = answer.result()
+                except Rejected:
+                    lost += 1
+                    continue
+                if status == 200:
+                    accepted = True
+                elif status in MOVED:
+                    moved.append(_path(url))
+                elif status == 401:  # the host accepted the token itself: this says nothing about the others
+                    unsure.append(_path(url))
+                else:
+                    denied.append(_path(url))
+            unreachable = unreachable or lost > 0
+            if accepted or late or lost == len(batch):
+                break
+            if time.monotonic() >= end and i + CHECK_AT_ONCE < len(urls):
+                late = True
+                break
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    notes = []
+    if denied:
+        notes.append(f"This token can read {', '.join(denied)} but not push")
+    if moved:
+        notes.append(f"{', '.join(moved)} has moved: use its new address")
+    if unsure:
+        notes.append(f"Push access to {', '.join(unsure)} could not be confirmed")
+    if late and not accepted:
+        notes.append("Push access could not be confirmed in time")
+    note = ". ".join(notes)
+    if accepted or late:
+        return True, note
+    if unreachable:
+        return False, f"{name} could not be reached, try again in a few minutes"
+    return bool(moved or unsure), note
 
 
 def text(problems: list[Problem]) -> str:

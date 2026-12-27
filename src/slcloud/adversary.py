@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from .engine import CONTINUE
-from .proof import RECORD_CAP, REOPENED, list_records, open_dir, read_record
+from .proof import RECORD_CAP, REOPENED, TESTS, list_records, open_dir, read_record
 
 if TYPE_CHECKING:
     from .engine import Task
@@ -42,10 +42,12 @@ def prompt(task: Task, pr_url: str, plans: list[str], *, again: str = "", why: s
         parts.append(f"Why now: {why}")
     if again:
         parts.append(f"The last pass did not finish: {again}. Go on from the checklist and close that.")
-    parts.append("""This run has one pass:
+    parts.append(f"""This run has one pass:
 - Do the skill's steps 1 and 2 once, then stop. There is no watch: no Monitor, no background watch, no scheduler.
 - Do not wait for other reviewers or CI.
 - Never merge.
+- After your last code change, run the tests with superlite, which records them: {TESTS}. Wait for it and fix every
+  failure. A pass that changes code without that record does not count.
 - Work in this checkout on its current branch: no worktree.
 - Finish with every criterion audited at the pushed head (the PR's newest commit, after your last push) and no
   comment left open.""")

@@ -142,6 +142,12 @@ class ClaudeDriver(Driver):
             return bool(self._background or self._held)
 
     @property
+    def writing(self) -> bool:
+        """A message is being written to stdin, which closing it would wait for."""
+        with self._lock:
+            return bool(self._writing)
+
+    @property
     def unread(self) -> bool:
         with self._lock:
             return any(n for _, n in self._sent)

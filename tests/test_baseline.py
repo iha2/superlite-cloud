@@ -1,4 +1,6 @@
 import base64
+import threading
+import time
 from http import client as http_client
 from types import SimpleNamespace
 
@@ -10,6 +12,7 @@ from slcloud.githost_types import RunCred
 from slcloud.githosts import GitCreds
 from slcloud.store import Store
 from slcloud.vault import Vault
+from slcloud.webapi.common import check_base
 
 REPO = "https://github.com/acme/web"
 TOKEN = "ghp_" + "s3cretT0ken" * 3
@@ -255,17 +258,17 @@ def test_token_access_some_and_none(store):
     assert baseline.token_access(store, "w1", cred(), http) == (True, "This token can read acme/ro1 but not push")
     ok, why = baseline.token_access(store, "w1", cred(), Host(down=True))
     assert not ok and "few minutes" in why
-    ok, why = baseline.token_access(store, "w1", cred(), Host(push=401))
-    assert not ok and "rejected" in why
     assert baseline.token_access(store, "w1", cred(), Host()) == (True, "")
 
 
-def test_token_access_at_most_20(store):
+def test_token_access_asks_until_one_accepts(store):
     for i in range(25):
-        repos.add_repo(store, "w1", f"https://github.com/acme/r{i}", "m1")
+        repos.add_repo(store, "w1", f"https://github.com/acme/r{i:02}", "m1")
     host = Host()
-    baseline.token_access(store, "w1", cred(), host)
-    assert len(host.calls) == 20
+    assert baseline.token_access(store, "w1", cred(), host) == (True, "")
+    assert len(host.calls) == baseline.CHECK_AT_ONCE
+    host = Host(push=403)
+    assert baseline.token_access(store, "w1", cred(), host)[0] is False and len(host.calls) == 25
 
 
 def test_no_token_in_any_text(ready):
@@ -296,8 +299,77 @@ def test_garbled_answer_is_unreachable(ready):
 
 
 def test_token_access_does_not_refuse_on_a_sample(store):
-    """Writable repos may be past the first 20."""
+    """A writable repo past the first 20 is still found."""
     for i in range(25):
-        repos.add_repo(store, "w1", f"https://github.com/acme/r{i}", "m1")
-    ok, note = baseline.token_access(store, "w1", cred(), Host(push=403))
+        repos.add_repo(store, "w1", f"https://github.com/acme/r{i:02}", "m1")
+
+    def http(method, url, headers, body):
+        return (200 if "/r24.git" in url else 403), {}
+
+    ok, note = baseline.token_access(store, "w1", cred(), http)
     assert ok and "not push" in note
+
+
+FORMS = ["acme/web", "https://github.com/Acme/Web.git", "git@github.com:acme/web",
+         "ssh://git@github.com/ACME/web.git", REPO + "/"]
+
+
+@pytest.mark.parametrize("form", FORMS)
+def test_start_branch_matches_every_form_of_the_repo(ready, form):
+    store, vault = ready
+    repos.add_repo(store, "w1", "git@github.com:Acme/web.git", "m1")
+    repos.set_start_branch(store, "w1", form, "develop")
+    assert submit(store, vault, Host(), repo=form)[0] == "develop"
+    assert submit(store, vault, Host(), repo=REPO)[0] == "develop"
+    assert check_base(store, vault, SimpleNamespace(require_pr=False), None, "w1", "m1", form,
+                      "claude", "HEAD") == ("develop", [])
+    repos.set_start_branch(store, "w1", form, None)
+    assert submit(store, vault, Host(), repo=REPO)[0] == "main"
+
+
+def test_two_old_rows_for_one_repo_a_set_branch_wins(ready):
+    store, vault = ready
+    repos.add_repo(store, "w1", REPO, "m1")
+    repos.add_repo(store, "w1", "git@github.com:acme/web", "m1")
+    store.exec("UPDATE repos SET start_branch='develop' WHERE url LIKE 'https%'")
+    assert submit(store, vault, Host(), repo="git@github.com:acme/web")[0] == "develop"
+    assert {r["start_branch"] for r in repos.list_repos(store, "w1")} == {"develop"}
+    repos.set_start_branch(store, "w1", "acme/web", None)
+    assert submit(store, vault, Host(), repo=REPO)[0] == "main"
+
+
+def test_other_hosts_keep_case_sensitive_paths(store):
+    repos.add_repo(store, "w1", "https://git.example.com/Team/App", "m1")
+    with pytest.raises(NotFound):
+        repos.set_start_branch(store, "w1", "https://git.example.com/team/app", "develop")
+
+
+@pytest.mark.parametrize("kw", [dict(push=301), dict(repo=301), dict(push=401, repo=301)])
+def test_moved_repo_is_named_as_moved(ready, kw):
+    found = submit(*ready, Host(**kw))[1]
+    assert codes(found) == ["repo_moved"] and "has moved" in found[0].what and "new address" in found[0].fix
+
+
+@pytest.mark.parametrize("kw", [dict(push=302), dict(push=401)])
+def test_one_repo_does_not_reject_a_validated_token(store, kw):
+    repos.add_repo(store, "w1", REPO, "m1")
+    ok, note = baseline.token_access(store, "w1", cred(), Host(**kw))
+    assert ok and "acme/web" in note and "rejected" not in note
+
+
+def test_token_access_time_is_bounded(store, monkeypatch):
+    monkeypatch.setattr(baseline, "CHECK_SECONDS", 0.2)
+    for i in range(12):
+        repos.add_repo(store, "w1", f"https://github.com/acme/r{i:02}", "m1")
+    release = threading.Event()
+
+    def http(*a):
+        release.wait(5)
+        return 403, {}
+
+    began = time.monotonic()
+    try:
+        ok, note = baseline.token_access(store, "w1", cred(), http)
+    finally:
+        release.set()
+    assert ok and "could not be confirmed in time" in note and time.monotonic() - began < 3

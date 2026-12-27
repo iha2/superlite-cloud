@@ -130,7 +130,7 @@ def register(router, deps: dict) -> None:
 
         def find() -> dict:
             for r in m.list_repos(store, who.workspace):
-                if r.get("source", "added") == "added" and repo_name(r["url"]) == name:
+                if r.get("source", "added") == "added" and (repo_name(r["url"]) == name or r["url"] == name):
                     return r
             raise ApiError(404, "not found")
 

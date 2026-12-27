@@ -2049,7 +2049,7 @@ def _agent_turns(task: Task, deps: Deps, box: dict, *, prompt: str, session: str
                     # end, and a nudge's turn would replace the plan: nudges stay for the next attempt.
                     end, asked, driver.stopped = "done", True, True
                     serving = driver.working
-                    if serving or driver.unread or driver.unfinished:
+                    if serving or driver.unread or driver.unfinished or driver.writing:
                         # At once with an unread nudge: its turn must not start before the answer.
                         late = leave(0 if driver.unread else _LEAVE_S)
                     break
@@ -2252,8 +2252,11 @@ def _nothing_to_hand_off(task, deps: Deps, box: dict, run_dir: str, head: str, b
     else:
         rows = deps.engine.store.query("SELECT url, head, draft, synced_at FROM pull_requests WHERE task=?",
                                        (task.id,))
-        # A draft is not proven finished: it is judged again.
+        # A draft is judged again: it is not proven, or the host still has to take it out of draft.
         if not rows or rows[0]["head"] != head or rows[0]["draft"]:
+            return None
+        # A later test run can be red. A checkout that holds none (it was rebuilt) says nothing.
+        if proof.has_tests(run_dir) and proof.missing(run_dir, _changed(run_dir, base, head), 0.0, reviews=False):
             return None
         result = {**(task.result if isinstance(task.result, dict) else {}), "pr_url": rows[0]["url"]}
         note = "nothing new since the pull request"
@@ -2265,11 +2268,20 @@ def _nothing_to_hand_off(task, deps: Deps, box: dict, run_dir: str, head: str, b
     return _end(task, deps, "done", box, result=result)
 
 
+def _changed(run_dir: str, base: str, head: str) -> list[str]:
+    out = _run_git(run_dir, "diff", "--name-only", "--no-renames", "--no-ext-diff", "-z", base, head)
+    return [n for n in out.split("\0") if n]
+
+
 def _gaps(task, deps: Deps, run_dir: str, base: str, head: str) -> list[str]:
-    changed = _run_git(run_dir, "diff", "--name-only", "--no-renames", "--no-ext-diff", "-z", base, head)
     row = deps.engine.store.query("SELECT proof_since FROM tasks WHERE id=?", (task.id,))[0]
     since = datetime.fromisoformat(row["proof_since"]).timestamp() if row["proof_since"] else 0.0
-    return proof.missing(run_dir, [n for n in changed.split("\0") if n], since, reviews=task.agent == "claude")
+    pr = deps.engine.store.query("SELECT head, draft FROM pull_requests WHERE task=?", (task.id,))
+    result = task.result if isinstance(task.result, dict) else {}
+    # Nothing committed since a head that was proven: its review still counts.
+    if result.get("ready_owed") == head or (pr and pr[0]["head"] == head and not pr[0]["draft"]):
+        since = 0.0
+    return proof.missing(run_dir, _changed(run_dir, base, head), since, reviews=task.agent == "claude")
 
 
 def _proof_hint(agent: str) -> str:
@@ -2295,8 +2307,11 @@ def _finish_pr(task, deps: Deps, box: dict, out, hb, host: str | None, gaps: lis
             "VALUES(?,?,?,?,'open',?,?,?) ON CONFLICT(task) DO UPDATE SET host=excluded.host, "
             "number=excluded.number, url=excluded.url, state='open', draft=excluded.draft, head=excluded.head, "
             "synced_at=NULL",  # a new hand off owes a pass
-            (task.id, host, pr.number, pr.url, int(bool(gaps)), hb.sha, datetime.now(timezone.utc).isoformat()))
+            (task.id, host, pr.number, pr.url, int(bool(out.draft or gaps)), hb.sha,
+             datetime.now(timezone.utc).isoformat()))
     if not gaps:
+        if out.draft:  # proven, but the host kept it a draft: a nudge only has to mark it ready
+            result["ready_owed"] = hb.sha
         return review(result) if review is not None else _end(task, deps, "done", box, result=result)
     if not deps.engine.store.query("SELECT auto_reopens FROM tasks WHERE id=?", (task.id,))[0]["auto_reopens"]:
         box["reopen"], box["keep"] = proof.reopen_text([mask(g, secrets) for g in gaps]), True
@@ -2353,15 +2368,26 @@ def _push_leftovers(task, deps: Deps, box: dict, cache, sb, run_dir: str, branch
             cache.drop_ref(ref)
 
 
+def _pass_code(cache, base: str, start: str, tip: str) -> list[str]:
+    """The files changed after `start` by commits made in this server's sandboxes: what others pushed, and what
+    the base branch brought in, is not the pass's own."""
+    upstream = cache.tip(base)
+    out = files._git(cache, ["log", "-c", "--name-only", "--no-renames", "--format=", "-z", "--fixed-strings",
+                             f"--committer=<{_GIT_ENV['GIT_COMMITTER_EMAIL']}>", tip, f"^{start}",
+                             *([f"^{upstream}"] if upstream else []), "--"]).stdout
+    return sorted({n for n in (part.strip("\n") for part in out.split("\0")) if n})
+
+
 def _adversary(task, deps: Deps, box: dict, run_dir: str, cache, sb, cred, tokdir: str, result: dict,
                commit: Callable[[], None], why: str = ""):
     """Run adversary on the run's open pull request: done once its checklist proves the pass, else failed
     with the pull request kept."""
     eng, secrets = deps.engine, box["secrets"]
-    pr = eng.store.query("SELECT url, number, checklist FROM pull_requests WHERE task=?", (task.id,))[0]
+    pr = eng.store.query("SELECT url, number, checklist, head FROM pull_requests WHERE task=?", (task.id,))[0]
     url, branch, attempt = pr["url"], result["branch"], box.get("attempt")
     if not (eng.save_result(task.id, result, attempt=attempt)  # first: a crash keeps the PR link
-            and eng.set_phase(task.id, "complete", attempt=attempt)):
+            # a woken or recovered run is there already: writing it again would announce it again
+            and (task.phase == "complete" or eng.set_phase(task.id, "complete", attempt=attempt))):
         if _cancelled(task, deps):
             return _gone(task, deps)
         raise Superseded(f"run {task.id} moved on")
@@ -2420,6 +2446,9 @@ def _adversary(task, deps: Deps, box: dict, run_dir: str, cache, sb, cred, tokdi
                 result = {**result, "sha": tip}
                 _keep_final(task, deps, cache, gitops.HandBack(branch, tip, True, None, result.get("fetch")), box)
             verdict = adversary.read(run_dir, url, tip)
+            # since the accepted head, so what an interrupted pass pushed is still checked
+            untested = proof.missing(run_dir, _pass_code(cache, task.base, pr["head"], tip), 0.0,
+                                     reviews=False) if pushed and tip else []
             if turns.error:
                 reason = turns.error
             elif not pushed:
@@ -2428,6 +2457,8 @@ def _adversary(task, deps: Deps, box: dict, run_dir: str, cache, sb, cred, tokdi
                 reason = verdict.why
             elif verdict.synced_at <= started:
                 reason = "the checklist was not read from the pull request in this pass"
+            elif untested:
+                reason = f"its code changes are not proven: {'; '.join(untested)}"
             else:
                 break
             state = _pr_closed(task, deps, cred, pr["number"])
@@ -2437,6 +2468,8 @@ def _adversary(task, deps: Deps, box: dict, run_dir: str, cache, sb, cred, tokdi
                 return failed(reason)
             again = mask(reason, secrets)
             eng.add_live_event(task.id, "notice", {"text": f"adversary did not finish: {again}; trying once more"})
+        if "ready_owed" in result:  # the pass's own commits are accepted with it
+            result = {**result, "ready_owed": tip}
         with _writing(deps, task, box) as ours:
             if not ours:
                 raise Superseded(f"run {task.id} moved on")

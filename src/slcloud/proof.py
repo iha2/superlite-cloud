@@ -16,6 +16,8 @@ SKEW_S = 60  # a review is timed by the container's clock, `since` by the host's
 REOPENED = "A draft pull request is open because the work is not proven finished."
 _RUNS, _SUMMARIES = 50, 200
 _CLI = "bash /opt/superlite/skills/swarm/scripts/superlite-cli"
+# how an agent gets a test run recorded
+TESTS = f"`{_CLI} run_tests --affected --base <base>`, where <base> is the commit this work started from"
 
 
 def open_dir(root: str, parts: tuple[str, ...], create: bool = False) -> int:
@@ -132,6 +134,11 @@ def _newest_tests(root: str) -> tuple[float, dict] | None:
     return best
 
 
+def has_tests(run_dir: str) -> bool:
+    """True when the checkout holds the record of a test run that counts."""
+    return _newest_tests(run_dir) is not None
+
+
 def _last_review(root: str, since: float) -> tuple[float, str] | None:
     """(epoch seconds, last words) of the newest reviewer stop of this attempt."""
     best = None
@@ -172,8 +179,8 @@ def missing(run_dir: str, names: list[str], since: float, *, reviews: bool = Tru
     tests = _newest_tests(run_dir)
     failures = tests[1].get("failures") if tests else None
     # run_tests' own words for it; a failing test that only mentions them is not the same
-    no_command = (isinstance(failures, list) and not tests[1].get("passed")
-                  and any(str(f).startswith("no test command found") for f in failures))
+    no_command = (isinstance(failures, list) and bool(failures) and not tests[1].get("passed")
+                  and all(str(f).startswith("no test command found") for f in failures))
     gap = "" if no_command else _tests_gap(tests, _last_edit(run_dir, code))
     out = [gap] if gap else []
     if reviews:
@@ -197,8 +204,7 @@ def reminder(gaps: list[str]) -> str:
     if any("asked for changes" in g for g in gaps):
         lines.append("- Fix what the reviewer asked for.")
     lines += [
-        f"- Tests, after your last code change: `{_CLI} run_tests --affected --base <base>`, where <base> is the "
-        "commit this work started from. Wait for it and fix every failure.", "",
+        f"- Tests, after your last code change: {TESTS}. Wait for it and fix every failure.", "",
         "Only these records count; saying it is done does not."]
     return "\n".join(lines)
 

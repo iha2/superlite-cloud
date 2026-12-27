@@ -197,8 +197,13 @@ def test_only_done_runs(env, status):
     assert env.task(tid).status == status and env.host.reads == 0
 
 
-def test_draft_and_recently_checked_rows_are_left(env):
-    env.run(draft=1)
+def test_a_done_run_whose_pr_stayed_a_draft_is_watched(env):
+    tid = env.run(draft=1)  # proven, but the host did not take it out of draft
+    env.host.comments = [note("1")]
+    assert env.sweep() == 1 and env.task(tid).status == "queued"
+
+
+def test_recently_checked_rows_are_left(env):
     env.run(checked=iso(NOW - 200))
     assert env.sweep() == 0 and env.host.reads == 0
 

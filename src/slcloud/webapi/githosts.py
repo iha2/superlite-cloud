@@ -22,6 +22,7 @@ from .common import ApiError, audit, deps_of, err, need_session
 
 router = APIRouter()
 HOSTS = ("github", "bitbucket")
+REASONS = "oauth_reasons"  # deps: member -> why the last GitHub connect was refused
 VERIFIER_COOKIE = "slc_oauth"
 COOKIE_PATH = "/web/api/git-hosts"
 COOKIE_AGE = 600
@@ -110,6 +111,7 @@ def list_hosts(request: Request):
     who = need_session(request)
     have = {r["host"]: r for r in _creds(request).list(who.member)}
     client = _client(request) is not None
+    reason = deps_of(request).get(REASONS, {}).pop(who.member, None)  # why the last connect was refused
     out = []
     for h in HOSTS:
         oauth = client and h == "github"
@@ -119,6 +121,8 @@ def list_hosts(request: Request):
         else:
             out.append({"host": h, "connected": True, "login": r["login"], "last4": r["last4"],
                         "source": r["source"], "oauth": oauth})
+        if reason and h == "github":
+            out[-1]["error"] = reason
     return JSONResponse(out, headers={"Cache-Control": "no-store"})
 
 
@@ -214,7 +218,8 @@ def callback(request: Request, host: str):
         return _back("exchange_failed")
     try:
         _creds(request).save(who.member, host, token, _email(request, who.member), "oauth")
-    except Rejected:
+    except Rejected as e:  # kept for this member: the text does not travel in the URL
+        d.setdefault(REASONS, {})[who.member] = mask(str(e), [token])
         return _back("rejected")
     audit(d["store"], who.member, who.workspace, "git-host.oauth", host)
     return _back(None)
