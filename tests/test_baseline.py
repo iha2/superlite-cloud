@@ -266,7 +266,7 @@ def test_token_access_asks_until_one_accepts(store):
         repos.add_repo(store, "w1", f"https://github.com/acme/r{i:02}", "m1")
     host = Host()
     assert baseline.token_access(store, "w1", cred(), host) == (True, "")
-    assert len(host.calls) == baseline.CHECK_AT_ONCE
+    assert len(host.calls) == 25
     host = Host(push=403)
     assert baseline.token_access(store, "w1", cred(), host)[0] is False and len(host.calls) == 25
 
@@ -373,3 +373,68 @@ def test_token_access_time_is_bounded(store, monkeypatch):
     finally:
         release.set()
     assert ok and "could not be confirmed in time" in note and time.monotonic() - began < 3
+
+
+@pytest.mark.parametrize("other", [301, 401, None])
+def test_token_access_denied_and_none_accepted_is_refused(store, other):
+    repos.add_repo(store, "w1", "https://github.com/acme/ro", "m1")
+    repos.add_repo(store, "w1", REPO, "m1")
+
+    def http(method, url, headers, body):
+        if "/ro.git" in url:
+            return 403, {}
+        if other is None:
+            raise Rejected("cannot reach github.com")
+        return other, {}
+
+    ok, note = baseline.token_access(store, "w1", cred(), http)
+    assert not ok and "acme/ro" in note
+
+
+def test_token_access_names_every_read_only_repo_after_one_accepted(store):
+    for i in range(12):
+        repos.add_repo(store, "w1", f"https://github.com/acme/r{i:02}", "m1")
+
+    def http(method, url, headers, body):
+        return (403 if "/r11.git" in url else 200), {}
+
+    assert baseline.token_access(store, "w1", cred(), http) == (True, "This token can read acme/r11 but not push")
+
+
+def test_token_access_says_how_many_were_not_checked(store, monkeypatch):
+    monkeypatch.setattr(baseline, "CHECK_SECONDS", 0.2)
+    for i in range(12):
+        repos.add_repo(store, "w1", f"https://github.com/acme/r{i:02}", "m1")
+    release = threading.Event()
+
+    def http(method, url, headers, body):
+        if "/r00.git" not in url:
+            release.wait(5)
+        return 200, {}
+
+    try:
+        ok, note = baseline.token_access(store, "w1", cred(), http)
+    finally:
+        release.set()
+    assert ok and "11 of 12 repos were not checked in time" in note
+
+
+@pytest.mark.parametrize("location, address", [
+    ("https://github.com/acme/new.git/info/refs?service=git-receive-pack", "https://github.com/acme/new"),
+    ("https://evil.example/acme/new.git/info/refs?service=git-receive-pack", None),
+    (None, None),
+])
+def test_moved_repo_of_an_existing_run_asks_for_a_new_run(ready, location, address):
+    store, vault = ready
+    task = SimpleNamespace(ws="w1", repo=REPO, agent="claude", base="main", started_by="m1", owner="m1")
+    asked = []
+
+    def http(method, url, headers, body):
+        asked.append(url)
+        return 301, {"location": location} if location else {}
+
+    found = baseline.for_run(store, vault, task, adversary=True, http=http)
+    assert codes(found) == ["repo_moved"] and found[0].blocks
+    assert "cannot be changed" in found[0].fix and "start a new run" in found[0].fix
+    assert (address in found[0].fix) if address else ("https://" not in found[0].fix)
+    assert all("acme/web" in u for u in asked)

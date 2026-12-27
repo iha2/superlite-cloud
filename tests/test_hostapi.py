@@ -192,7 +192,7 @@ def test_credential_question_does_not_follow_a_redirect():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         url = f"http://127.0.0.1:{server.server_address[1]}/old"
-        assert hostapi.urllib_http("GET", url, hostapi.Direct(Authorization="Basic abc"), None)[0] == 301
+        assert hostapi.urllib_http("GET", url, hostapi.Direct(Authorization="Basic abc"), None) == (301, {"location": "/new"})
         assert asked == ["/old"]
     finally:
         server.shutdown()

@@ -27,7 +27,8 @@ def host_for_repo(url: str) -> str | None:
 
 
 class Direct(dict):
-    """Headers of a question about a credential: a redirect is the answer and is not followed."""
+    """Headers of a question about a credential: a redirect is the answer and is not followed.
+    Its data is then {"location": where it pointed}."""
 
 
 class _Stay(urllib.request.HTTPRedirectHandler):
@@ -52,6 +53,8 @@ def urllib_http(method: str, url: str, headers: dict, body: dict | None) -> tupl
             code, raw = r.status, r.read()
     except urllib.error.HTTPError as e:
         code, raw = e.code, e.read()
+        if isinstance(headers, Direct) and 300 <= code < 400 and e.headers.get("Location"):
+            return code, {"location": e.headers["Location"]}
     except (urllib.error.URLError, OSError, ValueError):
         raise Rejected(f"cannot reach {host}") from None
     try:

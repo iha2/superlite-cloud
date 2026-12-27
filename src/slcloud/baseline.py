@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from http import client as http_client
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable
-from urllib.parse import quote
+from urllib.parse import quote, urljoin, urlsplit
 
 from . import hostapi, keys, repos
 from .adapters import get_adapter
@@ -64,10 +64,28 @@ def _ask(http: Callable, url: str, headers: dict) -> tuple[int, dict]:
     return status, data if isinstance(data, dict) else {}
 
 
-def _push_status(cred: RunCred, url: str, http: Callable) -> int:
+def _push_ask(cred: RunCred, url: str, http: Callable) -> tuple[int, dict]:
     """git's own question, which writes nothing: 200 may push, 401 bad token, 403/404 may not."""
     return _ask(http, url + "/info/refs?service=git-receive-pack",
-                hostapi.Direct(_basic(cred.username, cred.token)))[0]
+                hostapi.Direct(_basic(cred.username, cred.token)))
+
+
+def _push_status(cred: RunCred, url: str, http: Callable) -> int:
+    return _push_ask(cred, url, http)[0]
+
+
+def _new_address(url: str, location) -> str | None:
+    """The repo address a redirect of the push question points at, only when it is on the same host."""
+    if not isinstance(location, str):
+        return None
+    try:
+        to = urlsplit(urljoin(url + "/info/refs", location))
+    except ValueError:
+        return None
+    if to.scheme != "https" or to.netloc.lower() != urlsplit(url).netloc or not to.path.endswith("/info/refs"):
+        return None
+    new = hostapi.push_url(f"https://{to.netloc}{to.path[:-len('/info/refs')]}")
+    return new[:-len(".git")] if new and new != url else None
 
 
 def _rejected_token(name: str) -> Problem:
@@ -75,9 +93,10 @@ def _rejected_token(name: str) -> Problem:
                    f"Add a new one in {TOKEN_SETTINGS}")
 
 
-def _git_access(cred: RunCred, url: str, branch: str, fallback: bool, http: Callable) -> tuple[str, list[Problem]]:
+def _git_access(cred: RunCred, url: str, branch: str, fallback: bool, existing: bool,
+                http: Callable) -> tuple[str, list[Problem]]:
     """(the branch to use, problems) for this credential on this repo. `fallback`: no branch is named, so
-    `branch` is "HEAD" and the host's default is used."""
+    `branch` is "HEAD" and the host's default is used. `existing`: a run's repo, which cannot be changed."""
     host, path = cred.host, _path(url)
     name = NAMES[host]
     no_access = Problem("no_access", f"Your {name} token may not use {path} (HTTP 403)",
@@ -86,11 +105,16 @@ def _git_access(cred: RunCred, url: str, branch: str, fallback: bool, http: Call
                           else {"Authorization": f"Bearer {cred.token}", "Accept": "application/vnd.github+json"})
     out: list[Problem] = []
     try:
-        push = _push_status(cred, url, http)
+        push, pushed = _push_ask(cred, url, http)
         status, repo = _ask(http, API[host] + path, auth)
         if push in MOVED or status in MOVED:
+            fix = f"Use its new address, as {name} shows it now"
+            if existing:
+                new = _new_address(url, pushed.get("location")) if push in MOVED else None
+                fix = ("A run's repo cannot be changed: start a new run on "
+                       + (new or f"its new address, as {name} shows it now"))
             return branch, [Problem("repo_moved", f"This repo has moved: {path} was renamed or transferred on {name}",
-                                    f"Use its new address, as {name} shows it now")]
+                                    fix)]
         if 401 in (push, status):
             return branch, [_rejected_token(name)]
         if status == 403:
@@ -170,7 +194,7 @@ def _check(store: Store, vault: Vault, ws: str, member: str, repo: str, agent: s
             out.append(Problem("token_rejected", f"Your saved {NAMES[host]} token cannot be read",
                                f"Save it again in {TOKEN_SETTINGS}"))
         if cred is not None and not any(p.code == "bad_branch" for p in out):
-            base, found = _git_access(cred, push_url, base, not named, http)
+            base, found = _git_access(cred, push_url, base, not named, not setting, http)
             out += found
     if not email:
         out.append(Problem("no_email", "You have no email, and commits need one", "Add it in Settings"))
@@ -205,10 +229,11 @@ def token_access(store: Store, ws: str, cred: RunCred, http: Callable) -> tuple[
     if not urls:
         return True, "not checked yet"
     name, denied, moved, unsure = NAMES[cred.host], [], [], []
-    accepted = late = unreachable = False
+    accepted = unreachable = False
+    unchecked = 0
     end = time.monotonic() + CHECK_SECONDS
     pool = ThreadPoolExecutor(CHECK_AT_ONCE)
-    try:  # until one repo accepts a push or all have refused
+    try:  # every repo, so each read-only one is named, until the time is up
         for i in range(0, len(urls), CHECK_AT_ONCE):
             batch = urls[i:i + CHECK_AT_ONCE]
             asked = [pool.submit(_push_status, cred, url, http) for url in batch]
@@ -216,7 +241,7 @@ def token_access(store: Store, ws: str, cred: RunCred, http: Callable) -> tuple[
             lost = 0
             for url, answer in zip(batch, asked):
                 if answer not in done:
-                    late = True
+                    unchecked += 1
                     continue
                 try:
                     status = answer.result()
@@ -232,10 +257,9 @@ def token_access(store: Store, ws: str, cred: RunCred, http: Callable) -> tuple[
                 else:
                     denied.append(_path(url))
             unreachable = unreachable or lost > 0
-            if accepted or late or lost == len(batch):
-                break
-            if time.monotonic() >= end and i + CHECK_AT_ONCE < len(urls):
-                late = True
+            left = len(urls) - i - len(batch)
+            if time.monotonic() >= end and left > 0:
+                unchecked += left
                 break
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
@@ -246,14 +270,19 @@ def token_access(store: Store, ws: str, cred: RunCred, http: Callable) -> tuple[
         notes.append(f"{', '.join(moved)} has moved: use its new address")
     if unsure:
         notes.append(f"Push access to {', '.join(unsure)} could not be confirmed")
-    if late and not accepted:
-        notes.append("Push access could not be confirmed in time")
+    if unchecked:
+        count = f"{unchecked} of {len(urls)} repos were not checked in time"
+        notes.append(count if accepted else f"Push access could not be confirmed in time: {count}")
     note = ". ".join(notes)
-    if accepted or late:
+    if accepted:
+        return True, note
+    if denied:
+        return False, note
+    if unchecked:
         return True, note
     if unreachable:
         return False, f"{name} could not be reached, try again in a few minutes"
-    return bool(moved or unsure), note
+    return True, note
 
 
 def text(problems: list[Problem]) -> str:
