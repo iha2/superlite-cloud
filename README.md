@@ -1,97 +1,157 @@
 <p align="center">
-  <img src="assets/superlite-cloud-logo.svg" width="160" alt="superlite cloud: a feather made of neurons, lying on a cloud">
+  <img src="assets/superlite-cloud-logo.svg" width="120" alt="superlite cloud: a feather made of neurons, lying on a cloud">
 </p>
 
 <h1 align="center">superlite cloud</h1>
+
+<p align="center">
+<picture>
+<source srcset="assets/feature-wall/web-new-run.gif" type="image/gif">
+<img src="assets/feature-wall/web-new-run.jpg" alt="The web app: New run is pressed, a request is typed, and the run starts" width="800">
+</picture>
+</p>
 
 <p align="center">
   <b>Your team's superlite runs on one server. Send a task, watch it live, get a branch back.</b>
 </p>
 
 <p align="center">
-  <img alt="license" src="https://img.shields.io/badge/license-MIT-6366f1">
-  <img alt="self-hosted" src="https://img.shields.io/badge/self--hosted-Docker%20Compose-2dd4bf">
-  <img alt="agents" src="https://img.shields.io/badge/agents-Claude%20%C2%B7%20Codex%20%C2%B7%20Gemini%20%C2%B7%20Cursor-c084fc">
-  <a href="https://github.com/iha2/superlite-cloud/actions/workflows/tests.yml"><img alt="Tests" src="https://github.com/iha2/superlite-cloud/actions/workflows/tests.yml/badge.svg"></a>
-  <a href="https://github.com/iha2/superlite-cloud/actions/workflows/plugin-scanner.yml"><img alt="HOL Guard Scanner" src="https://github.com/iha2/superlite-cloud/actions/workflows/plugin-scanner.yml/badge.svg"></a>
+  Self-hosted. Each task runs in its own sandbox with the agent CLI you chose: Claude, Codex, Gemini or Cursor. You approve the plan, and steer the run from your own Claude session as if it were local.
 </p>
 
----
+<p align="center">
+  <a href="#get-started"><b>Get started →</b></a>
+  &nbsp;·&nbsp;
+  <a href="#how-it-works">How it works</a>
+  &nbsp;·&nbsp;
+  <a href="#what-you-get">What you get</a>
+  &nbsp;·&nbsp;
+  <a href="#faq">FAQ</a>
+  &nbsp;·&nbsp;
+  <a href="https://iha2.github.io/superlite-cloud/">Docs</a>
+</p>
+
+<p align="center">
+  <a href="https://iha2.github.io/superlite-cloud/"><img src="https://img.shields.io/badge/docs-superlite%20cloud-6366f1" alt="Docs"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-6366f1" alt="License: MIT"></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2Fiha2%2Fsuperlite-cloud%2Fmain%2Fpyproject.toml&query=%24.project.version&label=version&color=2dd4bf" alt="Version"></a>
+  <a href="https://github.com/iha2/superlite-cloud/actions/workflows/tests.yml"><img src="https://github.com/iha2/superlite-cloud/actions/workflows/tests.yml/badge.svg?branch=main" alt="Tests"></a>
+  <a href="https://github.com/iha2/superlite-cloud/actions/workflows/plugin-scanner.yml"><img src="https://github.com/iha2/superlite-cloud/actions/workflows/plugin-scanner.yml/badge.svg" alt="HOL Guard Scanner"></a>
+  <img src="https://img.shields.io/badge/self--hosted-Docker%20Compose-2dd4bf" alt="Self-hosted with Docker Compose">
+  <img src="https://img.shields.io/badge/agents-Claude%20%C2%B7%20Codex%20%C2%B7%20Gemini%20%C2%B7%20Cursor-c084fc" alt="Agents: Claude, Codex, Gemini, Cursor">
+</p>
 
 superlite cloud (`slcloud`) is the server side of [superlite](https://github.com/iha2/superlite). It accepts agent tasks over REST and MCP and queues them. It runs each task in its own sandbox with the agent CLI you chose, and hands the result back as a git branch. You watch and steer the run from your own Claude session as if it were local, and your local Claude spends no tokens doing it.
 
-## Use it
+## See it work
 
-Set up the server once ([Quick start](#quick-start)), then log in from superlite on your machine:
+Every GIF is a recording of the installed product, on a local server.
 
-```sh
-superlite-cli cloud login
-```
+<table>
+<tr>
+<td width="42%" valign="top">
+<h4>Read the plan, then approve</h4>
+<p>A run that stops with a plan waits for you. Read the plan in the browser and approve it there. It builds only after you approve.</p>
+<p><a href="https://iha2.github.io/superlite-cloud/run/lifecycle/"><sub>Docs · The life of a run</sub></a></p>
+</td>
+<td width="58%" valign="top">
+<a href="https://iha2.github.io/superlite-cloud/run/lifecycle/">
+<picture>
+<source srcset="assets/feature-wall/web-plan.gif" type="image/gif">
+<img src="assets/feature-wall/web-plan.jpg" alt="The Plan tab of a run in the web app: the review plan is scrolled and the Approve button is pressed" width="100%">
+</picture>
+</a>
+</td>
+</tr>
+<tr>
+<td width="42%" valign="top">
+<h4>Try it before you merge</h4>
+<p>An agent can publish the dev server it started. Open the link while the run is live. Only people who can view the run can open it.</p>
+<p><a href="#run-previews"><sub>Run previews</sub></a></p>
+</td>
+<td width="58%" valign="top">
+<a href="#run-previews">
+<picture>
+<source srcset="assets/feature-wall/web-preview.gif" type="image/gif">
+<img src="assets/feature-wall/web-preview.jpg" alt="A preview link on the run page is opened: the countdown timer the agent built counts down in the browser" width="100%">
+</picture>
+</a>
+</td>
+</tr>
+<tr>
+<td width="42%" valign="top">
+<h4>Watch the agents live</h4>
+<p>The feed at the top, each agent with its tier, task, clock and tokens below, and an input line for nudges.</p>
+<p><a href="https://iha2.github.io/superlite-cloud/run/live-events/"><sub>Docs · Live events</sub></a></p>
+</td>
+<td width="58%" valign="top">
+<a href="https://iha2.github.io/superlite-cloud/run/live-events/">
+<picture>
+<source srcset="assets/feature-wall/watch.gif" type="image/gif">
+<img src="assets/feature-wall/watch.jpg" alt="The watch pane on a cloud run: two implementer agents start in parallel, with a live agent tree below the feed" width="100%">
+</picture>
+</a>
+</td>
+</tr>
+<tr>
+<td width="42%" valign="top">
+<h4>Steer from your terminal</h4>
+<p>Answer a question or send a nudge. Your local Claude spends no tokens doing it.</p>
+<p><a href="https://iha2.github.io/superlite-cloud/use/commands/"><sub>Docs · Commands</sub></a></p>
+</td>
+<td width="58%" valign="top">
+<a href="https://iha2.github.io/superlite-cloud/use/commands/">
+<picture>
+<source srcset="assets/feature-wall/steer.gif" type="image/gif">
+<img src="assets/feature-wall/steer.jpg" alt="A run waiting on a question in the terminal; an answer is typed and the run goes back to running" width="100%">
+</picture>
+</a>
+</td>
+</tr>
+<tr>
+<td width="42%" valign="top">
+<h4>Read plans in the terminal</h4>
+<p>The same plan opens from the runs pane with <code>p</code>.</p>
+<p><a href="https://iha2.github.io/superlite-cloud/use/asking/"><sub>Docs · Ask for a run</sub></a></p>
+<p><a href="https://github.com/iha2/superlite#runs-pane"><sub>superlite · Runs pane</sub></a></p>
+</td>
+<td width="58%" valign="top">
+<a href="https://iha2.github.io/superlite-cloud/use/asking/">
+<picture>
+<source srcset="assets/feature-wall/plan-view.gif" type="image/gif">
+<img src="assets/feature-wall/plan-view.jpg" alt="A run that waits for approval in the runs pane; its review plan is opened and scrolled" width="100%">
+</picture>
+</a>
+</td>
+</tr>
+<tr>
+<td width="42%" valign="top">
+<h4>Hand a run to a teammate</h4>
+<p>Give a run by email. It becomes theirs and leaves your list.</p>
+<p><a href="https://iha2.github.io/superlite-cloud/use/ownership/"><sub>Docs · Who owns a run</sub></a></p>
+</td>
+<td width="58%" valign="top">
+<a href="https://iha2.github.io/superlite-cloud/use/ownership/">
+<picture>
+<source srcset="assets/feature-wall/give.gif" type="image/gif">
+<img src="assets/feature-wall/give.jpg" alt="The runs are listed, one is given to demo@example.com, and it is gone from the list" width="100%">
+</picture>
+</a>
+</td>
+</tr>
+</table>
 
-Login looks for the address and token in this order:
+---
 
-1. the command line (`--url`, `--token`)
-2. the project's `.env`
-3. `~/.superlite/.env`
-4. your clipboard (the token only)
+## Get started
 
-The settings are `SUPERLITE_CLOUD_URL` and `SUPERLITE_CLOUD_TOKEN`. The token is never printed. Login also turns on a status line that shows your current run.
+### Prerequisites
 
-### Say what you want
+Docker with Compose, and a git repository your tasks can clone.
 
-| Situation | Say something like | What happens |
-|---|---|---|
-| **Run it in the cloud** | "Run this in the cloud: fix the login redirect" | The agent submits the task through the `submit_task` MCP tool. The run gets a short name such as `login_fix` and starts with a plan |
-| **Approve the plan** | `approve` | The run starts building in its sandbox, on the session branch `superlite/sessions/login-fix` |
-| **Steer a run** | `>> run the tests first` | A nudge goes to your current run. `>>login_fix text` targets a named run. Claude never sees these lines |
-| **Hand it over** | "Give login_fix to pat@example.com" | The run keeps going and Pat becomes its owner. Pat's status line shows `new: login_fix from chris` |
-| **Get the result** | (nothing, it arrives) | When the run ends, its branch is pushed to origin. If the push fails, you get a bundle and the command to fetch it |
+<a id="quick-start"></a>
 
-MCP callers can submit a Claude run with `orchestrator="human"`. When `get_task` reports
-`waiting_on="question"`, use `get_question(task_id)` to read the masked question and `respond` to answer it.
-Files are available for publication and editing at plan waits, not question waits.
-The repo list is not an allow-list: a run can use any valid HTTPS or SSH repository, which is added to the workspace's list on first use. Any member can add a repository; only admins can remove one. URLs with credentials in them are refused.
-
-### Or use a command
-
-| Command | What it does |
-|---|---|
-| `/superlite:runs [all]` | List your cloud runs and your local runs. Admins can add `all` to see every run in the workspace |
-| `/superlite:watch <run>` | Open a live view of the run in a pane to the right. It replays from the start if the run already finished. The pane has its own input line for nudges, `/approve` and `/cancel` |
-| `/superlite:attach <run>` | Every line you type goes to the run. Start a line with `\` to talk to Claude instead |
-| `/superlite:detach` | Leave attach mode. Attach mode also ends when the run ends |
-| `/superlite:give <run> <email>` | Hand the run to a teammate. You give by email, so it can never go to the wrong person |
-
-Typing `/superlite:attach` or `/superlite:watch` lists your live runs with their state, for example `/superlite:attach-login_fix  running · step 14 · claude`. A dropped connection reconnects on its own and resumes where it stopped.
-
-### Who can do what
-
-- **Members.** Everyone in a workspace is a member with a short handle such as `chris` and an email address such as `chris@example.com`. Every token belongs to one member, and a new token keeps you the same person with the same runs.
-- **One owner per run.** Only the run's owner can watch, nudge, attach, approve, cancel or give it away. Admins can do all of this on every run. The server checks this on every request, whatever client sends it.
-- **Accounts.** Members register on the server's sign-in page with an invite code. On that page they sign in and make, list or revoke their own tokens.
-
-## How a run works
-
-```mermaid
-flowchart LR
-  A["Your agent<br/>submit_task"] --> S["slcloud server<br/>REST + MCP"]
-  S --> Q[(queue)]
-  Q --> W[worker]
-  W --> C["repo cache<br/>one per repo"]
-  C --> X["sandbox<br/>agent CLI"]
-  X -- live events --> S
-  S -- watch, nudges --> Y["Your Claude session"]
-  X --> B["branch pushed to origin<br/>or a bundle"]
-```
-
-- **A repo cache.** The cloud keeps one copy of each repo with its full history. A run fetches only the new commits and makes a light clone (`git clone --shared`), so a repo the cloud has seen before starts in seconds.
-- **One name everywhere.** The run `login_fix` is the superlite session `login-fix` on the branch `superlite/sessions/login-fix`. If someone pushes a branch with that name while the run is live, the run is renamed to the next free name, such as `login_fix_2`, so it never overwrites anyone's branch.
-- **One sandbox per run.** Each run gets its own container, with the agent CLIs pinned by version. Provider keys are encrypted at rest and only reach the sandbox as environment variables.
-- **Learning rows.** Members send their superlite learning rows with `slcloud sync`. They are collected and reviewed centrally.
-
-## Quick start
-
-Requirements: Docker with Compose, and a git repository your tasks can clone.
+### Install the server
 
 1. Create the env file and set a master key. The master key encrypts stored provider keys.
 
@@ -146,7 +206,39 @@ Requirements: Docker with Compose, and a git repository your tasks can clone.
    slcloud sync
    ```
 
-## Connect over MCP
+### First run
+
+Set up the server once ([above](#quick-start)), then log in from superlite on your machine:
+
+```sh
+superlite-cli cloud login
+```
+
+Login looks for the address and token in this order:
+
+1. the command line (`--url`, `--token`)
+2. the project's `.env`
+3. `~/.superlite/.env`
+4. your clipboard (the token only)
+
+The settings are `SUPERLITE_CLOUD_URL` and `SUPERLITE_CLOUD_TOKEN`. The token is never printed. Login also turns on a status line that shows your current run.
+
+### Say what you want
+
+| Situation | Say something like | What happens |
+|---|---|---|
+| **Run it in the cloud** | "Run this in the cloud: fix the login redirect" | The agent submits the task through the `submit_task` MCP tool. The run gets a short name such as `login_fix` and starts with a plan |
+| **Approve the plan** | `approve` | The run starts building in its sandbox, on the session branch `superlite/sessions/login-fix` |
+| **Steer a run** | `>> run the tests first` | A nudge goes to your current run. `>>login_fix text` targets a named run. Claude never sees these lines |
+| **Hand it over** | "Give login_fix to pat@example.com" | The run keeps going and Pat becomes its owner. Pat's status line shows `new: login_fix from chris` |
+| **Get the result** | (nothing, it arrives) | When the run ends, its branch is pushed to origin. If the push fails, you get a bundle and the command to fetch it |
+
+MCP callers can submit a Claude run with `orchestrator="human"`. When `get_task` reports
+`waiting_on="question"`, use `get_question(task_id)` to read the masked question and `respond` to answer it.
+Files are available for publication and editing at plan waits, not question waits.
+The repo list is not an allow-list: a run can use any valid HTTPS or SSH repository, which is added to the workspace's list on first use. Any member can add a repository; only admins can remove one. URLs with credentials in them are refused.
+
+### Connect over MCP
 
 The server is a remote MCP server at `/mcp` (streamable HTTP). It works with Claude Code, Codex, Gemini CLI and Cursor. Every request needs your token. `slcloud connect <agent>` prints these filled in with your address and token:
 
@@ -165,7 +257,62 @@ For Cursor, add the JSON that `slcloud connect cursor` prints to `.cursor/mcp.js
 
 Your agent can then submit a task, answer its questions and fetch the result. See [every MCP tool](https://iha2.github.io/superlite-cloud/reference/mcp/).
 
-## Server commands
+---
+
+## How it works
+
+```mermaid
+flowchart LR
+  A["Your agent<br/>submit_task"] --> S["slcloud server<br/>REST + MCP"]
+  S --> Q[(queue)]
+  Q --> W[worker]
+  W --> C["repo cache<br/>one per repo"]
+  C --> X["sandbox<br/>agent CLI"]
+  X -- live events --> S
+  S -- watch, nudges --> Y["Your Claude session"]
+  X --> B["branch pushed to origin<br/>or a bundle"]
+```
+
+- **A repo cache.** The cloud keeps one copy of each repo with its full history. A run fetches only the new commits and makes a light clone (`git clone --shared`), so a repo the cloud has seen before starts in seconds.
+- **One name everywhere.** The run `login_fix` is the superlite session `login-fix` on the branch `superlite/sessions/login-fix`. If someone pushes a branch with that name while the run is live, the run is renamed to the next free name, such as `login_fix_2`, so it never overwrites anyone's branch.
+- **One sandbox per run.** Each run gets its own container, with the agent CLIs pinned by version. Provider keys are encrypted at rest and only reach the sandbox as environment variables.
+- **Learning rows.** Members send their superlite learning rows with `slcloud sync`. They are collected and reviewed centrally.
+
+### Who can do what
+
+- **Members.** Everyone in a workspace is a member with a short handle such as `chris` and an email address such as `chris@example.com`. Every token belongs to one member, and a new token keeps you the same person with the same runs.
+- **One owner per run.** Only the run's owner can watch, nudge, attach, approve, cancel or give it away. Admins can do all of this on every run. The server checks this on every request, whatever client sends it.
+- **Accounts.** Members register on the server's sign-in page with an invite code. On that page they sign in and make, list or revoke their own tokens.
+
+### Several runs at once
+
+The worker runs several runs in parallel, each in its own sandbox. A queued run starts as soon as a slot is free, and a run that waits for your approval or answer holds no slot. All workers must run on the same host.
+
+| How the worker stopped | What happens to its live runs |
+|---|---|
+| You stopped it (`compose stop`, `down`, `restart`, a redeploy, Ctrl-C) | The agents are stopped. Each run becomes `failed` with `the worker was stopped; nudge this run to continue`. The checkout is kept, and a nudge reopens the run. |
+| Crash, `kill -9`, out of memory | On the next start the worker removes the leftover sandbox, queues the run again and continues it in the kept checkout. The feed gets a notice. |
+| A crash interrupts the same run a 3rd time | `failed` with `the worker crashed 3 times during this run; nudge it to continue`. A nudge resets the count. |
+
+A crash counts against every run that was live, because the worker cannot tell which one caused it.
+
+---
+
+## What you get
+
+### Commands in Claude
+
+| Command | What it does |
+|---|---|
+| `/superlite:runs [all]` | List your cloud runs and your local runs. Admins can add `all` to see every run in the workspace |
+| `/superlite:watch <run>` | Open a live view of the run in a pane to the right. It replays from the start if the run already finished. The pane has its own input line for nudges, `/approve` and `/cancel` |
+| `/superlite:attach <run>` | Every line you type goes to the run. Start a line with `\` to talk to Claude instead |
+| `/superlite:detach` | Leave attach mode. Attach mode also ends when the run ends |
+| `/superlite:give <run> <email>` | Hand the run to a teammate. You give by email, so it can never go to the wrong person |
+
+Typing `/superlite:attach` or `/superlite:watch` lists your live runs with their state, for example `/superlite:attach-login_fix  running · step 14 · claude`. A dropped connection reconnects on its own and resumes where it stopped.
+
+### Server commands
 
 | Command | What it does |
 |---|---|
@@ -179,7 +326,7 @@ Your agent can then submit a task, answer its questions and fetch the result. Se
 | `slcloud backup`, `slcloud restore` | Copy the database out, or put a copy back. Restore needs the server and worker stopped |
 | `slcloud serve`, `slcloud worker` | Run the server or the worker (Compose does this for you) |
 
-## Web app
+### Web app
 
 The browser front end is a Next.js 15 service in `web/`, built to run in standalone server mode. The browser only talks to the server, on the same origin under `/web/api/*`. The server sends page requests to the web app, and the web app reaches the Python server to read and change data.
 
@@ -216,7 +363,7 @@ The first admin created by setup becomes an operator. For an existing installati
 
 Commits from a run are authored with the login name and email of the person who started it. Add your email in Settings before you start a run. A run is refused until its starter has one, and it never falls back to a shared identity. For example, `chris` with `chris@example.com` shows up as the author of the commit.
 
-## Configuration
+### Configuration
 
 Set these in `.env`. Provider keys are never set here: store them with `slcloud key set`.
 
@@ -242,18 +389,6 @@ mode) and publishes its agent versions in the shared data directory. The operato
 reports inventory as unavailable when no recent worker report is available. If workers use
 different sandbox images, the page reflects the most recent report, not a guarantee about
 every worker.
-
-### Several runs at once
-
-The worker runs several runs in parallel, each in its own sandbox. A queued run starts as soon as a slot is free, and a run that waits for your approval or answer holds no slot. All workers must run on the same host.
-
-| How the worker stopped | What happens to its live runs |
-|---|---|
-| You stopped it (`compose stop`, `down`, `restart`, a redeploy, Ctrl-C) | The agents are stopped. Each run becomes `failed` with `the worker was stopped; nudge this run to continue`. The checkout is kept, and a nudge reopens the run. |
-| Crash, `kill -9`, out of memory | On the next start the worker removes the leftover sandbox, queues the run again and continues it in the kept checkout. The feed gets a notice. |
-| A crash interrupts the same run a 3rd time | `failed` with `the worker crashed 3 times during this run; nudge it to continue`. A nudge resets the count. |
-
-A crash counts against every run that was live, because the worker cannot tell which one caused it.
 
 Repository access checks ignore global Git and SSH configuration to prevent URL rewrites and
 other Git settings from bypassing network safeguards. HTTPS checks honor the process
@@ -307,23 +442,63 @@ On Windows with WSL (Podman's default there), set the size in `%UserProfile%\.ws
 
 To use Podman only for sandboxes, set `SLCLOUD_DOCKER_BIN=podman` and point `DOCKER_HOST` at the Podman API socket, for example `DOCKER_HOST=unix:///run/user/1000/podman/podman.sock`. `podman info` prints the socket path. Sandboxes start with `--init`, which on Podman needs its init helper (`catatonit`) on the host. `DOCKER_HOST`, `DOCKER_CONTEXT`, `DOCKER_CONFIG`, `DOCKER_CERT_PATH` and `DOCKER_TLS_VERIFY` are passed through to the CLI. Job secrets are never passed to it except as `-e NAME` for the sandbox.
 
-## Layout
+---
+
+## FAQ
+
+### Does watching a run cost tokens?
+
+No. Your local Claude spends no tokens on it: nudges, approvals and the live view do not go through your local model.
+
+### Where does the result go?
+
+To a branch on origin, `superlite/sessions/<run>`. If the push fails, you get a bundle and the command to fetch it. If you connected GitHub or Bitbucket, the server also opens a pull request once the branch is pushed. See [the sandbox and provider keys](https://iha2.github.io/superlite-cloud/run/sandbox-and-keys/).
+
+### Which agents can it run?
+
+Claude, Codex, Gemini and Cursor. Each needs its provider key, stored with `slcloud key set <provider>`.
+
+### Can a finished run go on?
+
+Yes. A nudge to a `done` or `failed` run reopens it. A `cancelled` run is final. See [the life of a run](https://iha2.github.io/superlite-cloud/run/lifecycle/).
+
+### What can an agent reach from the sandbox?
+
+Its own run folder, its provider key, your git token if you connected one, and the network. Prompt injection from repo content could send that key out, so prefer a spend-limited key. Read [SECURITY.md](SECURITY.md).
+
+### Can I use Podman?
+
+Yes, for the whole stack or only for the sandboxes. See [Using Podman](#using-podman).
+
+---
+
+## Docs
+
+The full guide is on the [documentation site](https://iha2.github.io/superlite-cloud/): [install](https://iha2.github.io/superlite-cloud/start/install/) · [quickstart](https://iha2.github.io/superlite-cloud/start/quickstart/) · [concepts](https://iha2.github.io/superlite-cloud/start/concepts/) · [the life of a run](https://iha2.github.io/superlite-cloud/run/lifecycle/) · [configuration](https://iha2.github.io/superlite-cloud/server/configuration/) · [CLI](https://iha2.github.io/superlite-cloud/reference/cli/) · [MCP tools](https://iha2.github.io/superlite-cloud/reference/mcp/) · [REST routes](https://iha2.github.io/superlite-cloud/reference/rest/).
+
+## Security
+
+Read [SECURITY.md](SECURITY.md) before you expose the server. It covers how sandboxes are isolated, why the worker holds the Docker socket, and how keys are stored.
+
+---
+
+## Contribute
+
+Read [AGENTS.md](AGENTS.md) first.
+
+### Layout
 
 - `src/slcloud/` is the package. The CLI entry point is `slcloud`.
 - `src/slcloud/drivers/` holds one driver per agent CLI: Claude, Codex, Gemini and Cursor.
 - `Dockerfile` builds the server image. `Dockerfile.worker` builds the worker and sandbox image, with the agent CLIs and superlite pinned by version.
 - `compose.yaml` defines the `server`, `web` and `worker` services, plus an optional `caddy` https front (`Caddyfile`). `compose.podman.yaml` is the Podman override.
 
-## Development
+### Development
 
 ```sh
 uv venv --python 3.12 && uv pip install -e '.[dev]'
 .venv/bin/python -m pytest -q -m "not slow"
 ```
-
-## Security
-
-Read [SECURITY.md](SECURITY.md) before you expose the server. It covers how sandboxes are isolated, why the worker holds the Docker socket, and how keys are stored.
 
 ## License
 
