@@ -5,6 +5,7 @@ import threading
 from slcloud.drivers import get_driver
 from slcloud.drivers.base import Driver
 from slcloud.waiting import BackgroundWait
+from slcloud.worker import _close_input
 
 
 class FakeProc:
@@ -28,6 +29,7 @@ class Run:
         self.t, self.kills, self.said = 1000.0, 0, []
         self.proc = FakeProc()
         self.driver = get_driver("claude", lambda argv: self.proc)
+        self.driver._clock = lambda: self.t
         self.driver.start("go")
         self.wait = BackgroundWait(self.driver, self.kill, self.said.append, remind_s=remind_s, limit_s=limit_s,
                                    grace_s=grace_s, clock=lambda: self.t)
@@ -38,10 +40,9 @@ class Run:
     def feed(self, **e):
         line = json.dumps(e)
         self.driver.observe(line)
-        events = self.driver.events(line)
+        if any(ev.get("kind") == "status" and ev.get("status") == "done" for ev in self.driver.events(line)):
+            _close_input(self.driver)  # as the worker's reader does
         self.wait.line()
-        if any(ev.get("kind") == "status" and ev.get("status") == "done" for ev in events):
-            self.wait.turn_ended()
 
     def init(self):
         self.feed(type="system", subtype="init")
@@ -57,7 +58,9 @@ class Run:
 
     def after(self, seconds):
         self.t += seconds
+        _close_input(self.driver)  # as the nudge pump does on every poll
         self.wait.tick()
+        _close_input(self.driver)
 
     def messages(self):
         return [m["message"]["content"] for m in self.proc.written[1:] if m["type"] == "user"]
@@ -254,8 +257,7 @@ def test_base_driver_stops_at_turn_end():
     proc = FakeProc()
     driver = Driver(lambda argv: proc)
     driver.proc = proc
-    wait = BackgroundWait(driver, lambda: None, lambda text: None, remind_s=900, limit_s=7200)
-    wait.turn_ended()
+    _close_input(driver)
     assert proc.closed.wait(2) and driver.running_background() == []
 
 
@@ -282,3 +284,114 @@ def test_blocked_close_does_not_hold_the_tick(monkeypatch):
     ticks.join(2)
     release.set()
     assert not ticks.is_alive() and run.kills == 1
+
+
+def echo(run, text):
+    run.feed(type="user", isReplay=True, message={"role": "user", "content": text})
+
+
+def test_a_nudge_that_starts_a_turn_restarts_the_clock():
+    run = waiting_run(remind_s=0)
+    for _ in range(3):  # 5 h 30 in all, with a 2 h limit
+        run.after(6600)
+        run.driver.nudge("use v2")
+        run.init()
+        echo(run, "use v2")
+        run.result()
+    assert run.stops() == [] and not run.wait.gave_up
+    run.after(7199)
+    assert run.stops() == []
+    run.after(2)  # nobody nudges any more: the limit still ends it
+    assert run.stops() == ["b1"] and run.wait.gave_up
+
+
+def test_a_nudge_read_before_its_turn_starts_restarts_the_clock():
+    run = waiting_run(remind_s=0)
+    run.after(7000)
+    run.driver.nudge("use v2")
+    echo(run, "use v2")
+    run.init()
+    run.result()
+    run.after(7000)
+    assert run.stops() == []
+
+
+def test_the_servers_own_message_and_an_unread_nudge_do_not_restart_the_clock():
+    run = waiting_run()
+    run.after(900)
+    [reminder] = run.messages()
+    run.init()
+    echo(run, reminder)
+    run.result()
+    run.driver.nudge("nobody reads this")
+    run.after(6300)
+    assert run.stops() == ["b1"]
+
+
+def test_a_nudge_in_the_closing_turn_gives_new_work_its_own_limit():
+    run = waiting_run(remind_s=0)
+    run.after(7200)
+    run.init()
+    run.driver.nudge("start it again")
+    echo(run, "start it again")
+    run.background("b2", "npm run dev")
+    run.result()
+    run.after(7000)
+    assert run.kills == 0 and not run.proc.closed.is_set() and run.wait.waiting
+    run.after(200)
+    assert run.stops() == ["b1", "b2"]
+    run.after(61)
+    assert run.kills == 1
+
+
+def test_work_started_in_the_closing_turn_is_killed_after_the_grace():
+    run = waiting_run(remind_s=0)
+    run.after(7200)
+    run.init()
+    run.background("b2", "npm run dev")
+    run.result()
+    run.after(59)
+    assert run.kills == 0
+    run.after(2)
+    assert run.kills == 1 and run.wait.why
+
+
+def test_the_input_stays_open_between_the_stop_and_the_closing_message():
+    run = waiting_run(remind_s=0)
+    run.driver.stop_task("b1")
+    run.ends()
+    run.t += 30
+    assert run.driver.end_input() is False
+    run.driver.server_message("finish now")
+    run.t += 30
+    assert run.driver.end_input() is False
+    run.init()
+    run.result()
+    assert run.closed()
+
+
+def test_the_closing_turn_of_a_stopped_moved_call_counts():
+    run = Run(remind_s=0)
+    run.init()
+    run.feed(type="assistant", message={"content": [{"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {}}]})
+    run.feed(type="system", subtype="task_started", task_id="b1", tool_use_id="toolu_1", is_backgrounded=False)
+    run.driver._asked["r1"] = "toolu_1"
+    run.feed(type="system", subtype="task_updated", task_id="b1", patch={"is_backgrounded": True})
+    run.result()
+    assert run.driver.withheld is False and not run.proc.closed.is_set()  # held: that call's turn is to come
+    run.after(7200)
+    assert run.stops() == ["b1"]
+    run.ends()
+    run.init()
+    run.result()
+    assert run.driver.withheld is False and run.closed()  # the closing answer is a result, not held back
+
+
+def test_the_reminder_keeps_the_input_open_for_its_turn():
+    run = waiting_run()
+    run.after(900)
+    run.ends()
+    run.t += 4
+    assert run.driver.end_input() is False
+    run.t += 2
+    assert run.driver.end_input() is True  # no turn came

@@ -54,10 +54,16 @@ def usage_of(result: object) -> dict | None:
 class Driver:
     name = ""
     supports_nudge = True
-    # True when the process can start new turns after a turn ends, even with its stdin closed (background
-    # work finishing): the worker then reads on to EOF, and asks `in_turn` whether a new turn started.
+    # True when the process can start new turns after a turn ends (background work finishing, or a nudge),
+    # the former even with its stdin closed: the worker then reads on to EOF, asks `in_turn` whether a new
+    # turn started, and closes stdin once `end_input()`.
     lingers = False
     in_turn = False
+    between_turns = False  # a turn ended and no other one started, also when its result was held back
+    withheld = False  # the last turn's result was held back for a turn that never came: it is the outcome
+    working = False  # background work runs now
+    unread = False  # a nudge was handed over, or is being written, and the agent has not shown it read it
+    nudges_read = 0  # how many nudges the agent has read
     unfinished = False  # background work still runs, or ended with no turn to report it yet
     handshake = False  # True when start() returns only after the agent answered (it has started)
     # True once the agent has shown it took the prompt: starting, or opening a session, shows nothing.
@@ -168,7 +174,21 @@ class Driver:
             self.proc.write(self.user_line(text))
 
     def stop_task(self, task_id: str) -> None:
-        """Ask the agent to stop one background task."""
+        """Give one background task up and ask the agent to stop it: it no longer counts as running. Follow with
+        `server_message`: the input stays open for that turn."""
+
+    def input_over(self) -> bool:
+        """For a lingering driver: a turn ended and nothing is left that keeps the agent going, so its stdin
+        can be closed for it to exit."""
+        return True
+
+    def end_input(self) -> bool:
+        """If the input is over, mark the driver stopped, as one step for `nudge`. True for the one caller that
+        is then to close stdin."""
+        if self.stopped or not self.input_over():
+            return False
+        self.stopped = True
+        return True
 
     def stop(self) -> None:
         self.stopped = True
@@ -193,6 +213,9 @@ class Driver:
 
     def observe(self, line: str) -> None:
         """Remember the final result and session from one output line."""
+
+    def acknowledge(self, line: str) -> None:
+        """Take from a line only which nudges the agent has read: for output after the run's outcome is set."""
 
     def events(self, line: str) -> list[dict]:
         return []

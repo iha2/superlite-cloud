@@ -53,7 +53,6 @@ _LEFTOVER = ("this run's previous sandbox could not be removed, so nothing was s
 _PREFIX = "superlite/sessions/"
 _UNREACHABLE_PAUSE = 30.0  # seconds between tries to reach the git host before a start
 _UNREACHABLE_WAIT = 600.0  # seconds of those tries before the run fails
-_PAUSE_GRACE = 10.0  # seconds an agent that asks gets to exit while its background work runs
 _REMINDERS = 2  # times an agent is told what is not proven, before the PR opens as a draft
 _WAKE = "New on the pull request:"  # how prwatch starts the instruction of a wake
 
@@ -1380,6 +1379,27 @@ def _kill(driver) -> None:
         driver.stop()
 
 
+def _asks(driver) -> str | None:
+    """What the driver's last answer waits for: "plan", "question" (human-orchestrated runs only) or None."""
+    res = driver.result()
+    if not res.ok:
+        return None
+    if res.plan or PLAN_MARK in (res.text or ""):
+        return "plan"
+    return "question" if driver.orchestrator == "human" and is_question(res.text or "") else None
+
+
+_LEAVE_S = 2  # how long an agent that asked something or failed has to exit by itself, before its sandbox is stopped
+
+
+def _close_input(driver) -> None:
+    """End a lingering agent's input once it is over, so the agent exits. On another thread: closing waits
+    for a nudge write blocked on a full pipe."""
+    if not driver.end_input():
+        return
+    threading.Thread(target=driver.stop, daemon=True).start()
+
+
 def _pump_nudges(task, deps: Deps, driver, stop: threading.Event, secrets: list[str],
                  cancel: threading.Event | None = None) -> None:
     eng, off = deps.engine, False
@@ -1480,6 +1500,8 @@ def _pump_nudges(task, deps: Deps, driver, stop: threading.Event, secrets: list[
                     eng.add_live_event(task.id, "notice", {"text": "nudges are off"})
             if hasattr(driver, "tick"):
                 driver.tick()  # a nudge still unread may now move a long tool call to the background
+            if getattr(driver, "lingers", False):
+                _close_input(driver)  # no turn came for the last background work; no line would tell the reader
         except Exception:  # noqa: BLE001 - polling must never kill the run
             pass
         stop.wait(deps.poll)
@@ -1926,6 +1948,10 @@ def _agent_turns(task: Task, deps: Deps, box: dict, *, prompt: str, session: str
     if session:
         driver.resume_cost = _resume_cost(deps, task)
     driver.orchestrator = (getattr(task, "orchestrator", None) if remember else None) or "ai"
+    if hasattr(driver, "report_grace") and _num(getattr(st, "run_idle_minutes", 60)):
+        # The pump must close stdin well before the idle limit would call the wait a hang.
+        idle = _num(getattr(st, "run_idle_minutes", 60)) * 60
+        driver.report_grace = min(driver.report_grace, max(0, idle / 2 - deps.poll))
     if hasattr(driver, "background_after"):
         driver.background_after = _num(getattr(st, "nudge_background_seconds", 30))
     # The limits and cancellation hold from launch: start() writes the prompt (it can block on a full
@@ -1967,7 +1993,7 @@ def _agent_turns(task: Task, deps: Deps, box: dict, *, prompt: str, session: str
     def say(text: str) -> None:
         eng.add_live_event(task.id, "notice", {"text": redact(mask(text, secrets))})
 
-    # Claude starts new turns for its own background work: the run is not over while that runs.
+    # The driver says when the agent's input is over; this only bounds how long its background work may run.
     wait = BackgroundWait(driver, kill_all, say, remind_s=_num(getattr(st, "background_remind_minutes", 15)) * 60,
                           limit_s=_num(getattr(st, "background_max_hours", 2)) * 3600) if driver.lingers else None
     ticking = threading.Event()
@@ -1983,7 +2009,17 @@ def _agent_turns(task: Task, deps: Deps, box: dict, *, prompt: str, session: str
 
     if wait is not None:
         threading.Thread(target=tend, daemon=True).start()
-    end, asked = None, False
+    end, asked, late, serving, ours = None, False, None, False, threading.Event()
+
+    def leave(seconds: float) -> threading.Timer:
+        """Nothing is waited for any more: stop the sandbox if the agent has not left by then. Started before
+        anything that a nudge write blocked on a full pipe can hold."""
+        ticking.set()
+        timer = threading.Timer(seconds, lambda: (ours.set(), kill_all()))
+        timer.daemon = True
+        timer.start()
+        return timer
+
     try:  # the limits hold through teardown too: agent jobs have no timeout of their own
         try:
             for line in driver.lines():
@@ -1992,26 +2028,35 @@ def _agent_turns(task: Task, deps: Deps, box: dict, *, prompt: str, session: str
                 dog.seen()
                 events = list(driver.events(line))
                 save_session()
-                turn_over = False
                 for ev in events:
-                    if _turn_end(ev) == "done":
-                        box["accepted"] = turn_over = True
+                    if _turn_end(ev) == "done" and (driver.accepted or not driver.lingers):
+                        box["accepted"] = True
                     end = _turn_end(ev) or end
                     if _turn_end(ev) is None:
                         cap.feed(ev)
                         _announce(task, deps, ev, secrets)
                 if wait is not None:
                     wait.line()
-                if end and driver.lingers and driver.in_turn:
-                    end = None  # a later turn started: the last result is not the outcome
+                if end and driver.lingers and (driver.in_turn or (end == "done" and not driver.accepted)):
+                    end = None  # a later turn started, or the prompt's is to come: not the outcome
+                if end == "error" and driver.lingers and driver.working:
+                    late = leave(_LEAVE_S)  # its work may never end, and nothing is left to report it to
                 if cancel.is_set() or end == "error" or (end and not driver.lingers):
                     break
-                if turn_over and end and wait is not None:
-                    if remember and driver.running_background() and _asks(driver):
-                        asked = True  # a plan or question pauses at once: nothing is waited for
-                        _stop_background(driver)
-                        break
-                    wait.turn_ended()  # closes the agent's input once nothing of its own runs
+                # Nobody answers a pass that is not remembered: what it says there is no plan or question.
+                if remember and driver.lingers and driver.between_turns and _asks(driver):
+                    # The run waits for a person now. Other work, such as a preview's server, may never
+                    # end, and a nudge's turn would replace the plan: nudges stay for the next attempt.
+                    end, asked, driver.stopped = "done", True, True
+                    serving = driver.working
+                    if serving or driver.unread or driver.unfinished:
+                        # At once with an unread nudge: its turn must not start before the answer.
+                        late = leave(0 if driver.unread else _LEAVE_S)
+                    break
+                if end:
+                    # Not while background work runs: it may never end (a preview's server), and a
+                    # nudge then starts a new turn. Claude exits once this is closed; read until then.
+                    _close_input(driver)
         finally:
             stop.set()
             pump.join(5)
@@ -2020,20 +2065,21 @@ def _agent_turns(task: Task, deps: Deps, box: dict, *, prompt: str, session: str
                 _kill(driver)
             else:
                 cap.flush()
-                driver.stop()
+                if asked:  # not here: closing waits for a blocked nudge write, and the output must be read
+                    threading.Thread(target=driver.stop, daemon=True).start()
+                else:
+                    driver.stop()
         proc = getattr(driver, "proc", None)
-        # An error turn with background work is not waited for either: waiting is not idle, so nothing
-        # else would end it before the background limit.
-        stuck = asked or end == "error" and wait is not None and bool(driver.running_background())
-        late = threading.Timer(_PAUSE_GRACE, kill_all) if stuck else None
+        if asked:
+            for line in proc.lines():  # drained, so it can exit; the answer above stands
+                driver.acknowledge(line)
+        r = proc.wait() if proc is not None else None
         if late is not None:
-            ticking.set()
-            late.start()
-        try:
-            r = proc.wait() if proc is not None else None
-        finally:
-            if late is not None:
-                late.cancel()
+            late.cancel()
+            late.join()  # a kill under way ends before the run is saved
+            if asked and ours.is_set() and serving and not cancel.is_set():
+                eng.add_live_event(task.id, "notice", {
+                    "text": "background work was stopped (a preview too): the run waits for you"})
     finally:
         ticking.set()
         watching.set()
@@ -2043,8 +2089,12 @@ def _agent_turns(task: Task, deps: Deps, box: dict, *, prompt: str, session: str
     sb.clear()  # the turn's container is gone; the preview is stopped
     if cancel.is_set() or _cancelled(task, deps):
         return Turns(_gone(task, deps))
-    if dog.why and end is None:  # a hang after the result only cost the teardown: the result stands
-        return bad(dog.why)
+    why = dog.why or (wait.why if wait is not None else None)  # the limit that ended the process
+    if (end is None and driver.withheld and r is not None and not r.timed_out
+            and (why or (r.code == 0 and not killing.is_set()))):
+        end = "done"  # the turn its last result was held back for never came; a bad exit still fails
+    if why and end is None:  # a hang after the result only cost the teardown: the result stands
+        return bad(why)
     if r is not None and r.timed_out:
         return bad("timed out")
     res = driver.result()
@@ -2060,21 +2110,6 @@ def _agent_turns(task: Task, deps: Deps, box: dict, *, prompt: str, session: str
     if end == "error" or not res.ok:
         return bad(res.text or _exit_reason(r), secrets)
     return Turns(None, res, driver)
-
-
-def _asks(driver) -> bool:
-    """The last turn ended on a plan or a question."""
-    res = driver.result()
-    return bool(res.plan or PLAN_MARK in (res.text or "")
-                or driver.orchestrator == "human" and is_question(res.text or ""))
-
-
-def _stop_background(driver) -> None:
-    for task_id, _ in driver.running_background():
-        try:
-            driver.stop_task(task_id)
-        except (OSError, ValueError):  # the pipe to the agent is gone
-            return
 
 
 def _paused(task, deps: Deps, box: dict, turns: Turns, cache, sb, name: str, who: dict, final: str):

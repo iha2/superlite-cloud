@@ -1,4 +1,5 @@
 """After its pull request opens, a run is done only once adversary finished a pass on it."""
+import functools
 import json
 import os
 import shutil
@@ -10,6 +11,7 @@ import time
 import pytest
 
 from slcloud import worker
+from slcloud.waiting import BackgroundWait
 from test_githost_e2e import PR_URL, TOKEN, e2e  # noqa: F401 - fixture
 from test_worker import env, git, submit  # noqa: F401 - fixtures and helpers of the worker tests
 from test_worker_finish import AGENT, Host, again, go, notices, plan, row
@@ -54,8 +56,20 @@ REVIEW = textwrap.dedent('''
         rows = ["# list <!-- %s -->" % json.dumps(header)]
         rows += ["- [x] item <!-- %s -->" % json.dumps(i) for i in items]
         open(".superlite/adversary/github.com-acme__web-7.md", "w").write("\\n".join(rows) + "\\n")
+    if "server" in actions:
+        say({{"type": "system", "subtype": "task_started", "task_id": "b1", "is_backgrounded": True,
+             "description": "npm run dev", "session_id": "s_adv"}})
     say({{"type": "result", "session_id": "s_adv", "result": "Plan ready. Reply approve to start",
          "is_error": False, "total_cost_usd": 0.05, "usage": {{"input_tokens": 1, "output_tokens": 1}}}})
+    if "server" in actions:
+        open(os.path.join(tmp, "serving"), "w").close()
+        for got in map(json.loads, iter(sys.stdin.readline, "")):
+            if got["type"] != "user":
+                continue
+            say({{"type": "system", "subtype": "init", "session_id": "s_adv"}})
+            say({{"type": "user", "isReplay": True, "session_id": "s_adv", "message": got["message"]}})
+            say({{"type": "result", "session_id": "s_adv", "result": "ok", "is_error": False}})
+        time.sleep(60 if "stays" in actions else 0)
 ''')
 
 WAKE = "New on the pull request: comment by rev. Make one more pass."
@@ -203,6 +217,28 @@ def test_cancel_during_the_pass(run, action):
     assert not th.is_alive() and len(passes(run)) == 1
     assert row(run, t.id)["status"] == ("cancelled" if action == "cancel" else "failed")
     assert row(run, t.id, "pull_requests", "task")["state"] == "open"
+
+
+@pytest.mark.parametrize("stays", [False, True])
+def test_a_pass_that_leaves_a_server_takes_nudges_and_ends(run, monkeypatch, stays):
+    """Its answer reads like a plan, but nobody approves a pass: it goes on until the background limit."""
+    run.deps.settings.background_max_hours = 3 / 3600
+    monkeypatch.setattr(worker, "BackgroundWait", functools.partial(BackgroundWait, grace_s=0.5))
+    review(run, ["list", "server", *(["stays"] if stays else [])])
+    t = submit(run, "Fix the login redirect")
+    th = threading.Thread(target=worker.run_task, args=(t, run.deps))
+    th.start()
+    end = time.monotonic() + 60
+    while time.monotonic() < end and not (run.tmp / "serving").exists():
+        time.sleep(0.02)
+    nudge = run.eng.add_nudge(t.id, run.chris, "check the header too")
+    th.join(45)
+    assert not th.is_alive()
+    got = row(run, t.id)
+    assert got["status"] == "done", got["error"]
+    assert row(run, nudge, "nudges")["status"] == "delivered"
+    assert len(passes(run)) == 1 and got["session"] == "s_abc"
+    assert any(str(n).startswith("stopped background work after") and "npm run dev" in n for n in notices(run, t.id))
 
 
 def test_merged_pr_is_done_without_a_retry(run):
