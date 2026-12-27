@@ -21,7 +21,9 @@ SKEW_S = 60  # a review is timed by the container's clock, `since` by the host's
 REOPENED = "A draft pull request is open because the work is not proven finished."
 _RUNS, _SUMMARIES = 50, 200
 _STALE = "code changed after the last test run"
-_RUN_ID = re.compile(r"([0-9]{8}T[0-9]{6})-[0-9]+-[0-9a-f]+")  # run_tests': its start time first, in UTC
+# run_tests': its start time first, by the container's local clock, so ids are ordered against each other only
+_RUN_ID = re.compile(r"([0-9]{8}T[0-9]{6})-[0-9]+-[0-9a-f]+")
+_UNFINISHED = "the last test run has not finished"
 _CLI = "bash /opt/superlite/skills/swarm/scripts/superlite-cli"
 # how an agent gets a test run recorded
 TESTS = f"`{_CLI} run_tests --affected --base <base>`, where <base> is the commit this work started from"
@@ -141,8 +143,9 @@ def _started(run_id: object) -> float | None:
 def newest_tests(root: str) -> tuple[float, dict] | None:
     """(mtime, summary) of the full or affected run that started last: a run that started earlier and
     finished later does not replace it. A record is ordered by (its start time, else its mtime; its mtime),
-    one key for all, so records with and without a run id mix."""
-    best = None  # (key, mtime, summary)
+    one key for all, so records with and without a run id mix. A red full run that finished after the tests of a
+    green one began is given instead: that one did not cover it."""
+    best = red = None  # (key, mtime, summary); (mtime, summary) of the red full run that finished last
     for folder in _folders(root):
         runs = [n for n in list_records(root, f"{folder}/tests/runs") if n.endswith(".json")]
         # ids sort by their start, so the bound keeps the newest started; other names go first
@@ -156,7 +159,37 @@ def newest_tests(root: str) -> tuple[float, dict] | None:
             key = (got[1] if at is None else at, got[1])
             if best is None or key >= best[0]:
                 best = (key, got[1], s)
-    return None if best is None else (best[1], best[2])
+            if s["mode"] == "full" and s["failed"] and not _no_command(s) and (red is None or got[1] >= red[0]):
+                red = (got[1], s)
+    if best is None:
+        return None
+    _, at, s = best
+    took = s.get("seconds")
+    took = took if type(took) in (int, float) and 0 <= took < 1e9 else 0  # an int too big for a float raises
+    return red if red and not s["failed"] and red[0] > at - took else (at, s)
+
+
+def _unfinished(root: str, record: tuple[float, dict] | None) -> float | None:
+    """When a `--background` run without a summary started, if that is after `record` (`newest_tests`') did;
+    else None. A --fast one cannot be told apart until it has a summary; a killed one is cleared by a later run."""
+    folders = _folders(root)
+    for folder in (folders[0], folders[-1]):  # the live one and the newest archived
+        pointer = _json(read_record(root, f"{folder}/tests/latest", RECORD_CAP) or "")
+        if not isinstance(pointer, dict):
+            continue
+        ident, began = pointer.get("id"), pointer.get("started")
+        at = _started(ident)
+        if at is None or type(began) not in (int, float):
+            continue
+        if record is not None:
+            last = _started(record[1].get("run_id"))
+            if (began <= record[0]) if last is None else (at <= last):
+                continue
+        # an archived run that was still going writes its summary to the live folder
+        if not any(isinstance(_json(read_record(root, f"{f}/tests/runs/{ident}.json", RECORD_CAP) or ""), dict)
+                   for f in (folder, folders[0])):
+            return began
+    return None
 
 
 def has_tests(run_dir: str) -> bool:
@@ -172,9 +205,12 @@ def _no_command(s: dict) -> bool:
 
 
 def red_since(run_dir: str, before: tuple[float, dict] | None, started: float) -> str:
-    """The gap when the newest test run is red and was recorded after `started`, when `before` was the newest;
-    else ""."""
+    """The gap when the newest test run is red and was recorded after `started`, when `before` was the newest,
+    or a run started after it has not finished; else ""."""
     tests = newest_tests(run_dir)
+    running = _unfinished(run_dir, tests)
+    if running is not None and running >= started - SKEW_S:
+        return _UNFINISHED
     if (tests is None or tests == before or tests[0] < started - SKEW_S or not tests[1]["failed"]
             or _no_command(tests[1])):
         return ""
@@ -237,7 +273,9 @@ def missing(run_dir: str, names: list[str], since: float, *, reviews: bool = Tru
     tests = newest_tests(run_dir)
     no_command = tests is not None and _no_command(tests[1])
     edited = _last_edit(run_dir, changed)
-    if no_command:  # nothing to be green, but the record must still follow the last change
+    if _unfinished(run_dir, tests) is not None:
+        gap = _UNFINISHED
+    elif no_command:  # nothing to be green, but the record must still follow the last change
         gap = _STALE if tests[0] < edited else ""
     else:
         gap = _tests_gap(tests, edited)

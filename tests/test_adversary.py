@@ -221,3 +221,12 @@ def test_long_instructions_are_cut_from_the_oldest():
     later = ["OLDEST " + "a" * 5000, "MIDDLE " + "b" * 5000, "newest " + "c" * 20000]
     p = adversary.prompt(task(), URL, [], later=later)
     assert later[2] in p and "OLDEST" not in p and "MIDDLE" not in p and "2 earlier instructions are cut" in p
+
+
+def test_a_handled_comment_whose_thread_is_still_to_be_resolved_holds_the_pass(tmp_path):
+    open_thread = {"resolvable": True, "closed": False}
+    verdict = read(tmp_path, item("C1"), item("P1", **open_thread), item("P2", "answered", bot=True, **open_thread))
+    assert not verdict.ok and "P1, P2" in verdict.why and "needs-me" in verdict.why
+    assert read(tmp_path, item("C1"), item("P1", resolvable=True, closed=True), item("P2", resolvable=False),
+                item("P3", "answered", bot=False, **open_thread), item("P4", "needs me", bot=True, **open_thread),
+                item("P5", "answered")).ok

@@ -208,6 +208,9 @@ def read(run_dir: str, pr_url: str, head: str) -> Verdict:
         states[item["id"]] = state
     unmet = [i for i, s in states.items() if i.startswith("C") and s not in _HANDLED]
     unhandled = [i for i, s in states.items() if i.startswith("P") and s not in _HANDLED]
+    # superlite's `needs_resolve`: handled, but the thread it should have resolved is still open
+    unclosed = [i["id"] for i in items if i["id"].startswith("P") and i.get("resolvable") and not i.get("closed")
+                and (i["state"] == "fixed" or (i["state"] == "answered" and i.get("bot")))]
     synced = header.get("synced_at")
     synced = float(synced) if isinstance(synced, (int, float)) and 0 <= synced < 1e12 else None
     checks = header.get("checks")
@@ -219,7 +222,9 @@ def read(run_dir: str, pr_url: str, head: str) -> Verdict:
         why = "the checklist has no contract"
     else:
         why = "; ".join(f"{what}: {', '.join(ids[:10])}"
-                        for what, ids in (("criteria not met", unmet), ("comments not handled", unhandled)) if ids)
+                        for what, ids in (("criteria not met", unmet), ("comments not handled", unhandled),
+                                          ("threads still open (run reply again; if the host refuses to resolve "
+                                           "one, mark it needs-me)", unclosed)) if ids)
     return Verdict(ok=not why, needs_you=sum(s == "needs me" for s in states.values()), why=why, synced_at=synced,
                    failed_checks=[n for n, s in checks.items() if s == "fail"] if isinstance(checks, dict) else [],
                    text=text)

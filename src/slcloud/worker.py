@@ -262,10 +262,8 @@ def _claims(deps, row) -> dict[str, float]:
     last = json.loads(row["result"]) if row["result"] else None
     branch = last.get("branch") if isinstance(last, dict) else None
     named = [*_own_branches(deps, row["id"]), *(to for _, to in _pushed_rows(deps, row["id"]))]
-    if branch:
-        named.append(branch)
-    elif row["pr"]:
-        named.append(_PREFIX + names.slug(row["name"]))
+    if row["pr"] or branch and last.get("pushed"):  # a result that was never pushed claims nothing
+        named.append(branch or _PREFIX + names.slug(row["name"]))
     created = datetime.fromisoformat(row["created"]).timestamp()
     return {**dict.fromkeys(named, created), **_stamps(deps, row["id"])}
 
@@ -483,8 +481,15 @@ def publish_pending(deps: Deps) -> bool:
                 if not sha:
                     cache.drop_ref(f"refs/runs/{tid}")  # as in _gate
                     sha = cache.fetch_from(os.path.join(st.work_dir, tid), branch, into=gref)
-                refused = _record_push(deps, cache, tid, gref, branch)
-                pushed = (refused is not False and not _anothers_branch(cache, task, gref, branch)
+                # Asked before the claim: a worker that stops here must not leave one on a branch that origin
+                # holds and this run never pushed. The lease would refuse that push anyway.
+                with contextlib.suppress(RuntimeError):  # origin unreachable: the push fails by itself
+                    cache.fetch()
+                tip = cache.tip(branch)
+                theirs = (_anothers_branch(cache, task, gref, branch) or bool(tip) and tip != sha
+                          and not (_published(cache, tid) or _pushed(deps, tid, branch)))
+                refused = False if theirs else _record_push(deps, cache, tid, gref, branch)
+                pushed = (refused is not False
                           and (cache.push(gref, branch, expect=_published(cache, tid))
                                or _push_over_own(deps, cache, tid, gref, branch)))
                 if not pushed and refused:

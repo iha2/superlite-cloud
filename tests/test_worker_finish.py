@@ -1077,3 +1077,43 @@ def test_an_automatic_reopen_leaves_a_newer_generation_alone(run, monkeypatch):
     got = row(run, t.id)
     assert (got["status"], got["auto_reopens"], got["session"]) == ("failed", 0, "newer")
     assert not [n for n in notices(run, t.id) if "nudge this run" in n]
+
+
+def test_a_publish_cut_by_a_stopping_worker_does_not_claim_a_branch_origin_gave_another_run(hosted, monkeypatch):
+    run = hosted
+    plan(run, ["code", "proof"], ["code", "plan"], ["code", "proof"])
+    a, ra = go(run)
+    branch = ra.result["branch"]
+    b, rb = named(run, a.name)
+    assert rb.status == "waiting", rb.error
+
+    class Stopped(BaseException):
+        pass
+
+    def push(*args, **kwargs):
+        raise Stopped
+
+    filestore.request_publish(run.store, b.id)
+    with monkeypatch.context() as m:
+        m.setattr(repocache.RepoCache, "push", push)
+        try:
+            worker.publish_pending(run.deps)
+        except Stopped:
+            pass
+    worker.publish_pending(run.deps)  # the retry after the restart, when the first one was cut
+    assert filestore.get(run.store, b.id)["pushed"] is False
+    run.eng.cancel("w1", b.id)
+    r = nudge(run, a.id)
+    assert r.status == "done" and r.result["branch"] == branch, r.error
+
+
+def test_a_result_that_was_never_pushed_claims_no_branch(hosted):
+    run = hosted
+    a, ra = go(run)
+    branch = ra.result["branch"]
+    merged(run, a.id, branch)
+    other = run.eng.submit("w1", run.remote, "other", "claude", "main", owner=run.chris, name="b_side")
+    run.store.exec("UPDATE tasks SET status='done', result=? WHERE id=?",
+                   (json.dumps({"branch": branch, "pushed": False}), other.id))
+    r = nudge(run, a.id)
+    assert r.status == "done" and r.result["branch"] == branch, r.error

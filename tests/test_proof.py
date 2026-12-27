@@ -291,3 +291,49 @@ def test_the_summaries_bound_keeps_the_newest_started(tmp_path, monkeypatch):
     recorded(tmp_path, NOW - 200, NOW - 10)
     rec(tmp_path, NOW - 300, ".superlite/tests/runs/zzz.json")
     assert newest(tmp_path) == (-90, 1)
+
+
+def latest(root, started, folder=".superlite", text=None):
+    """The pointer `run_tests --background` leaves before its run has a summary."""
+    ident = run_id(started)
+    put(root, f"{folder}/tests/latest", text or json.dumps({"id": ident, "summary": "/x.json", "started": started}))
+    return ident
+
+
+@pytest.mark.parametrize("folder", [".superlite", ".superlite/runs/20260101T000000"])
+def test_a_newer_background_run_without_a_summary_is_not_proof(tmp_path, folder):
+    unfinished = "the last test run has not finished"
+    code(tmp_path, at=NOW - 500)
+    recorded(tmp_path, NOW - 300, NOW - 250)
+    review(tmp_path)
+    ident = latest(tmp_path, NOW - 100, folder)
+    assert gaps(tmp_path) == [unfinished]
+    assert proof.red_since(str(tmp_path), None, NOW - 200) == unfinished
+    assert not proof.red_since(str(tmp_path), None, NOW)  # a run from before what was accepted
+    rec(tmp_path, NOW - 60, f".superlite/tests/runs/{ident}.json", mode="fast", run_id=ident)  # it was a --fast one
+    assert gaps(tmp_path) == []
+
+
+def test_a_killed_background_run_is_cleared_by_a_later_one_and_a_damaged_pointer_is_none(tmp_path):
+    code(tmp_path, at=NOW - 500)
+    review(tmp_path)
+    latest(tmp_path, NOW - 100)
+    assert gaps(tmp_path) == ["the last test run has not finished"]
+    recorded(tmp_path, NOW - 50, NOW - 40)  # in the foreground: the pointer still names the killed one
+    assert gaps(tmp_path) == []
+    for text in ("{", "[]", '{"id": "../../x", "started": 1}', '{"id": 7}', "[" * 100_000):
+        latest(tmp_path, NOW - 10, text=text)
+        assert gaps(tmp_path) == []
+
+
+@pytest.mark.parametrize("red_end, hidden", [(-10, True), (-50, True), (-150, False)])
+def test_a_red_full_run_that_ended_after_the_newest_started_is_a_gap(tmp_path, red_end, hidden):
+    code(tmp_path, at=NOW - 500)
+    review(tmp_path)
+    ident = run_id(NOW - 200)
+    rec(tmp_path, NOW + red_end, f".superlite/tests/runs/{ident}.json", mode="full", run_id=ident, failed=1,
+        failures=["t.py::test_a: boom"])
+    green = run_id(NOW - 100)  # ran from NOW - 80 to NOW - 20
+    rec(tmp_path, NOW - 20, f".superlite/tests/runs/{green}.json", run_id=green, seconds=60)
+    assert bool(gaps(tmp_path)) is hidden
+    assert bool(proof.red_since(str(tmp_path), None, NOW - 300)) is hidden
