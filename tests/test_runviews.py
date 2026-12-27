@@ -273,3 +273,14 @@ def test_delete_holds_the_write_lock_against_a_reopen_elsewhere(env, monkeypatch
     runviews.delete_run(st, who["chris"], "login_fix")
     assert seen == ["blocked"]
     assert not st.query("SELECT 1 FROM tasks WHERE id=?", (t.id,))
+
+
+def test_a_notice_on_a_finished_run_shows_in_its_detail_only(env):
+    st, eng, ids, who, _ = env
+    t = sub(eng, ids["chris"])
+    setstatus(st, t, "done")
+    before = runviews.view_run(st, who["chris"], "login_fix")
+    eng.add_live_event(t.id, "notice", {"text": "The pull request was merged. No longer watching it."})
+    after = runviews.view_run(st, who["chris"], "login_fix")
+    assert after["last_event"] == eng.events(t.id)[-1]["id"] > before["last_event"]
+    assert {**after, "last_event": 0} == {**before, "last_event": 0}  # `updated`, the lists' order, stays

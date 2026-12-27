@@ -193,7 +193,9 @@ def view_run(store: Store, who: Principal, ref: str, settings=None) -> dict:
     out.update(prompt=redact(row["prompt"] or ""), plan=redact(row["plan"]) if row["plan"] else None,
                result=_clean_result(task.result), error=redact(row["error"]) if row["error"] else None,
                orchestrator=row.get("orchestrator") or "ai", waiting_on=row.get("waiting_on"),
-               question=_question(store, row))
+               question=_question(store, row),
+               # the run page's sign of news on a finished run; `updated` is left alone, it orders the lists
+               last_event=store.query("SELECT MAX(id) AS id FROM events WHERE task=?", (row["id"],))[0]["id"] or 0)
     if out["access"] == "owner":
         out["shares"] = runs.shares_of(store, row["id"])
     if settings is not None:

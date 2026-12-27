@@ -1600,8 +1600,7 @@ _UNTOUCHED = ('l=$(git log -g --format=%gs HEAD) && ! printf "%s\\n" "$l" | grep
 def _branch_state(run_dir: str, name: str) -> int:
     """0 when the checkout has the session branch of `name`, 1 when it has not, else git could not say."""
     ref = f"refs/heads/superlite/sessions/{names.slug(name)}"
-    return repocache.run(["git", "-C", run_dir, "rev-parse", "--verify", "-q", ref],
-                         capture_output=True, timeout=60).returncode
+    return repocache.in_checkout(run_dir, "rev-parse", "--verify", "-q", ref).returncode
 
 
 def _half_made(sb, run_dir: str, name: str) -> bool:
@@ -1653,8 +1652,7 @@ _UNMERGE = ('for p; do git cat-file -e "HEAD:$p" 2>/dev/null && continue; '
 def _merge_edits(task, deps: Deps, sb, run_dir: str, sha: str, box: dict) -> None:
     """Fast-forward the checkout to the user's edits, finishing a merge that was cut after it wrote
     files and before it moved HEAD. All git that reads the files runs in the sandbox."""
-    head = repocache.run(["git", "-C", run_dir, "rev-parse", "--verify", "HEAD"],
-                         capture_output=True, text=True, timeout=60, check=True).stdout.strip()
+    head = repocache.in_checkout(run_dir, "rev-parse", "--verify", "HEAD", text=True, check=True).stdout.strip()
     mark = f"{head} {sha}"
     try:
         with open(_merging_path(deps, task.id)) as f:
@@ -1832,8 +1830,7 @@ def _drop_branch_before(deps: Deps, task_id: str) -> None:
 
 
 def _is_ancestor(repo: str, a: str, b: str) -> bool:
-    return repocache.run(["git", "-C", repo, "merge-base", "--is-ancestor", a, b],
-                         capture_output=True, timeout=60).returncode == 0
+    return repocache.in_checkout(repo, "merge-base", "--is-ancestor", a, b).returncode == 0
 
 
 def _owns_pushed_branch(cache, run_dir: str, branch: str, before: str | None, base: str) -> bool:
@@ -2179,7 +2176,7 @@ def _start_proof(task, deps: Deps, box: dict) -> None:
 
 
 def _run_git(run_dir: str, *args: str, check: bool = True) -> str:
-    p = repocache.run(["git", "-C", run_dir, *args], capture_output=True, text=True, timeout=60)
+    p = repocache.in_checkout(run_dir, *args, text=True)
     if check and p.returncode != 0:
         raise RuntimeError(f"git {args[0]} failed: {p.stderr.strip()[:300]}")
     return p.stdout.strip() if p.returncode == 0 else ""
@@ -2200,17 +2197,35 @@ _OTHER_DIRTY = ('git worktree list --porcelain | sed -n "s/^worktree //p" | sed 
                 'printf "dirty-worktree:%.200s\\n" "$w" >&2; exit 3; fi; done')
 
 
+_SHA = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
 # Reflog subjects of a commit made in the checkout; a fetch, clone, checkout or fast-forward makes none.
 _MADE = re.compile(r"(commit( \([^)]*\))?|cherry-pick|revert|am):|(merge|pull)[^:]*: Merge made|"
                    r"(rebase|pull)[^:]*\((pick|reword|edit|squash|fixup|continue)\):")
+_REFLOGS, _REFLOG_BYTES = 2000, 32 * 1024 * 1024  # how much of the checkout's reflogs is read
 
 
 def _made_here(run_dir: str) -> set[str]:
-    """The commits the checkout's own reflogs say were made in it."""
-    out = _run_git(run_dir, "log", "--walk-reflogs", "--max-count=5000", "--format=%H %<(300,trunc)%gs",
-                   "--all", "HEAD", "--", check=False)
-    return {sha for sha, _, what in (ln.partition(" ") for ln in out.splitlines())
-            if _MADE.match(what) and what.strip() != "cherry-pick: fast-forward"}
+    """The commits the checkout's own reflogs (of HEAD, of its worktrees and of the local branches) say were
+    made in it. The files are read as they are: `git log` runs the programs the checkout's config names."""
+    rels = [".git/logs/HEAD", *(f".git/worktrees/{n}/logs/HEAD"
+                                for n in proof.list_records(run_dir, ".git/worktrees")), ".git/logs/refs/heads"]
+    made: set[str] = set()
+    left = _REFLOG_BYTES
+    for _ in range(_REFLOGS):
+        if not rels:
+            break
+        rel = rels.pop(0)
+        text = proof.read_record(run_dir, rel, left)
+        if text is None:  # a folder of branches, else nothing to read
+            rels += [f"{rel}/{n}" for n in proof.list_records(run_dir, rel)]
+            continue
+        left -= len(text)
+        for line in text.split("\n"):
+            ids, _, what = line.partition("\t")
+            sha = ids.split(" ", 2)[1:2]
+            if sha and _SHA.fullmatch(sha[0]) and _MADE.match(what) and what != "cherry-pick: fast-forward":
+                made.add(sha[0])
+    return made
 
 
 def _elsewhere(cache, sb, run_dir: str, head: str, base: str) -> list[str]:
@@ -2225,9 +2240,8 @@ def _elsewhere(cache, sb, run_dir: str, head: str, base: str) -> list[str]:
                 *files._git(cache, ["for-each-ref", "--format=%(objectname)", "refs/heads"]).stdout.split()]
 
     def new(shas: list[str], old: list[str], most: int = 1) -> list[str]:
-        p = repocache.run(["git", "-C", run_dir, "rev-list", f"-n{most}", "--ignore-missing", "--stdin"],
-                          input="\n".join([*shas, *("^" + o for o in old)]), capture_output=True, text=True,
-                          timeout=60)
+        p = repocache.in_checkout(run_dir, "rev-list", f"-n{most}", "--ignore-missing", "--stdin",
+                                  input="\n".join([*shas, *("^" + o for o in old)]), text=True)
         if p.returncode != 0:
             raise RuntimeError(f"git rev-list failed: {p.stderr.strip()[:300]}")
         return p.stdout.split()
@@ -2284,10 +2298,9 @@ def _nothing_to_hand_off(task, deps: Deps, box: dict, run_dir: str, head: str, b
         rows = deps.engine.store.query("SELECT url, head, draft, synced_at FROM pull_requests WHERE task=?",
                                        (task.id,))
         # A draft is judged again: it is not proven, or the host still has to take it out of draft.
-        if not rows or rows[0]["head"] != head or rows[0]["draft"]:
+        if not rows or head not in (rows[0]["head"], box.get("taken")) or rows[0]["draft"]:
             return None
-        # A later test run can be red. A checkout that holds none (it was rebuilt) says nothing.
-        if proof.has_tests(run_dir) and proof.missing(run_dir, _changed(run_dir, base, head), 0.0, reviews=False):
+        if _gaps(task, deps, run_dir, base, head, box.get("taken")):  # a later test run can be red
             return None
         result = {**(task.result if isinstance(task.result, dict) else {}), "pr_url": rows[0]["url"]}
         note = "nothing new since the pull request"
@@ -2300,18 +2313,22 @@ def _nothing_to_hand_off(task, deps: Deps, box: dict, run_dir: str, head: str, b
 
 
 def _changed(run_dir: str, base: str, head: str) -> list[str]:
-    out = _run_git(run_dir, "diff", "--name-only", "--no-renames", "--no-ext-diff", "-z", base, head)
+    out = _run_git(run_dir, "diff-tree", "-r", "--name-only", "--no-renames", "--no-ext-diff", "-z", base, head)
     return [n for n in out.split("\0") if n]
 
 
-def _gaps(task, deps: Deps, run_dir: str, base: str, head: str) -> list[str]:
+def _gaps(task, deps: Deps, run_dir: str, base: str, head: str, taken: str | None = None) -> list[str]:
+    """What is not proven. `taken`: the pull request's head, when all it has beyond the accepted one is others'."""
     row = deps.engine.store.query("SELECT proof_since FROM tasks WHERE id=?", (task.id,))[0]
     since = datetime.fromisoformat(row["proof_since"]).timestamp() if row["proof_since"] else 0.0
     pr = deps.engine.store.query("SELECT head, draft FROM pull_requests WHERE task=?", (task.id,))
     result = task.result if isinstance(task.result, dict) else {}
     # No code committed since a commit that was proven: its review still counts, and a rebuilt
     # checkout, which holds no records, has nothing to prove again.
-    proven = (result.get("proven"), pr[0]["head"] if pr and not pr[0]["draft"] else None)
+    proven = (result.get("proven"), *((pr[0]["head"], taken) if pr and not pr[0]["draft"] else ()))
+    if head in proven:  # accepted as it stands: file times say nothing, only a later red run does
+        red = proof.red_since(run_dir, None, result.get("proven_at") or 0.0)
+        return [red] if red and proof.code(_changed(run_dir, base, head)) else []
     kept = any(p and (p == head or _is_ancestor(run_dir, p, head) and not proof.code(_changed(run_dir, p, head)))
                for p in proven)
     if kept:
@@ -2369,11 +2386,66 @@ _PR_REMOTE = ('{ git remote set-url pr "$1" 2>/dev/null || git remote add pr "$1
               'git config "branch.$2.pushRemote" pr && git checkout -q "$2" && mkdir -p .git/info && '
               # a rebuilt checkout: what adversary keeps there is never committed
               '{ grep -qxF .superlite/ .git/info/exclude 2>/dev/null || echo .superlite/ >>.git/info/exclude; }')
-# Take what others pushed to the PR branch; a checkout that diverged from it is left as it is.
-_PR_CATCH_UP = ('git fetch -q "$1" "refs/heads/$2" && git update-ref "refs/remotes/pr/$2" FETCH_HEAD && '
-                '{ git merge -q --ff-only FETCH_HEAD || true; }')
+# Take what others pushed to the PR branch `$2` of `$1` into the checkout. A branch rewritten there replaces a
+# clean checkout that holds nothing beyond `$3`, the accepted head. A checkout that diverged is left as it is,
+# or with `$4` merged; exit 1 when that is left to the agent.
+_PR_CATCH_UP = ('git fetch -q "$1" "refs/heads/$2" && git update-ref "refs/remotes/pr/$2" FETCH_HEAD || exit 1; '
+                '[ "$(git symbolic-ref -q HEAD)" = "refs/heads/$2" ] && on=1 || on=; '
+                'if [ "$on" ] && git merge-base --is-ancestor HEAD "$3" && '
+                '! git merge-base --is-ancestor "$3" FETCH_HEAD && '
+                f"w=$(git status --porcelain {_NO_SECRETS} ':(exclude).superlite') && "
+                '[ -z "$w" ] && '
+                'git reset -q --keep FETCH_HEAD; then exit 0; fi; '
+                'git merge-base --is-ancestor FETCH_HEAD "refs/heads/$2" && exit 0; '
+                '[ "$on" ] && git merge -q --ff-only FETCH_HEAD && exit 0; '
+                '[ "$4" ] || exit 0; [ "$on" ] || exit 1; '
+                '! git rev-parse -q --verify MERGE_HEAD >/dev/null || exit 1; '  # a merge of the agent's own
+                'git merge -q -m "$4" FETCH_HEAD && exit 0; git merge --abort; exit 1')
 # Commits made off the branch (a detached HEAD) still go to it.
 _ON_BRANCH = ('if git merge-base --is-ancestor "refs/heads/$1" HEAD; then git update-ref "refs/heads/$1" HEAD; fi')
+
+
+def _take_pr_in(task, deps: Deps, box: dict, run_dir: str, cache, sb, who: dict, branch: str) -> str:
+    """Before a build of a run with an open pull request: take in what others pushed to it. The sentence that
+    leaves a merge to the agent, else "". Never fails the run."""
+    rows = deps.engine.store.query("SELECT head FROM pull_requests WHERE task=? AND state NOT IN ('merged', 'closed')",
+                                   (task.id,))
+    if not rows:
+        return ""
+    accepted = rows[0]["head"] or ""
+
+    def say(text: str) -> None:
+        deps.engine.add_live_event(task.id, "notice", {"text": text})
+
+    try:
+        with cache.lock():
+            _require(deps, task, box)
+            cache.fetch()
+            tip = cache.tip(branch)
+    except RuntimeError:
+        say("could not read the pull request branch")
+        return ""
+    if not tip:
+        return ""
+    try:
+        sb.sh(["sh", "-c", _PR_CATCH_UP, "sh", cache.path, branch, accepted,
+               "Merge what others pushed to the pull request"], who)
+    except RuntimeError:
+        if deps.closed.is_set():
+            raise
+        if _run_git(run_dir, "rev-parse", "--verify", "-q", f"refs/remotes/pr/{branch}", check=False) != tip:
+            say("could not read the pull request branch")
+            return ""
+        say("others pushed to the pull request branch and it could not be merged; the agent is asked to")
+        return (f"\n\nOthers pushed to this run's pull request branch: before anything else, merge "
+                f"refs/remotes/pr/{branch} into {branch} and resolve the conflicts.")
+    try:
+        if (accepted and _run_git(run_dir, "rev-parse", "HEAD") == tip
+                and not _pass_code(cache, task.base, accepted, tip)):
+            box["taken"] = tip
+    except RuntimeError:  # it then needs its own proof
+        pass
+    return ""
 
 
 def _pr_closed(task, deps: Deps, cred, number: int) -> str:
@@ -2471,7 +2543,7 @@ def _adversary(task, deps: Deps, box: dict, run_dir: str, cache, sb, cred, tokdi
         with cache.lock():
             cache.fetch()
         try:
-            sb.sh(["sh", "-c", _PR_CATCH_UP, "sh", cache.path, branch])
+            sb.sh(["sh", "-c", _PR_CATCH_UP, "sh", cache.path, branch, pr["head"] or "", ""])
         except RuntimeError:
             eng.add_live_event(task.id, "notice", {"text": "could not read the pull request branch"})
         if pr["checklist"]:
@@ -2525,7 +2597,7 @@ def _adversary(task, deps: Deps, box: dict, run_dir: str, cache, sb, cred, tokdi
             again = mask(reason, secrets)
             eng.add_live_event(task.id, "notice", {"text": f"adversary did not finish: {again}; trying once more"})
         if "proven" in result:  # the pass's own commits are accepted with it
-            result = {**result, "proven": tip}
+            result = {**result, "proven": tip, "proven_at": time.time()}
         with _writing(deps, task, box) as ours:
             if not ours:
                 raise Superseded(f"run {task.id} moved on")
@@ -2768,6 +2840,7 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
             return review(dict(task.result), answer if _WAKE in answer else "")
         if require_pr:
             _start_proof(task, deps, box)
+            prompt += _take_pr_in(task, deps, box, run_dir, cache, sb, who, _PREFIX + names.slug(state["name"]))
         turns = _agent_turns(task, deps, box, prompt=prompt, session=session)
         gaps: list[str] = []
         lost: list[str] = []  # work the session branch does not hold, while it holds none itself
@@ -2799,7 +2872,7 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
                                              review if review_on else None)
                 if ended is not None:
                     return ended
-                gaps = _gaps(task, deps, run_dir, base, head)
+                gaps = _gaps(task, deps, run_dir, base, head, box.get("taken"))
             if not gaps or reminders == _REMINDERS:
                 break
             reminders += 1
@@ -2830,7 +2903,9 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
 
         if _cancelled(task, deps):
             return _gone(task, deps)
-        own = {task.name} if pushed_gate else set()
+        pr = eng.store.query("SELECT url, state FROM pull_requests WHERE task=?", (task.id,))
+        # the branch of its pull request stays its own, also after a refused push
+        own = {task.name} if pushed_gate or pr else set()
         push_env = None
         if cred is not None:
             from slcloud import sandboxgit
@@ -2891,13 +2966,22 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
         box["fetched"] = guarded.fresh
         # The newest commit whose proof was complete, kept also when the hand off then fails: a nudge
         # that changes no code needs no new review (`_gaps`).
-        proven = task.result.get("proven") if isinstance(task.result, dict) else None
-        if require_pr and (proven := hb.sha if not gaps else proven):
-            result["proven"] = proven
+        last = task.result if isinstance(task.result, dict) else {}
+        if not gaps:
+            last = {"proven": hb.sha, "proven_at": time.time()}
+        if require_pr and last.get("proven"):
+            result |= {k: last[k] for k in ("proven", "proven_at") if k in last}
         _keep_final(task, deps, cache, hb, box)
         if not _current(deps, task, box):  # right before the pull request
             return abandon()
-        out = _hand_off(task, deps, cred, host, hb, notes, secrets, member_failed, gaps)
+        if not hb.pushed and state["name"] in own and _moved(cache, hb):
+            text = (f"{hb.branch} moved while this run worked: it has commits of others that this work does not "
+                    "hold, so nothing was pushed (handed back as a bundle).")
+            out = pullrequest.HandOff([("notice", {"text": text})], f"{text} Nudge this run to take them in.")
+            if pr and pr[0]["state"] not in ("merged", "closed"):
+                result["pr_url"] = pr[0]["url"]
+        else:
+            out = _hand_off(task, deps, cred, host, hb, notes, secrets, member_failed, gaps)
         for kind, data in out:
             eng.add_live_event(task.id, kind, data)
             if kind == "pr" and data.get("url"):
@@ -2914,6 +2998,17 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
         return _fail(task, deps, str(exc), secrets, box=box)
     except Exception as exc:  # noqa: BLE001 - any failure fails the task, masked
         return _fail(task, deps, f"{type(exc).__name__}: {exc}", secrets, box=box)
+
+
+def _moved(cache, hb) -> bool:
+    """After a refused push: True when origin's branch holds commits the run's work does not."""
+    with cache.lock():
+        try:
+            cache.fetch()
+        except RuntimeError:  # unreachable: what the last fetch saw
+            pass
+        tip = cache.tip(hb.branch)
+        return bool(tip) and not _is_ancestor(cache.path, tip, hb.sha)
 
 
 def _hand_off(task, deps: Deps, cred, host, hb, notes: list[str], secrets: list[str],

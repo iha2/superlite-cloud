@@ -216,7 +216,7 @@ export function RunView({ ws }: { ws?: string }) {
     if (lastId !== null) void load();
   }, [lastId, load]);
 
-  // A finished run can be reopened after its stream has ended, so its row is polled while the page is
+  // A finished run can be reopened, or get a notice, after its stream has ended, so its row is polled while the page is
   // visible. Only a changed row is taken: a failed poll leaves the page as it is. One poll at a time, and
   // none writes once the effect is cleaned up, so an older row never replaces a newer one.
   const finished = canSee && FINAL.includes(run.status);
@@ -230,13 +230,13 @@ export function RunView({ ws }: { ws?: string }) {
       const mine = generation.current;
       const r = await client.run(ref).finally(() => (busy = false));
       if (gone || mine !== generation.current || !r) return;
-      if (r.status !== run?.status || r.updated !== run?.updated) setRun(r);
+      if (r.status !== run?.status || r.updated !== run?.updated || r.last_event !== run?.last_event) setRun(r);
     }, POLL_MS);
     return () => {
       gone = true;
       clearInterval(poll);
     };
-  }, [finished, run?.status, run?.updated, client, ref]);
+  }, [finished, run?.status, run?.updated, run?.last_event, client, ref]);
 
   const given = useCallback(
     async () => {

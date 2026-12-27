@@ -9,6 +9,7 @@ from collections.abc import Callable
 from slcloud.drivers.base import Driver
 
 _WRITE_S = 2.0  # how long tick() waits for a stdin write before it goes on without it
+_LEAST_S = 900.0  # what a process gets at least for its own background work, with no reminder time set
 _REMIND = ("You have been waiting for your own background work for {took}. Still running: {what}. "
            "Stop anything that never exits (a server, a watcher). Otherwise just end your turn and keep waiting.")
 _LAST = ("The time limit for background work is reached ({took}). It is being stopped: {what}. "
@@ -26,13 +27,15 @@ def _what(running: list[tuple[str, str]]) -> str:
 class BackgroundWait:
     """The worker calls line() after each output line and tick() about every second from another thread. No
     stdin write happens under the lock or on the reader. `spent` is what the attempt's earlier processes waited:
-    it counts towards the limit. A nudge the agent reads restarts the clock."""
+    it counts towards the limit, but this process always gets the reminder time for its own work. A nudge the
+    agent reads restarts the clock."""
 
     def __init__(self, driver: Driver, kill: Callable[[], None], say: Callable[[str], None], *, remind_s: float,
                  limit_s: float, grace_s: float = 60, clock: Callable[[], float] = time.monotonic,
                  spent: float = 0.0) -> None:
         self.driver, self._kill, self._say, self._clock = driver, kill, say, clock
         self.remind_s, self.limit_s, self.grace_s = remind_s, limit_s, grace_s  # 0 = off (remind, limit)
+        self._least = min(remind_s or _LEAST_S, limit_s)
         self.gave_up = False  # the limit was reached: the work was stopped and a last turn asked for
         self.why: str | None = None  # why this killed the agent
         self._lock = threading.Lock()
@@ -99,7 +102,7 @@ class BackgroundWait:
         if not running:
             return None
         total = self._total(now)
-        if self.limit_s and self._before + total >= self.limit_s:
+        if self.limit_s and self._before + total >= self.limit_s and total >= self._least:
             self.gave_up = True
             if self.driver.stopped:  # started by a turn after the close: nothing can be written
                 self.why = f"stopped background work after {_took(self.limit_s)}: {_what(running)}"

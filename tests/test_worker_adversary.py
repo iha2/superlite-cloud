@@ -14,7 +14,7 @@ from slcloud import files, proof, repocache, worker
 from slcloud.waiting import BackgroundWait
 from test_githost_e2e import PR_URL, TOKEN, e2e  # noqa: F401 - fixture
 from test_worker import env, git, submit  # noqa: F401 - fixtures and helpers of the worker tests
-from test_worker_finish import AGENT, Host, StuckDraft, again, go, notices, plan, row
+from test_worker_finish import AGENT, Host, StuckDraft, again, go, notices, others_push, plan, row
 
 # The build follows test_worker_finish's plan; the pass takes its actions from review.json (the last repeats).
 REVIEW = textwrap.dedent('''
@@ -468,3 +468,48 @@ def test_commits_the_pass_cannot_push_are_kept(run):
     wake(run, t.id)
     again(run, t.id)
     assert "adversary fix" in kept(checkout, "HEAD")
+
+
+@pytest.mark.parametrize("onto", ["~1", "~2"])
+def test_a_rewritten_pr_branch_is_where_the_pass_starts(run, onto):
+    """~1 only drops the pass's own last commit, so the checkout is ahead of nothing but accepted work."""
+    t, r = go(run)
+    branch = r.result["branch"]
+    theirs = others_push(run, branch, rewrite=tip(run, branch + onto))
+    review(run, ["list"])
+    wake(run, t.id)
+    r2 = again(run, t.id)
+    assert r2.status == "done", r2.error
+    assert tip(run, branch) == theirs == r2.result["sha"] and len(passes(run)) == 2
+    assert row(run, t.id, "pull_requests", "task")["head"] == theirs
+
+
+def test_a_pr_branch_put_back_stays_so(run):
+    t, r = go(run)
+    branch = r.result["branch"]
+    was = tip(run, branch + "~1")
+    git("update-ref", f"refs/heads/{branch}", was, cwd=run.origin)
+    review(run, ["list"])
+    wake(run, t.id)
+    r2 = again(run, t.id)
+    assert r2.status == "done", r2.error
+    assert tip(run, branch) == was
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_a_rewritten_pr_branch_never_costs_unaccepted_work(run, committed):
+    t, r = go(run)
+    branch, box = r.result["branch"], os.path.join(run.deps.settings.work_dir, t.id)
+    with open(os.path.join(box, "own.md"), "w") as f:
+        f.write("mine\n")
+    if committed:
+        git("add", "own.md", cwd=box)
+        git("commit", "-q", "-m", "mine", cwd=box)
+    theirs = others_push(run, branch, rewrite=tip(run, branch + "~1"))
+    review(run, ["list"])
+    wake(run, t.id)
+    r2 = again(run, t.id)
+    assert r2.status == "failed" and "could not be pushed" in r2.error, r2.error
+    assert tip(run, branch) == theirs  # never forced
+    with open(os.path.join(box, "own.md")) as f:
+        assert f.read() == "mine\n"

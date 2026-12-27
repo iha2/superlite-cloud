@@ -22,7 +22,7 @@ AGENT = textwrap.dedent('''
     text = json.loads(sys.stdin.readline())["message"]["content"]
     calls = os.path.join(tmp, "calls.log")
     with open(calls, "a") as f:
-        f.write(json.dumps({{"argv": sys.argv[1:], "prompt": text}}) + "\\n")
+        f.write(json.dumps({{"argv": sys.argv[1:], "prompt": text, "files": sorted(os.listdir("."))}}) + "\\n")
     n = len(open(calls).readlines())
     plan = json.load(open(os.path.join(tmp, "plan.json")))
     actions = plan[min(n, len(plan)) - 1]
@@ -70,6 +70,8 @@ AGENT = textwrap.dedent('''
         git("commit", "-q", "--allow-empty", "-m", "mine")
         git("push", "-q", os.path.join(tmp, "origin.git"), "side")
         git("checkout", "-q", session())
+    if "resolve" in actions:
+        git("merge", "-q", "-X", "ours", "-m", "resolved", "refs/remotes/pr/" + session())
     if "code" in actions:
         open("app.py", "a").write("x = %d\\n" % n)
     if "proof" in actions:
@@ -80,6 +82,14 @@ AGENT = textwrap.dedent('''
     if "tests" in actions:
         time.sleep(0.05)
         json.dump({{"mode": "affected", "failed": 0, "passed": 1}}, open(".superlite/tests/summary.json", "w"))
+    for name in ("app.py", "theirs.py"):
+        if "push " + name in actions:  # someone else pushes to the run's branch meanwhile
+            other = os.path.join(tmp, "meanwhile")
+            git("clone", "-q", "-b", session(), os.path.join(tmp, "origin.git"), other)
+            open(os.path.join(other, name), "w").write("theirs = 1\\n")
+            git("add", "-A", cwd=other)
+            git("-c", "user.name=rev", "commit", "-q", "-m", "theirs", cwd=other)
+            git("push", "-q", os.path.join(tmp, "origin.git"), "HEAD:refs/heads/" + session(), cwd=other)
     if "docs" in actions:
         open("NOTES.md", "a").write("note %d\\n" % n)
     if "red" in actions:
@@ -543,3 +553,225 @@ def test_only_another_pull_request_starts_the_watch_anew(run, number):
         assert kept == ("2000-01-01", "2000-01-02", 3, '["a"]', "old")
     else:
         assert kept[0] > "2001" and kept[1:] == (None, 0, None, None)
+
+
+def hostile_checkout(tmp):
+    """(checkout, head, base, a missing object, marker): every program git can be told to run by the
+    checkout's own config writes the marker."""
+    marker, evil, box = tmp / "marker", tmp / "evil.sh", tmp / "box"
+    evil.write_text(f'#!/bin/sh\necho "$0 $@" >> {marker}\nexit 1\n')
+    evil.chmod(0o755)
+
+    def git(*a, inp=None):
+        return subprocess.run(["git", "-C", str(box), "-c", "user.name=a", "-c", "user.email=a@x", *a], input=inp,
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    box.mkdir()
+    git("init", "-q", "-b", "main")
+    git("commit", "-q", "--allow-empty", "-m", "base")
+    base = git("rev-parse", "HEAD")
+    (box / "app.py").write_text("x = 1\n")
+    (box / ".gitattributes").write_text("*.py diff=evil filter=evil\n")
+    git("add", "-A")
+    git("commit", "-q", "-m", "work")
+    signed = git("cat-file", "commit", "HEAD").replace(
+        "\n\n", "\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n iQ==\n -----END PGP SIGNATURE-----\n\n", 1) + "\n"
+    head = git("hash-object", "-t", "commit", "-w", "--stdin", inp=signed)
+    git("update-ref", "-m", "commit: work", "refs/heads/main", head)
+    git("branch", "side", head)
+    hooks = tmp / "hooks"
+    hooks.mkdir()
+    for name in ("reference-transaction", "post-index-change", "pre-auto-gc"):
+        shutil.copy(evil, hooks / name)
+    (tmp / "more.cfg").write_text("[log]\n\tshowSignature = true\n")
+    for key, value in {
+            "include.path": tmp / "more.cfg", "gpg.program": evil, "core.fsmonitor": evil, "core.pager": evil,
+            "pager.log": "true", "pager.diff": "true", "core.hooksPath": hooks, "core.sshCommand": evil,
+            "core.askPass": evil, "core.gitProxy": evil, "credential.helper": evil, "diff.external": evil,
+            "diff.evil.textconv": evil, "diff.evil.command": evil, "filter.evil.clean": evil,
+            "filter.evil.smudge": evil, "alias.rev-list": f"!{evil}", "core.alternateRefsCommand": evil,
+            "uploadpack.packObjectsHook": evil, "core.repositoryFormatVersion": "1",
+            "extensions.partialClone": "evil", "protocol.allow": "always", "remote.evil.promisor": "true",
+            "remote.evil.url": str(box), "remote.evil.uploadpack": evil}.items():
+        git("config", key, str(value))
+    return str(box), head, base, "1" * 40, marker
+
+
+def test_host_git_in_a_checkout_runs_no_program_its_config_names(tmp_path):
+    box, head, base, gone, marker = hostile_checkout(tmp_path)
+    for args in (["log", "-1"], ["rev-parse", "--verify", f"{gone}^{{commit}}"]):  # the config does bite
+        subprocess.run(["git", "-C", box, *args], capture_output=True)
+        assert marker.exists(), args
+        marker.unlink()
+    cache = repocache.RepoCache(str(tmp_path / "cache.git"), str(tmp_path / "no-origin"))
+    cache._ensure()
+    ran = lambda: marker.read_text() if marker.exists() else ""  # noqa: E731
+    assert worker._made_here(box) >= {head} and not ran()
+    assert "commits are on side" in worker._elsewhere(cache, None, box, base, base) and not ran()
+    assert set(worker._changed(box, base, head)) == {"app.py", ".gitattributes"} and not ran()
+    assert not worker._is_ancestor(box, gone, "HEAD") and not ran()
+    assert not worker._run_git(box, "rev-parse", "--verify", f"{gone}^{{commit}}", check=False) and not ran()
+    assert worker._branch_state(box, "none") == 1 and not ran()
+    assert cache.fetch_from(box, "main", "refs/runs/t") == head and not ran()
+    blob = subprocess.run(["git", "hash-object", "--stdin"], input="x = 1\n", capture_output=True, text=True,
+                          check=True).stdout.strip()
+    os.remove(os.path.join(box, ".git", "objects", blob[:2], blob[2:]))
+    empty = repocache.RepoCache(str(tmp_path / "empty.git"), str(tmp_path / "no-origin"))
+    with pytest.raises(RuntimeError):  # the side that serves the fetch lacks an object
+        empty.fetch_from(box, "main", "refs/runs/t")
+    assert not ran()
+
+
+def test_reflogs_are_read_through_no_link_and_within_bounds(tmp_path, monkeypatch):
+    box, head, *_ = hostile_checkout(tmp_path)
+    logs = tmp_path / "box" / ".git" / "logs"
+    line = f"{'0' * 40} {'a' * 40} a <a@x> 1 +0000\tcommit: outside\n"
+    (tmp_path / "outside").write_text(line)
+    (logs / "refs" / "heads" / "link").symlink_to(tmp_path / "outside")
+    (logs / "refs" / "heads" / "dir").symlink_to(tmp_path)
+    os.mkfifo(logs / "refs" / "heads" / "pipe")
+    (logs / "refs" / "heads" / "team").mkdir()
+    (logs / "refs" / "heads" / "team" / "x").write_text(
+        line.replace("a" * 40, "b" * 40) + line.replace("a" * 40, "c" * 40).replace("commit:", "checkout:")
+        + "not a reflog line\n")
+    made = worker._made_here(box)
+    assert "b" * 40 in made and head in made and not made & {"a" * 40, "c" * 40}
+    monkeypatch.setattr(worker, "_REFLOGS", 1)
+    made = worker._made_here(box)
+    assert head in made and "b" * 40 not in made  # only the first file: HEAD's
+
+
+def others_push(env, branch, name="theirs.py", rewrite=""):  # noqa: F811
+    """Someone else pushes a commit to `branch`, with `rewrite` as a force push that starts from there."""
+    other = env.tmp / f"other-{len(os.listdir(env.tmp))}"
+
+    def git(*a, cwd=other):
+        who = {"GIT_AUTHOR_NAME": "rev", "GIT_AUTHOR_EMAIL": "rev@x", "GIT_COMMITTER_NAME": "rev",
+               "GIT_COMMITTER_EMAIL": "rev@x"}
+        return subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True, text=True,
+                              env={**os.environ, **who}).stdout.strip()
+
+    git("clone", "-q", "-b", branch, str(env.origin), str(other), cwd=env.tmp)
+    if rewrite:
+        git("reset", "-q", "--hard", rewrite)
+    (other / name).write_text("theirs = 1\n")
+    git("add", "-A")
+    git("commit", "-q", "-m", "theirs")
+    git("push", "-q", "--force", "origin", f"HEAD:refs/heads/{branch}")
+    return git("rev-parse", "HEAD")
+
+
+def branches(env):  # noqa: F811
+    return subprocess.run(["git", "-C", str(env.origin), "for-each-ref", "--format=%(refname:short)",
+                           "refs/heads/superlite"], capture_output=True, text=True, check=True).stdout.split()
+
+
+def subjects(env, branch):  # noqa: F811
+    return subprocess.run(["git", "-C", str(env.origin), "log", "--format=%s", branch], capture_output=True,
+                          text=True, check=True).stdout.splitlines()
+
+
+@pytest.mark.parametrize("rebuilt", [False, True])
+def test_a_nudged_build_starts_from_what_others_pushed_to_its_pr(run, rebuilt):
+    plan(run, ["code", "proof"])
+    t, r = go(run)
+    assert r.status == "done", r.error
+    others_push(run, r.result["branch"])
+    if rebuilt:
+        shutil.rmtree(os.path.join(run.deps.settings.work_dir, t.id))
+    run.eng.reopen(t.id, run.chris, "more")
+    r2 = again(run, t.id)
+    assert r2.status == "done", r2.error
+    assert "theirs.py" in calls(run)[1]["files"] and "refs/remotes/pr/" not in calls(run)[1]["prompt"]
+    assert branches(run) == [r.result["branch"]] and len(run.http.posts()) == 1
+    assert subjects(run, r.result["branch"])[1] == "theirs"
+
+
+@pytest.mark.parametrize("rewrite,rebuilt", [(False, False), (True, False), (True, True)])
+def test_a_nudge_that_adds_nothing_to_what_others_pushed_needs_no_proof(run, rewrite, rebuilt):
+    plan(run, ["code", "proof"], [])
+    t, r = go(run)
+    base = subprocess.run(["git", "-C", str(run.origin), "rev-parse", r.result["branch"] + "~1"],
+                          capture_output=True, text=True, check=True).stdout.strip()
+    theirs = others_push(run, r.result["branch"], rewrite=base if rewrite else "")
+    if rebuilt:
+        shutil.rmtree(os.path.join(run.deps.settings.work_dir, t.id))
+    run.eng.reopen(t.id, run.chris, "thanks")
+    r2 = again(run, t.id)
+    assert r2.status == "done", r2.error
+    assert len(calls(run)) == 2 and "nothing new since the pull request" in notices(run, t.id)
+    got = subprocess.run(["git", "-C", str(run.origin), "rev-parse", r.result["branch"]], capture_output=True,
+                         text=True, check=True).stdout.strip()
+    assert got == theirs and row(run, t.id, "pull_requests", "task")["draft"] == 0
+
+
+def test_commits_of_a_cut_build_on_the_pr_branch_still_need_proof(run):
+    plan(run, ["code", "proof"], [])
+    t, r = go(run)
+    box = os.path.join(run.deps.settings.work_dir, t.id)
+    # as an agent that pushed by itself in an attempt the worker did not survive
+    with open(os.path.join(box, "app.py"), "a") as f:
+        f.write("y = 2\n")
+    env = {**os.environ, **worker._GIT_ENV}
+    ref = f"refs/heads/{r.result['branch']}"
+    for args in (["commit", "-qam", "unproven"], ["push", "-q", str(run.origin), f"HEAD:{ref}"]):
+        subprocess.run(["git", "-C", box, *args], check=True, env=env)
+    run.eng.reopen(t.id, run.chris, "go on")
+    r2 = again(run, t.id)
+    assert r2.status == "failed" and "not proven finished" in r2.error, r2.error
+
+
+@pytest.mark.parametrize("name", ["theirs.py", "app.py"])
+def test_a_pr_branch_that_moved_during_a_build_is_said_and_taken_in(run, name):
+    plan(run, ["code", "proof"], [f"push {name}", "code", "proof"],
+         ["resolve", "code", "proof"] if name == "app.py" else ["proof"])
+    t, r = go(run)
+    assert r.status == "done", r.error
+    branch = r.result["branch"]
+    run.eng.reopen(t.id, run.chris, "more")
+    r2 = again(run, t.id)
+    assert r2.status == "failed" and f"{branch} moved" in r2.error, r2.error
+    assert "credential" not in r2.error and not any("credential" in str(n) for n in notices(run, t.id))
+    assert r2.result["branch"] == branch and r2.result["pr_url"] == PR_URL
+    run.eng.reopen(t.id, run.chris, "again")
+    r3 = again(run, t.id)
+    assert r3.status == "done", r3.error
+    told = f"merge refs/remotes/pr/{branch} into" in calls(run)[2]["prompt"]
+    assert told == (name == "app.py")  # only a conflict is the agent's
+    assert ("theirs.py" in calls(run)[2]["files"]) == (name == "theirs.py")
+    assert branches(run) == [branch] and len(run.http.posts()) == 1 and "theirs" in subjects(run, branch)
+    assert row(run, t.id)["name"] == t.name
+
+
+def test_an_unreachable_origin_does_not_stop_a_nudged_build(run, monkeypatch):
+    plan(run, ["code", "proof"], [])
+    t, r = go(run)
+    real, left = repocache.RepoCache.fetch, [1]
+
+    def fetch(self):
+        if left and left.pop():
+            raise RuntimeError("git fetch failed: no route")
+        return real(self)
+
+    monkeypatch.setattr(repocache.RepoCache, "fetch", fetch)
+    run.eng.reopen(t.id, run.chris, "thanks")
+    r2 = again(run, t.id)
+    assert r2.status == "done", r2.error
+    assert "could not read the pull request branch" in notices(run, t.id)
+
+
+@pytest.mark.parametrize("red", [False, True])
+def test_only_a_newer_red_run_matters_at_an_accepted_head(run, red):
+    plan(run, ["code", "proof"], [])
+    t, r = go(run)
+    box = os.path.join(run.deps.settings.work_dir, t.id)
+    if red:  # recorded before the acceptance
+        summary = os.path.join(box, ".superlite", "tests", "summary.json")
+        with open(summary, "w") as f:
+            json.dump({"mode": "affected", "failed": 1, "passed": 1, "failures": ["t.py::test_a: boom"]}, f)
+        os.utime(summary, (time.time() - 900,) * 2)
+    os.utime(os.path.join(box, "app.py"), (time.time() + 5,) * 2)  # a merge or reset rewrote it
+    run.eng.reopen(t.id, run.chris, "thanks")
+    r2 = again(run, t.id)
+    assert r2.status == "done", r2.error
+    assert len(calls(run)) == 2 and "nothing new since the pull request" in notices(run, t.id)

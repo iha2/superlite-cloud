@@ -2,6 +2,8 @@
 import json
 import threading
 
+import pytest
+
 from slcloud.drivers import get_driver
 from slcloud.drivers.base import Driver
 from slcloud.waiting import BackgroundWait
@@ -406,3 +408,12 @@ def test_the_limit_counts_what_earlier_processes_waited():
     assert later.said == ["still waiting for background work: npm run dev"]  # reminded by its own wait
     later.after(1)
     assert later.said[-1] == "stopped background work after 2 h: npm run dev"
+
+
+@pytest.mark.parametrize("remind, least", [(900, 900), (0, 900), (9000, 7200)])
+def test_a_process_after_the_limit_still_gets_time_for_its_own_work(remind, least):
+    late = waiting_run(spent=7200, remind_s=remind)
+    late.after(least - 1)
+    assert late.said == [] and late.stops() == []
+    late.after(1)
+    assert late.said == ["stopped background work after 2 h: npm run dev"] and late.stops() == ["b1"]

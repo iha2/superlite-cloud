@@ -91,7 +91,7 @@ superlite's own records decide whether a build is finished. The agent's words ar
 | Something is missing | The agent is told what, up to 2 times. |
 | Still missing | The pull request opens as a draft that lists it (titled `Not finished:` where drafts are not available); one already open goes back to draft, with the list replaced. The run ends `failed`. |
 | The first such failure | The server reopens the run once by itself, to finish the work. If it cannot, the feed says why. |
-| Later | A nudge reopens it. A proven build marks the draft ready. |
+| Later | A nudge reopens it. The build starts from what others pushed to the pull request. A proven build marks the draft ready. |
 
 A review still counts after a nudge as long as no code changes after it, so a refused push or pull request needs no second review.
 
@@ -107,7 +107,7 @@ Once the pull request is open, the agent runs superlite's adversary skill on it 
 
 Its limits: it does not wait for CI or other reviewers, and failed or pending checks do not stop `done`. Set `SLCLOUD_ADVERSARY=off` to skip it.
 
-After `done`, the server looks at a ready pull request about every 5 minutes and reopens the run for one more pass when there is news.
+After `done`, the server looks at the open pull request, a draft too, about every 5 minutes and reopens the run for one more pass when there is news.
 
 | Rule | Detail |
 |---|---|
@@ -136,7 +136,7 @@ watch      login_fix done
 
 - **Failing.** Any error sets `failed`, with `error` holding the masked message (the last 2000 characters). Common ones are `no <provider> key`, `invalid base` and `agent failed (exit <N>): <last stderr lines>`. `agent was killed (exit 137)` usually means the machine ran out of memory.
 - **Background work.** When Claude ends its turn while a subagent or command still runs in the background, the run stays `running` and its feed goes on until that work is over. Claude then gets a closing turn, and that answer is the result. A nudge sent in that time starts a new turn in the same sandbox, so a server you preview stays up.
-- **Background limits.** Waiting for background work does not count as idle. After 15 minutes of waiting (`SLCLOUD_BACKGROUND_REMIND_MINUTES`) Claude is reminded once, and told to stop anything that never exits. After 2 hours of waiting in one attempt, the build, reminders and adversary pass together (`SLCLOUD_BACKGROUND_MAX_HOURS`), the work is stopped, a server too, and Claude is asked for its final answer; the feed says `stopped background work after 2 h: <what>`. Each nudge that Claude reads restarts that clock.
+- **Background limits.** Waiting for background work does not count as idle. After 15 minutes of waiting (`SLCLOUD_BACKGROUND_REMIND_MINUTES`) Claude is reminded once, and told to stop anything that never exits. After 2 hours of waiting in one attempt, the build, reminders and adversary pass together (`SLCLOUD_BACKGROUND_MAX_HOURS`), the work is stopped, a server too, and Claude is asked for its final answer; the feed says `stopped background work after 2 h: <what>`. A step that starts late still gets the reminder time (15 minutes) for its own background work; `SLCLOUD_RUN_MAX_HOURS` caps the total. Each nudge that Claude reads restarts that clock.
 - **Plans and questions.** When Claude ends a turn with a plan or a question, the run goes to `waiting` at once and its sandbox stops, with any server you preview; a nudge sent meanwhile is kept for after your answer.
 - **Cut-off background work.** If the agent dies while that work is unfinished, the run fails. If a run limit stops the work between turns, the run keeps Claude's last answer, ends `done`, and its feed says `background work was stopped: <the limit>`. A call that a nudge moved to the background still belongs to its turn: a run limit that hits while it runs fails the run.
 - **Run limits.** An agent run has no wall-clock limit by default. Except while only background work is left, it fails with `no output for 60 min` when the agent prints nothing for `SLCLOUD_RUN_IDLE_MINUTES` (default 60; every output line resets it). Set `SLCLOUD_RUN_MAX_HOURS` to cap one attempt (default `0`, no cap); the error is then `hit the <N> h run cap`. A long command that prints nothing (a quiet test suite, say) counts as idle. The short git and setup jobs around the agent keep their own 3600 second timeout.

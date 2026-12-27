@@ -124,7 +124,7 @@ export function useRunFeed(
   ref: string,
   enabled: boolean,
   ws?: string,
-  row?: Pick<RunDetail, "status" | "updated">,
+  row?: Pick<RunDetail, "status" | "updated" | "last_event">,
 ): { events: RunEvent[]; open: boolean } {
   const [events, setEvents] = useState<RunEvent[]>([]);
   const [open, setOpen] = useState(false);
@@ -134,7 +134,7 @@ export function useRunFeed(
   // Read by the stream's handlers, so a change of the row does not reconnect a live stream.
   const unfinished = useRef(false);
   unfinished.current = !!row && !FINAL.includes(row.status);
-  const state = row ? `${row.status} ${row.updated}` : "";
+  const state = row ? `${row.status} ${row.updated} ${row.last_event ?? ""}` : "";
 
   useEffect(() => {
     if (!enabled) return;
@@ -179,7 +179,7 @@ export function useRunFeed(
     return () => es.close();
   }, [ref, enabled, ws, attempt]);
 
-  // A feed that has ended is subscribed again when the row changes: the run was reopened.
+  // A feed that has ended is subscribed again when the row changes: the run was reopened, or got a notice.
   useEffect(() => {
     if (!feed.current.ended) return;
     feed.current.ended = false;

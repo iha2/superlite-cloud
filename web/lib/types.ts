@@ -54,6 +54,8 @@ export type RunDetail = RunSummary & {
   orchestrator?: "ai" | "human";
   waiting_on?: "plan" | "question" | null;
   question?: string | null;
+  /** The newest event's id: it grows when something is added to a finished run. Absent on an older server. */
+  last_event?: number;
   shares?: Share[];
 };
 

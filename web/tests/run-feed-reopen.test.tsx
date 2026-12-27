@@ -143,6 +143,28 @@ describe("run page across attempts", () => {
     expect(StubES.all[1].url).toContain("&after=1");
   });
 
+  it("notice_added_to_a_finished_run_reaches_the_open_page", async () => {
+    m(api.run).mockResolvedValue({ ...detail("done"), last_event: 1 });
+    page();
+    await tick();
+    act(() => StubES.all[0].status("done", 1));
+    act(() => StubES.all[0].end());
+    await tick();
+    await tick(REFRESH_MS);
+    expect(StubES.all).toHaveLength(1); // nothing new, nothing read again
+
+    m(api.run).mockResolvedValue({ ...detail("done"), last_event: 2 }); // `updated` stays
+    await tick(REFRESH_MS);
+    expect(StubES.all).toHaveLength(2);
+    expect(StubES.all[1].url).toContain("&after=1");
+    act(() => StubES.all[1].emit("notice", 2));
+    act(() => StubES.all[1].end());
+    expect(StubES.all[1].readyState).toBe(2);
+    expect(screen.getByText("done")).toBeTruthy(); // the run does not look active
+    await tick(REFRESH_MS);
+    expect(StubES.all).toHaveLength(2);
+  });
+
   it("slow_poll_is_not_overlapped_by_the_next_one", async () => {
     m(api.run).mockResolvedValue(detail("failed"));
     page();

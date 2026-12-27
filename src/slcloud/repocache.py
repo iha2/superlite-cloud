@@ -136,6 +136,19 @@ def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
     return gits.run(cmd, getattr(_bound, "late", False), **kw)
 
 
+# Host git in an agent's checkout obeys a config the agent wrote. Reading objects, refs and worktrees runs
+# no program it names but one: a missing object of a "partial clone" is fetched, through any command the
+# config gives. So no lazy fetch, and no transport for a git too old to know that variable. Commands that
+# take programs from the config by themselves (log, diff, status, anything that writes) stay in the sandbox.
+_NO_FETCH = {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "none"}
+
+
+def in_checkout(run_dir: str, *args: str, **kw) -> subprocess.CompletedProcess:
+    """Host git that only reads refs and objects of the checkout an agent wrote."""
+    return run(["git", "-C", run_dir, *_SAFE, "--no-pager", *args], env={**os.environ, **_NO_FETCH},
+               capture_output=True, timeout=60, **kw)
+
+
 def _merge_git_config(base_env: dict, extra: dict) -> dict:
     """Overlay `extra` on `base_env`; GIT_CONFIG_COUNT/KEY_n/VALUE_n entries in `extra` are appended after
     those already in `base_env` (renumbered), not allowed to replace them."""
@@ -282,7 +295,10 @@ class RepoCache:
 
     def fetch_from(self, src: str, branch: str, into: str) -> str:
         self._ensure()
-        _git(["-C", self.path, *_SAFE, "fetch", "--no-tags", src, f"+refs/heads/{branch}:{into}"])
+        # the serving side runs in the checkout, under its config: see _NO_FETCH
+        serve = " ".join(["env", *(f"{k}={v}" for k, v in _NO_FETCH.items()), "git-upload-pack"])
+        _git(["-C", self.path, *_SAFE, "fetch", f"--upload-pack={serve}", "--no-tags", src,
+              f"+refs/heads/{branch}:{into}"])
         return _git(["-C", self.path, "rev-parse", into]).stdout.strip()
 
     def tip(self, branch: str) -> str:
