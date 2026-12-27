@@ -781,8 +781,8 @@ def test_only_a_newer_red_run_matters_at_an_accepted_head(run, red):
 def test_changed_reads_every_name_as_it_is(tmp_path):
     box = str(tmp_path)
 
-    def git(*args, inp=None):
-        return subprocess.run(["git", "-C", box, "-c", "user.name=a", "-c", "user.email=a@x", *args], input=inp,
+    def git(*args, inp=None):  # commits as the server's sandboxes do
+        return subprocess.run(["git", "-C", box, *args], input=inp, env={**os.environ, **worker._GIT_ENV},
                               capture_output=True, check=True).stdout.strip()
 
     git("init", "-q")
@@ -790,10 +790,9 @@ def test_changed_reads_every_name_as_it_is(tmp_path):
     blob = git("hash-object", "-w", "--stdin", inp=b"x = 1\n")
     names = [b"\napp.py", b" lead.py", b"a\r\nb.py", b"caf\xe9.py", b"notes.md ", b"tail.py\n"]
     tree = git("mktree", "-z", inp=b"".join(b"100644 blob " + blob + b"\t" + n + b"\0" for n in names))
-    got = worker._changed(box, base.decode(), git("commit-tree", tree, "-p", base, "-m", "work").decode())
+    head = git("commit-tree", tree, "-p", base, "-m", "work").decode()
+    got = worker._changed(box, base.decode(), head)
     assert sorted(os.fsencode(n) for n in got) == names
-    head = git("-c", f"user.email={worker._GIT_ENV['GIT_COMMITTER_EMAIL']}", "commit-tree", tree, "-p", base,
-               "-m", "pass").decode()
     cache = SimpleNamespace(path=box, tip=lambda branch: "")
     assert sorted(os.fsencode(n) for n in worker._pass_code(cache, "main", base.decode(), head)) == names
     assert proof.code(got) == got  # "notes.md " is no document
