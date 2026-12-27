@@ -32,7 +32,8 @@ export default function NewRunPage() {
   const [repos, setRepos] = useState<Repo[]>([]);
   const [repo, setRepo] = useState<string | undefined>(undefined);
   const [typed, setTyped] = useState("");
-  const [base, setBase] = useState("");
+  // What the user put in the branch field; null while it shows the repo's own starting branch.
+  const [edited, setEdited] = useState<string | null>(null);
   const [agent, setAgent] = useState("claude");
   const [name, setName] = useState("");
   const [orchestrator, setOrchestrator] = useState<"human" | "ai">("human");
@@ -50,28 +51,26 @@ export default function NewRunPage() {
       setRepos(list);
       const pick = list.find((r) => r.url === wanted) ?? list.find((r) => r.name === wanted)
         ?? (wanted ? undefined : list[0]);
-      if (pick) {
-        setRepo(pick.url);
-        setBase(startOf(pick));
-      }
+      if (pick) setRepo(pick.url);
     });
   }, []);
 
   function pickRepo(v: string | null) {
     setRepo(v ?? undefined);
     setTyped("");
-    setBase(startOf(repos.find((x) => x.url === v)));
+    setEdited(null);
   }
 
   function typeRepo(v: string) {
     setTyped(v);
-    const known = repos.find((x) => x.url === v.trim());
-    if (known) setBase(startOf(known));
+    if (repos.some((x) => x.url === v.trim())) setEdited(null);
   }
 
   // A pasted URL wins over the picker; the server accepts any valid git URL, listed or not.
   const url = typed.trim() || repo;
 
+  // A repo that is not listed has no prefill: the check resolves its branch, not the picker's.
+  const base = edited ?? startOf(repos.find((x) => x.url === url));
   const branch = base.trim();
   const key = url ? JSON.stringify([url, agent, branch, retry]) : "";
   useEffect(() => {
@@ -93,7 +92,12 @@ export default function NewRunPage() {
   }, [key]);
   const current = checked?.key === key ? checked : null;
   const clear = !!current?.result && !current.result.problems.some((p) => p.blocks);
-  const ready = !!url && !!branch && !!prompt.trim() && clear && !busy;
+  const found = current?.result?.base;
+  const resolved = found && found !== "HEAD" ? found : "";
+  const ready = !!url && !!prompt.trim() && clear && !busy;
+  const why = !url ? "Choose a repo or paste a git URL to start."
+    : current && !clear ? "Start is off until the check above passes."
+    : !prompt.trim() ? "Write a prompt to start." : "";
 
   async function start() {
     if (!url || !ready) return;
@@ -101,7 +105,7 @@ export default function NewRunPage() {
     setError(null);
     const res = await runsApi.create({
       repo: url,
-      base: base.trim(),
+      ...(branch || resolved ? { base: branch || resolved } : {}),
       agent,
       ...(name.trim() ? { name: name.trim() } : {}),
       orchestrator: agent === "codex" ? "ai" : orchestrator,
@@ -138,7 +142,8 @@ export default function NewRunPage() {
         />
         <TextInput label="Or paste a git URL" isOptional value={typed} onChange={typeRepo} />
         <HStack gap={3} align="end">
-          <TextInput label="Base branch" value={base} onChange={setBase} />
+          <TextInput label="Base branch" value={base} onChange={setEdited}
+            placeholder={branch ? undefined : resolved || undefined} />
           <Selector
             label="Agent"
             value={agent}
@@ -181,6 +186,7 @@ export default function NewRunPage() {
           <Markdown>{prompt}</Markdown>
         )}
         <Text color="secondary">Secrets you paste here are visible to anyone the run is shared with.</Text>
+        {why && <Text color="secondary">{why}</Text>}
         <HStack gap={2}>
           <Button
             label="Start run"

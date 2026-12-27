@@ -68,12 +68,12 @@ beforeEach(() => {
   params = { name: ["iha2", "superlite"] };
   me.mockResolvedValue(chris);
   r.check.mockResolvedValue({ base: "main", problems: [] });
-  w.repos.mockResolvedValue([repo({}), repo({ name: "acme/billing", default_branch: "develop" })]);
+  w.repos.mockResolvedValue([repo({}), repo({ name: "acme/billing", url: "https://github.com/acme/billing", default_branch: "develop" })]);
   data = [];
 });
 
 describe("new run", () => {
-  it("requires an explicit branch when the selected repo has no known default", async () => {
+  it("sends a typed branch when the selected repo has no known default", async () => {
     w.repos.mockResolvedValue([
       repo({}),
       repo({ name: "acme/legacy", default_branch: null, url: "https://github.com/acme/legacy" }),
@@ -88,10 +88,7 @@ describe("new run", () => {
     const start = screen.getByRole("button", { name: "Start run" }) as HTMLButtonElement;
     expect(branch.value).toBe("");
     fireEvent.change(screen.getByLabelText(/prompt/i), { target: { value: "Fix it" } });
-    fireEvent.change(branch, { target: { value: "  " } });
-    expect(start.disabled || start.getAttribute("aria-disabled") === "true").toBe(true);
-    fireEvent.click(start);
-    expect(r.create).not.toHaveBeenCalled();
+    expect(start).toBeTruthy();
     fireEvent.change(branch, { target: { value: " develop " } });
     await clickStart();
     await waitFor(() => expect(r.create).toHaveBeenCalledWith(expect.objectContaining({

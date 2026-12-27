@@ -101,7 +101,7 @@ export type PlanDoc = { path: string; markdown: string; kind: PlanKind };
 
 export type NewRun = {
   repo: string;
-  base: string;
+  base?: string;
   agent: string;
   name?: string;
   orchestrator: "human" | "ai";
@@ -152,6 +152,7 @@ export type GitHost = {
   last4?: string;
   source?: string;
   oauth: boolean;
+  error?: string;
 };
 
 export type GitHostSaved = { host: string; login: string | null; last4: string | null; works: boolean; message: string };

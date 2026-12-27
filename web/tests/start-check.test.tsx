@@ -146,3 +146,54 @@ describe("starting branch", () => {
     expect(screen.queryByLabelText("Starting branch")).toBeNull();
   });
 });
+
+describe("an empty base branch", () => {
+  const noDefault = () => w.repos.mockResolvedValue([repo({ default_branch: null })]);
+  const prompt = () => fireEvent.change(screen.getByLabelText(/prompt/i), { target: { value: "Go" } });
+  const create = runsApi.create as unknown as ReturnType<typeof vi.fn>;
+
+  it("shows and sends the branch the check resolved", async () => {
+    noDefault();
+    check.mockResolvedValue(ok([], "trunk"));
+    create.mockResolvedValue({ ref: "t_1" });
+    wrap(<NewRun />);
+    await waitFor(() => expect(branch().getAttribute("placeholder")).toBe("trunk"));
+    expect(branch().value).toBe("");
+    expect(screen.getByText("Write a prompt to start.")).toBeTruthy();
+    prompt();
+    expect(startOff()).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Start run" }));
+    await waitFor(() => expect(create).toHaveBeenCalledWith(expect.objectContaining({ base: "trunk" })));
+  });
+
+  it("sends no branch when none is resolved, also after the user clears it", async () => {
+    check.mockImplementation(async (i: { base: string }) => ok([], i.base || "HEAD"));
+    create.mockResolvedValue({ ref: "t_1" });
+    await open();
+    fireEvent.change(branch(), { target: { value: "" } });
+    await waitFor(() => expect(startOff()).toBe(false));
+    expect(branch().value).toBe("");
+    fireEvent.click(screen.getByRole("button", { name: "Start run" }));
+    await waitFor(() => expect(create).toHaveBeenCalled());
+    expect(create.mock.calls[0][0]).not.toHaveProperty("base");
+  });
+
+  it("does not carry the picked repo's branch to a pasted one", async () => {
+    check.mockResolvedValue(ok([], "develop"));
+    await open();
+    fireEvent.change(screen.getByLabelText(/git url/i), { target: { value: "git@github.com:acme/other" } });
+    await waitFor(() => expect(check).toHaveBeenLastCalledWith(
+      { repo: "git@github.com:acme/other", agent: "claude", base: "" }));
+    await waitFor(() => expect(branch().getAttribute("placeholder")).toBe("develop"));
+  });
+
+  it("says why Start is off", async () => {
+    check.mockResolvedValue(ok([problem({})]));
+    await open();
+    expect(await screen.findByText("Start is off until the check above passes.")).toBeTruthy();
+    cleanup();
+    w.repos.mockResolvedValue([]);
+    wrap(<NewRun />);
+    expect(await screen.findByText("Choose a repo or paste a git URL to start.")).toBeTruthy();
+  });
+});
