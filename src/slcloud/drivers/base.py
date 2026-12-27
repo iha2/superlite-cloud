@@ -56,9 +56,10 @@ class Driver:
     supports_nudge = True
     # True when the process can start new turns after a turn ends (background work finishing, or a nudge),
     # the former even with its stdin closed: the worker then reads on to EOF, asks `in_turn` whether a new
-    # turn started, and closes stdin once `input_over()`.
+    # turn started, and closes stdin once `end_input()`.
     lingers = False
     in_turn = False
+    withheld = False  # the last turn's result was held back for a turn that never came: it is the outcome
     unfinished = False  # background work still runs, or ended with no turn to report it yet
     handshake = False  # True when start() returns only after the agent answered (it has started)
     # True once the agent has shown it took the prompt: starting, or opening a session, shows nothing.
@@ -162,6 +163,14 @@ class Driver:
     def input_over(self) -> bool:
         """For a lingering driver: a turn ended and nothing is left that keeps the agent going, so its stdin
         can be closed for it to exit."""
+        return True
+
+    def end_input(self) -> bool:
+        """If the input is over, mark the driver stopped, as one step for `nudge`. True for the one caller that
+        is then to close stdin."""
+        if self.stopped or not self.input_over():
+            return False
+        self.stopped = True
         return True
 
     def stop(self) -> None:

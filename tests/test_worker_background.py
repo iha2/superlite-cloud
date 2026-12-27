@@ -145,13 +145,55 @@ def test_input_is_closed_once_no_background_work_is_left(env, monkeypatch, befor
     assert not any(k == "notice" and "no output" in str(v) for k, v in texts(env, t.id))
 
 
+def test_the_grace_ends_before_a_short_idle_limit(env):
+    env.deps.settings.run_idle_minutes = 0.04  # 2.4 s, shorter than the default grace
+    env.deps.poll = 0.1
+    t, r = run(env, UNTIL_EOF, AUDIT + "task('task_notification', status='completed')\n")
+    assert r.status == "done", r.error
+    assert not any(k == "notice" and "background work was stopped" in str(v) for k, v in texts(env, t.id))
+
+
+MOVED_CALL = """
+say({'type': 'assistant', 'session_id': 's_1', 'message': {'content': [{'type': 'tool_use',
+     'id': 'toolu_1', 'name': 'Bash', 'input': {'command': 'make'}}]}})
+task('task_started', tool_use_id='toolu_1', is_backgrounded=False)
+open(UP, 'w').close()
+while True:
+    m = json.loads(sys.stdin.readline())
+    if m['type'] == 'control_request':
+        break
+say({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': m['request_id'],
+     'response': {'backgrounded': True}}})
+task('task_updated', patch={'is_backgrounded': True})
+task('task_notification', status='completed')
+"""
+
+
+@pytest.mark.parametrize("after, status", [("", "done"), ("sys.exit(1)\n", "failed")])
+def test_a_moved_call_that_ends_in_its_turn_does_not_hold_the_run(env, monkeypatch, after, status):
+    monkeypatch.setattr(ClaudeDriver, "report_grace", 0.5)
+    env.deps.settings.run_idle_minutes = 0.2  # 12 s
+    env.deps.settings.nudge_background_seconds = 0.01
+    up = env.tmp / "up"
+    set_claude(env, f"UP = {str(up)!r}\n" + FIRST + MOVED_CALL + "result('all good')\n" + UNTIL_EOF + after)
+    t = submit(env, "Fix the login redirect")
+    th, _ = add_nudges(env, t, (up, "use v2"))
+    r = worker.run_task(t, env.deps)
+    th.join()
+    assert r.status == status, r.error
+    assert (("result", "all good") in texts(env, t.id)) is (status == "done")
+    assert "no output" not in str(r.error)
+
+
 def test_nudge_after_the_input_is_closed_stays_queued(env):
+    env.deps.settings.run_idle_minutes = 0.2  # 12 s
     closed = env.tmp / "stdin-closed"
     set_claude(env, FIRST + WAIT + UNTIL_EOF + f"open({str(closed)!r}, 'w').close()\ntime.sleep(1.5)\n")
     t = submit(env, "Fix the login redirect")
     th, added = add_nudges(env, t, (closed, "use v2"))
     r = worker.run_task(t, env.deps)
     th.join()
+    assert closed.exists()
     assert r.status == "done", r.error
     assert nudge_status(env, added[0]) == "queued"
     assert ("notice", "nudges are off") not in texts(env, t.id)
@@ -348,6 +390,52 @@ def test_when_the_input_is_over(events, now, later):
     assert d.input_over() is now
     clock[0] += d.report_grace
     assert d.input_over() is later
+
+
+def test_a_nudge_and_the_close_cannot_cross():
+    """Once the close is decided no nudge is written; once a nudge is taken the close waits for its turn."""
+    class P:
+        written = []
+
+        def write(self, text):
+            self.written.append(text)
+
+    d, clock = ClaudeDriver(lambda argv: None), [1000.0]
+    d.proc, d._clock = P(), lambda: clock[0]
+    for e in (TURN, RESULT):
+        d.observe(json.dumps(e))
+    seen = []
+
+    class Lock:  # a nudge that comes between the check and the decision, were they two steps
+        def __init__(self, real):
+            self.real = real
+
+        def __enter__(self):
+            self.real.acquire()
+
+        def __exit__(self, *a):
+            stopped = d.stopped
+            self.real.release()
+            seen.append(stopped)
+
+    d._lock = Lock(d._lock)
+    assert d.end_input() is True
+    assert seen == [True]  # decided and marked before anyone else gets the lock
+    assert d.nudge("hi") == "unsupported" and P.written == [] and d._sent == []
+    assert d.end_input() is False  # only one closes it
+
+
+def test_a_nudge_taken_first_holds_the_close():
+    class P:
+        def write(self, text):
+            assert d.end_input() is False  # the reader looks while the nudge is being written
+            assert not d.stopped
+
+    d = ClaudeDriver(lambda argv: None)
+    d.proc = P()
+    for e in (TURN, RESULT):
+        d.observe(json.dumps(e))
+    assert d.nudge("hi") == "queued"
 
 
 def test_the_input_stays_open_for_the_turn_of_an_unread_nudge():

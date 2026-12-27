@@ -110,6 +110,7 @@ class ClaudeDriver(Driver):
         self._nested_tools: set[str] = set()  # tool_use ids of subagents' own calls
         self._nested: set[str] = set()  # their task ids: they report to the subagent, in no turn of ours
         self._reporting: set[str] = set()  # what was unreported when the current turn started
+        self._settled = False  # stdin was closed with a turn still owed: none came in the grace
         self._quiet_since: float | None = None  # the last result, or what may start a turn since
         self._req = 0
         self.on_resume: Callable[[int], None] | None = None  # nudges the agent read, oldest first
@@ -127,11 +128,27 @@ class ClaudeDriver(Driver):
 
     def input_over(self) -> bool:
         with self._lock:
-            if self._quiet_since is None or self._in_turn or self._background or self._held or self._owed:
+            return self._input_over()
+
+    def _input_over(self) -> bool:
+        if self._quiet_since is None or self._in_turn or self._background or self._held:
+            return False
+        if self._unreported or self._owed or any(n for _, n in self._sent):
+            return self._clock() - self._quiet_since >= self.report_grace
+        return True
+
+    def end_input(self) -> bool:
+        with self._lock:
+            if self.stopped or not self._input_over():
                 return False
-            if self._unreported or any(n for _, n in self._sent):
-                return self._clock() - self._quiet_since >= self.report_grace
+            self.stopped = True
+            self._settled = bool(self._owed)
             return True
+
+    @property
+    def withheld(self) -> bool:
+        with self._lock:
+            return self._settled and not self._in_turn
 
     def start(self, prompt: str) -> None:
         with self._lock:
@@ -143,6 +160,8 @@ class ClaudeDriver(Driver):
             return "unsupported"
         entry = (text, True)
         with self._lock:
+            if self.stopped:  # the close was decided meanwhile
+                return "unsupported"
             self._sent.append(entry)  # before the write, so its echo always finds it
             if self._quiet_since is not None:
                 self._quiet_since = self._clock()
@@ -313,13 +332,13 @@ class ClaudeDriver(Driver):
 
     def _ended(self, task_id) -> None:
         self._done.add(task_id)
+        if self._quiet_since is not None:
+            self._quiet_since = self._clock()
         self._tasks.pop(task_id, None)
         if task_id in self._background:
             self._background.discard(task_id)
             if task_id not in self._nested:
                 self._unreported.add(task_id)
-                if self._quiet_since is not None:
-                    self._quiet_since = self._clock()
                 self._reporting.discard(task_id)  # it ran again: the current turn reports its first end
         ended = {t for t in self._held if self._task_of.get(t) == task_id}
         self._held -= ended

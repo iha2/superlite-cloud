@@ -1352,9 +1352,10 @@ def _kill(driver) -> None:
 
 
 def _close_input(driver) -> None:
-    """End a lingering agent's input, so it exits once its work is over. On another thread: closing waits
+    """End a lingering agent's input once it is over, so the agent exits. On another thread: closing waits
     for a nudge write blocked on a full pipe."""
-    driver.stopped = True
+    if not driver.end_input():
+        return
     threading.Thread(target=driver.stop, daemon=True).start()
 
 
@@ -1458,7 +1459,7 @@ def _pump_nudges(task, deps: Deps, driver, stop: threading.Event, secrets: list[
                     eng.add_live_event(task.id, "notice", {"text": "nudges are off"})
             if hasattr(driver, "tick"):
                 driver.tick()  # a nudge still unread may now move a long tool call to the background
-            if getattr(driver, "lingers", False) and not driver.stopped and driver.input_over():
+            if getattr(driver, "lingers", False):
                 _close_input(driver)  # no turn came for the last background work; no line would tell the reader
         except Exception:  # noqa: BLE001 - polling must never kill the run
             pass
@@ -2047,6 +2048,10 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
         if session:
             driver.resume_cost = _resume_cost(deps, task)
         driver.orchestrator = getattr(task, "orchestrator", None) or "ai"
+        if hasattr(driver, "report_grace") and _num(getattr(st, "run_idle_minutes", 60)):
+            # The pump must close stdin well before the idle limit would call the wait a hang.
+            idle = _num(getattr(st, "run_idle_minutes", 60)) * 60
+            driver.report_grace = min(driver.report_grace, max(0, idle / 2 - deps.poll))
         if hasattr(driver, "background_after"):
             driver.background_after = _num(getattr(st, "nudge_background_seconds", 30))
         # The limits and cancellation hold from launch: start() writes the prompt (it can block on a full
@@ -2101,7 +2106,7 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
                         end = None  # a later turn started: the last result is not the outcome
                     if cancel.is_set() or end == "error" or (end and not driver.lingers):
                         break
-                    if end and not driver.stopped and driver.input_over():
+                    if end:
                         # Not while background work runs: it may never end (a preview's server), and a
                         # nudge then starts a new turn. Claude exits once this is closed; read until then.
                         _close_input(driver)
@@ -2120,6 +2125,8 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
             watching.set()
             dog.stop()
         sb.clear()  # the turn's container is gone; the preview is stopped
+        if end is None and driver.withheld:
+            end = "done"
         if cancel.is_set() or _cancelled(task, deps):
             return _gone(task, deps)
         if dog.why and end is None:  # a hang after the result only cost the teardown: the result stands
