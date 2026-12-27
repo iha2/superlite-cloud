@@ -2312,12 +2312,15 @@ def _gaps(task, deps: Deps, run_dir: str, base: str, head: str) -> list[str]:
     # No code committed since a commit that was proven: its review still counts, and a rebuilt
     # checkout, which holds no records, has nothing to prove again.
     proven = (result.get("proven"), pr[0]["head"] if pr and not pr[0]["draft"] else None)
-    if any(p and (p == head or _is_ancestor(run_dir, p, head) and not proof.code(_changed(run_dir, p, head)))
-           for p in proven):
+    kept = any(p and (p == head or _is_ancestor(run_dir, p, head) and not proof.code(_changed(run_dir, p, head)))
+               for p in proven)
+    if kept:
         if not proof.has_tests(run_dir):
             return []
         since = 0.0
-    return proof.missing(run_dir, _changed(run_dir, base, head), since, reviews=task.agent == "claude")
+    # a rebuild or merge can rewrite a proven commit's files after its review
+    return proof.missing(run_dir, _changed(run_dir, base, head), since, reviews=task.agent == "claude",
+                         current_review=not kept)
 
 
 def _proof_hint(agent: str) -> str:
@@ -2475,6 +2478,7 @@ def _adversary(task, deps: Deps, box: dict, run_dir: str, cache, sb, cred, tokdi
             adversary.restore(run_dir, url, pr["checklist"])
         plans = (filestore.get(eng.store, task.id) or {}).get("plans") or []
         started, again = time.time(), ""
+        tested = proof.newest_tests(run_dir)
         for last in (False, True):
             later = adversary.later(eng.store, task.id, planned=bool(plans))
             turns = _agent_turns(task, deps, box, session=None, remember=False,
@@ -2498,6 +2502,7 @@ def _adversary(task, deps: Deps, box: dict, run_dir: str, cache, sb, cred, tokdi
             # since the accepted head, so what an interrupted pass pushed is still checked
             untested = proof.missing(run_dir, _pass_code(cache, task.base, pr["head"], tip), 0.0,
                                      reviews=False) if pushed and tip else []
+            red = proof.red_since(run_dir, tested, started)  # also when the pass changed no code
             if turns.error:
                 reason = turns.error
             elif not pushed:
@@ -2508,6 +2513,8 @@ def _adversary(task, deps: Deps, box: dict, run_dir: str, cache, sb, cred, tokdi
                 reason = "the checklist was not read from the pull request in this pass"
             elif untested:
                 reason = f"its code changes are not proven: {'; '.join(untested)}"
+            elif red:
+                reason = red
             else:
                 break
             state = _pr_closed(task, deps, cred, pr["number"])

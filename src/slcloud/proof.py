@@ -124,7 +124,7 @@ def _last_edit(root: str, names: list[str]) -> float:
     return latest
 
 
-def _newest_tests(root: str) -> tuple[float, dict] | None:
+def newest_tests(root: str) -> tuple[float, dict] | None:
     """(mtime, summary) of the newest full or affected run."""
     best = None
     for folder in _folders(root):
@@ -140,7 +140,24 @@ def _newest_tests(root: str) -> tuple[float, dict] | None:
 
 def has_tests(run_dir: str) -> bool:
     """True when the checkout holds the record of a test run that counts."""
-    return _newest_tests(run_dir) is not None
+    return newest_tests(run_dir) is not None
+
+
+def _no_command(s: dict) -> bool:
+    """run_tests' own words for it; a failing test that only mentions them is not the same."""
+    failures = s.get("failures")
+    return (isinstance(failures, list) and bool(failures) and not s.get("passed")
+            and all(str(f).startswith("no test command found") for f in failures))
+
+
+def red_since(run_dir: str, before: tuple[float, dict] | None, started: float) -> str:
+    """The gap when the newest test run is red and was recorded after `started`, when `before` was the newest;
+    else ""."""
+    tests = newest_tests(run_dir)
+    if (tests is None or tests == before or tests[0] < started - SKEW_S or not tests[1]["failed"]
+            or _no_command(tests[1])):
+        return ""
+    return _tests_gap(tests, 0.0)
 
 
 def _last_review(root: str, since: float) -> tuple[float, str] | None:
@@ -189,16 +206,15 @@ def code(names: list[str]) -> list[str]:
     return [n for n in names if not _documents(n) and not n.startswith(".superlite/")]
 
 
-def missing(run_dir: str, names: list[str], since: float, *, reviews: bool = True) -> list[str]:
-    """What is not proven, as sentences for the agent and the user; [] when the finish is honest."""
+def missing(run_dir: str, names: list[str], since: float, *, reviews: bool = True,
+            current_review: bool = True) -> list[str]:
+    """What is not proven, as sentences for the agent and the user; [] when the finish is honest.
+    `current_review`: an approval must not be older than the last code change."""
     changed = code(names)
     if not changed:
         return []
-    tests = _newest_tests(run_dir)
-    failures = tests[1].get("failures") if tests else None
-    # run_tests' own words for it; a failing test that only mentions them is not the same
-    no_command = (isinstance(failures, list) and bool(failures) and not tests[1].get("passed")
-                  and all(str(f).startswith("no test command found") for f in failures))
+    tests = newest_tests(run_dir)
+    no_command = tests is not None and _no_command(tests[1])
     edited = _last_edit(run_dir, changed)
     if no_command:  # nothing to be green, but the record must still follow the last change
         gap = _STALE if tests[0] < edited else ""
@@ -209,8 +225,11 @@ def missing(run_dir: str, names: list[str], since: float, *, reviews: bool = Tru
         review = _last_review(run_dir, since)
         if review is None:
             out.append("no final review is recorded")
-        elif "CHANGES_REQUESTED" in review[1] and not no_command and not gap and tests[0] < review[0]:
-            out.append("the reviewer asked for changes and no green test run came after it")
+        elif "CHANGES_REQUESTED" in review[1]:
+            if not no_command and not gap and tests[0] < review[0]:
+                out.append("the reviewer asked for changes and no green test run came after it")
+        elif current_review and "APPROVED" in review[1] and review[0] < edited - SKEW_S:
+            out.append("the code changed after the final review")
     return out
 
 

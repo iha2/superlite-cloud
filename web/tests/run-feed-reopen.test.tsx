@@ -143,6 +143,24 @@ describe("run page across attempts", () => {
     expect(StubES.all[1].url).toContain("&after=1");
   });
 
+  it("slow_poll_is_not_overlapped_by_the_next_one", async () => {
+    m(api.run).mockResolvedValue(detail("failed"));
+    page();
+    await tick();
+    const before = m(api.run).mock.calls.length;
+    let late: (r: RunDetail) => void = () => {};
+    m(api.run)
+      .mockReturnValueOnce(new Promise<RunDetail>((res) => (late = res)))
+      .mockResolvedValue(detail("running"));
+    await tick(REFRESH_MS);
+    await tick(REFRESH_MS);
+    expect(m(api.run).mock.calls.length).toBe(before + 1);
+    await act(async () => late(detail("failed")));
+    await tick(REFRESH_MS);
+    expect(m(api.run).mock.calls.length).toBe(before + 2);
+    expect(screen.getByText("running")).toBeTruthy();
+  });
+
   it("row_reloads_when_a_status_event_is_followed_by_another_in_one_batch", async () => {
     m(api.run).mockResolvedValue(detail("running"));
     page();

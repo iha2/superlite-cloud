@@ -209,7 +209,7 @@ def test_reminder_and_reopen_text():
 
 
 def test_container_clock_a_little_behind_still_counts(tmp_path):
-    code(tmp_path)
+    code(tmp_path, at=SINCE - 100)
     rec(tmp_path)
     review(tmp_path, t=SINCE - 20)
     assert gaps(tmp_path) == []
@@ -233,3 +233,15 @@ def test_absurd_stop_time_and_folder_records_do_not_break_or_leak(tmp_path):
     after = os.dup(0)
     os.close(after)
     assert before == after
+
+
+def test_code_changed_after_the_approving_review(tmp_path):
+    code(tmp_path)
+    rec(tmp_path)
+    review(tmp_path, t=NOW - 200)
+    assert gaps(tmp_path) == ["the code changed after the final review"]
+    assert "superlite:final-reviewer" in proof.reopen_text(gaps(tmp_path))
+    review(tmp_path, t=NOW - 190, last="looks fine")  # no verdict recorded
+    assert gaps(tmp_path) == []
+    review(tmp_path, t=NOW - 180, last="Verdict: CHANGES_REQUESTED, not APPROVED")  # fixed, then tested
+    assert gaps(tmp_path) == []

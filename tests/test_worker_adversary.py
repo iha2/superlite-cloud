@@ -73,6 +73,11 @@ REVIEW = textwrap.dedent('''
         time.sleep(0.05)
         os.makedirs(".superlite/tests", exist_ok=True)
         json.dump({{"mode": "affected", "failed": 0, "passed": 1}}, open(".superlite/tests/summary.json", "w"))
+    if "red" in actions:
+        time.sleep(0.05)
+        os.makedirs(".superlite/tests", exist_ok=True)
+        json.dump({{"mode": "affected", "failed": 1, "passed": 1, "failures": ["t.py::test_a: boom"]}},
+                  open(".superlite/tests/summary.json", "w"))
     if "list" in actions:
         head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
         items = [{{"id": "C1", "state": "fixed", "head": head}}]
@@ -350,6 +355,28 @@ def test_a_pass_that_changes_code_without_tests_fails_and_keeps_the_pr(run):
 
 def test_a_pass_that_tests_its_code_is_done_at_once(run):
     review(run, ["code", "test", "list"])
+    t, r = go(run)
+    assert r.status == "done", r.error
+    assert len(passes(run)) == 1
+
+
+def test_a_pass_that_only_records_a_red_suite_is_not_done(run):
+    review(run, ["red", "list"])
+    t, r = go(run)
+    assert r.status == "failed" and "1 failing" in r.error, r.error
+    assert r.result["pr_url"] == PR_URL and len(passes(run)) == 2
+
+
+def test_a_green_rerun_in_the_retry_clears_a_red_suite(run):
+    review(run, ["red", "list"], ["test", "list"])
+    t, r = go(run)
+    assert r.status == "done", r.error
+    assert len(passes(run)) == 2 and "1 failing" in passes(run)[1]["prompt"]
+
+
+def test_a_red_record_from_before_the_pass_does_not_block_it(run):
+    plan(run, ["docs", "red"])
+    review(run, ["list"])
     t, r = go(run)
     assert r.status == "done", r.error
     assert len(passes(run)) == 1

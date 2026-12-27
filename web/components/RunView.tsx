@@ -217,18 +217,25 @@ export function RunView({ ws }: { ws?: string }) {
   }, [lastId, load]);
 
   // A finished run can be reopened after its stream has ended, so its row is polled while the page is
-  // visible. Only a changed row is taken: a failed poll leaves the page as it is.
+  // visible. Only a changed row is taken: a failed poll leaves the page as it is. One poll at a time, and
+  // none writes once the effect is cleaned up, so an older row never replaces a newer one.
   const finished = canSee && FINAL.includes(run.status);
   useEffect(() => {
     if (!finished) return;
+    let busy = false;
+    let gone = false;
     const poll = setInterval(async () => {
-      if (document.visibilityState === "hidden") return;
+      if (busy || document.visibilityState === "hidden") return;
+      busy = true;
       const mine = generation.current;
-      const r = await client.run(ref);
-      if (mine !== generation.current || !r) return;
+      const r = await client.run(ref).finally(() => (busy = false));
+      if (gone || mine !== generation.current || !r) return;
       if (r.status !== run?.status || r.updated !== run?.updated) setRun(r);
     }, POLL_MS);
-    return () => clearInterval(poll);
+    return () => {
+      gone = true;
+      clearInterval(poll);
+    };
   }, [finished, run?.status, run?.updated, client, ref]);
 
   const given = useCallback(

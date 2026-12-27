@@ -352,6 +352,19 @@ def test_a_refused_hand_off_keeps_the_review_while_no_code_changes(run, monkeypa
     assert len(calls(run)) == 2  # no reminder: nothing had to be reviewed again
 
 
+def test_newer_file_times_on_a_proven_commit_need_no_new_review(run, monkeypatch):
+    monkeypatch.setattr(proof, "SKEW_S", 0)
+    plan(run, ["code", "proof"], ["tests"])
+    run.http.refuse = 403
+    t, r = go(run)
+    run.http.refuse = None
+    os.utime(os.path.join(run.deps.settings.work_dir, t.id, "app.py"))  # a rebuild or merge rewrote it
+    run.eng.reopen(t.id, run.chris, "try again")
+    r2 = again(run, t.id)
+    assert r2.status == "done", r2.error
+    assert len(calls(run)) == 2
+
+
 def test_code_changed_after_a_refused_hand_off_needs_a_new_review(run, monkeypatch):
     monkeypatch.setattr(proof, "SKEW_S", 0)
     plan(run, ["code", "proof"], ["code", "tests"])
