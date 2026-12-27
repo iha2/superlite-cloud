@@ -58,7 +58,9 @@ def test_numstat_parser_handles_nul_paths_and_renames():
 def test_new_run_returns_stable_task_id(monkeypatch):
     who = Principal("w", "member", "m", "chris")
     task = SimpleNamespace(id="t_stable", name="ambiguous_name")
-    store = SimpleNamespace(query=lambda *args: [{"email": "chris@example.com"}])
+    repo_row = {"url": REPO, "start_branch": "develop"}
+    store = SimpleNamespace(query=lambda sql, *args: (
+        [repo_row] if "FROM repos" in sql else [{"email": "chris@example.com"}]))
     submitted = []
 
     def submit(*args, **kwargs):
@@ -80,7 +82,7 @@ def test_new_run_returns_stable_task_id(monkeypatch):
     response = asyncio.run(web_runs.run_create(request))
 
     assert response == {"ref": "t_stable"}
-    assert submitted[0][0][4] == "HEAD"
+    assert submitted[0][0][4] == "develop"
 
 
 @pytest.mark.parametrize(

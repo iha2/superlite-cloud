@@ -12,6 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse
 
 from . import learning, members, runs, runviews, stream
 from .config import Settings
+from .engine import check_request
 from .files_api import make_files_router
 from .errors import BadTransition, Forbidden, HandleTaken, NotFound, Rejected
 from .store import Store, unpurged
@@ -24,8 +25,8 @@ def create_app(settings: Settings, store: Store, engine, whoami) -> FastAPI:
     # before the greedy /api/tasks/{ref:path} and /bundle routes below
     app.include_router(make_files_router(store, engine, whoami, settings))
 
-    def err(status: int, msg: str) -> JSONResponse:
-        return JSONResponse({"error": msg}, status_code=status)
+    def err(status: int, msg: str, extra: dict | None = None) -> JSONResponse:
+        return JSONResponse({"error": msg, **(extra or {})}, status_code=status)
 
     @app.exception_handler(NotFound)
     async def _nf(_: Request, e: NotFound):
@@ -45,7 +46,8 @@ def create_app(settings: Settings, store: Store, engine, whoami) -> FastAPI:
 
     @app.exception_handler(Rejected)
     async def _rj(_: Request, e: Rejected):
-        return err(400, str(e) or "rejected")
+        from .webapi.common import problems_of
+        return err(400, str(e) or "rejected", problems_of(e))
 
     @app.exception_handler(Forbidden)
     async def _fb(_: Request, e: Forbidden):
@@ -71,12 +73,18 @@ def create_app(settings: Settings, store: Store, engine, whoami) -> FastAPI:
             repo, prompt = body["repo"], body["prompt"]
         except KeyError as e:
             raise Rejected(f"missing field: {e.args[0]}") from None
-        members.require_email(store, p.workspace, p.member)
+        from .webapi.common import resolve_base
+        if not getattr(settings, "require_pr", False):  # with it on, no email is one of the listed problems
+            members.require_email(store, p.workspace, p.member)
+        agent = body.get("agent", "claude")
+        name, orchestrator = body.get("name"), body.get("orchestrator", "ai")
         # the owner is always the caller; a body "owner" is ignored
         try:
-            t = engine.submit(p.workspace, repo, prompt, body.get("agent", "claude"), body.get("base", "HEAD"),
-                              owner=p.member, name=body.get("name"),
-                              orchestrator=body.get("orchestrator", "ai"))
+            check_request(prompt, agent, orchestrator, name)
+            base = resolve_base(store, None, settings, None, p.workspace, p.member, repo, agent,
+                                body.get("base") or "HEAD")
+            t = engine.submit(p.workspace, repo, prompt, agent, base,
+                              owner=p.member, name=name, orchestrator=orchestrator)
         except ValueError as e:  # bad name or unknown agent: the client's mistake, not a 500
             raise Rejected(str(e)) from None
         return t.public()

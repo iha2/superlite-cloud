@@ -21,6 +21,15 @@ class Rejected(Exception):
     """A request was refused on its content."""
 
 
+class Blocked(Rejected):
+    """The baseline check found reasons a run cannot start; `.problems` lists all of them."""
+
+    def __init__(self, problems: list):
+        from .baseline import text  # baseline imports this module
+        self.problems = list(problems)
+        super().__init__(text(self.problems))
+
+
 class BadRequest(Rejected):
     """A request with malformed input (HTTP 400)."""
 

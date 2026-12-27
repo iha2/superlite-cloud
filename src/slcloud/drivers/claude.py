@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import glob
 import json
+import math
 import os
 import re
 import threading
@@ -118,11 +119,15 @@ class ClaudeDriver(Driver):
         self._nested: set[str] = set()  # their task ids: they report to the subagent, in no turn of ours
         self._reporting: set[str] = set()  # what was unreported when the current turn started
         self._withheld = False  # the last result gave no event: a turn was to follow
-        self._writing = False  # a nudge is being written
+        self._writing = 0  # messages being written now
+        self._told = 0.0  # seconds the input stays open, after the last sign, for the turn of a server message
+        self._given_up: set[str] = set()  # background tasks claude was told to stop: nothing waits for them
         self._reported = False  # the last turn only reported background work: an unread prompt comes next
         self._read_early = False  # claude echoed a message between turns: its turn is about to start
         self._quiet_since: float | None = None  # the last result, or what may start a turn since
         self._req = 0
+        self._labels: dict[str, str] = {}  # task id -> claude's description of it
+        self._listed: set[str] = set()  # the last background_tasks_changed list
         self.on_resume: Callable[[int], None] | None = None  # nudges the agent read, oldest first
         self.on_notice: Callable[[str], None] | None = None
 
@@ -137,6 +142,12 @@ class ClaudeDriver(Driver):
             return bool(self._background or self._held)
 
     @property
+    def writing(self) -> bool:
+        """A message is being written to stdin, which closing it would wait for."""
+        with self._lock:
+            return bool(self._writing)
+
+    @property
     def unread(self) -> bool:
         with self._lock:
             return any(n for _, n in self._sent)
@@ -146,12 +157,79 @@ class ClaudeDriver(Driver):
         with self._lock:
             return bool(self._background or self._unreported)
 
+    def running_background(self) -> list[tuple[str, str]]:
+        with self._lock:
+            return [(t, self._labels.get(t, t)) for t in sorted(self._background - self._given_up)]
+
+    def server_message(self, text: str) -> None:
+        if self.proc is None or self.stopped:
+            return
+        entry = (text, False)
+        with self._lock:
+            if self.stopped:  # the close was decided meanwhile
+                return
+            self._sent.append(entry)  # before the write, so its echo always finds it
+            self._writing += 1
+            if not self._in_turn:
+                self._told = max(self._told, self.report_grace)
+        try:
+            with self._wlock:
+                self.proc.write(self.user_line(text))
+        except BaseException:
+            with self._lock:
+                self._told = 0.0
+                if entry in self._sent:
+                    self._sent.remove(entry)
+            raise
+        finally:
+            with self._lock:
+                self._writing -= 1
+                if self._quiet_since is not None:
+                    self._quiet_since = self._clock()
+
+    def stop_task(self, task_id: str) -> None:
+        if self.proc is None or self.stopped:
+            return
+        with self._lock:
+            self._req += 1
+            rid = f"slcloud_stop_{self._req}"
+            self._given_up.add(task_id)
+            # A call that a nudge moved is given up as well: the closing turn's result is not held back for it.
+            self._held -= {t for t in self._held if self._task_of.get(t) == task_id}
+            if not self._in_turn:
+                self._told = math.inf  # until the closing turn starts; the caller kills if it never does
+        line = json.dumps({"type": "control_request", "request_id": rid, "request": {
+            "subtype": "stop_task", "task_id": task_id}}, separators=(",", ":")) + "\n"
+        with self._wlock:
+            self.proc.write(line)
+
+    def _label(self, task: dict) -> None:
+        tid, text = task.get("task_id"), task.get("description")
+        if isinstance(tid, str) and isinstance(text, str) and text.strip():
+            self._labels[tid] = " ".join(text.split())[:80]
+
+    def _changed(self, tasks) -> None:
+        """claude's list of what runs in the background: add what it names, end what it dropped."""
+        listed = set()
+        for t in tasks if isinstance(tasks, list) else []:
+            if isinstance(t, dict) and isinstance(t.get("task_id"), str):
+                listed.add(t["task_id"])
+                self._label(t)
+        for tid in self._listed - listed:
+            if tid in self._background:
+                self._ended(tid)
+        self._background |= listed - self._done
+        self._listed = listed
+
     def input_over(self) -> bool:
         with self._lock:
             return self._input_over()
 
     def _input_over(self) -> bool:
-        if self._quiet_since is None or self._in_turn or self._background or self._held or self._writing:
+        if self._quiet_since is None or self._in_turn or self._held or self._writing \
+                or self._background - self._given_up:
+            return False
+        if self._clock() - self._quiet_since < self._told:
             return False
         if self._unreported or self._owed or self._read_early or any(n for _, n in self._sent) \
                 or (self._reported and self._sent):
@@ -191,7 +269,7 @@ class ClaudeDriver(Driver):
             if self.stopped:  # the close was decided meanwhile
                 return "unsupported"
             self._sent.append(entry)  # before the write, so its echo always finds it
-            self._writing = True
+            self._writing += 1
         try:
             with self._wlock:
                 self.proc.write(self.user_line(text))
@@ -202,7 +280,7 @@ class ClaudeDriver(Driver):
             raise
         finally:
             with self._lock:
-                self._writing = False
+                self._writing -= 1
                 if self._quiet_since is not None:
                     self._quiet_since = self._clock()
         try:
@@ -254,7 +332,10 @@ class ClaudeDriver(Driver):
             if not self._in_turn and ((kind == "assistant" and top) or (kind == "system" and sub == "init")):
                 self._in_turn, self._turn_owed = True, set(self._owed)  # a turn starts
                 self._withheld = self._read_early = False
+                self._told = 0.0
                 self._reporting = set(self._unreported)
+            if kind == "system" and sub == "task_started":
+                self._label(e)
             msg = e.get("message") if isinstance(e.get("message"), dict) else {}
             blocks = msg.get("content") if isinstance(msg.get("content"), list) else []
             # Its own message, or a turn that ended well, shows the prompt was taken even by a claude
@@ -294,6 +375,8 @@ class ClaudeDriver(Driver):
                 if new and isinstance(tid, str) and tool not in self._own_tools \
                         and (tool in self._nested_tools or _count(e.get("spawn_depth")) > 1):
                     self._nested.add(tid)
+                if new:
+                    self._given_up.discard(tid)
                 self._started.add(tid)
                 # Claude sets the flag for shells and subagents; a monitor or workflow has none.
                 if isinstance(tid, str) and e.get("is_backgrounded") is not False:
@@ -314,6 +397,8 @@ class ClaudeDriver(Driver):
                         self._held.add(tool)  # claude may say so before its control_response
                 if patch.get("status") in ("completed", "failed", "killed", "stopped"):
                     self._ended(tid)
+            elif kind == "system" and sub == "background_tasks_changed":
+                self._changed(e.get("tasks"))
             elif kind == "system" and sub == "task_notification":
                 self._ended(e.get("task_id"))
             elif kind == "control_response":
@@ -348,6 +433,7 @@ class ClaudeDriver(Driver):
                 self._unreported -= self._reporting
                 self._in_turn, self._turn_owed, self._reporting = False, set(), set()
                 self._withheld = self._read_early = False
+                self._told = 0.0
                 self._reported = _reports(e)
                 self._quiet_since = self._clock()
         if resumed and self.on_resume is not None:
@@ -379,6 +465,7 @@ class ClaudeDriver(Driver):
         if read < k:  # the prompt is among them, or was taken before them
             self.accepted = True
         del self._sent[:k]
+        self.nudges_read += read
         return read
 
     def _ended(self, task_id) -> None:

@@ -46,7 +46,7 @@ def test_summary_has_no_prompt(env):
     d = runviews.view_run(st, who["pat"], "chris/login_fix")
     assert d["access"] == "none"
     assert set(d) == {"id", "name", "ref", "owner_handle", "started_by", "repo", "agent", "status", "step",
-                      "doing", "created", "updated", "access"}
+                      "doing", "created", "updated", "access", "phase", "needs_you"}
     assert d["ref"] == "chris/login_fix" and d["owner_handle"] == "chris" and d["started_by"] == "chris"
     assert "secret" not in json.dumps(d) and "THE PLAN" not in json.dumps(d)
     # by id too, and a view share opens the detail
@@ -273,3 +273,14 @@ def test_delete_holds_the_write_lock_against_a_reopen_elsewhere(env, monkeypatch
     runviews.delete_run(st, who["chris"], "login_fix")
     assert seen == ["blocked"]
     assert not st.query("SELECT 1 FROM tasks WHERE id=?", (t.id,))
+
+
+def test_a_notice_on_a_finished_run_shows_in_its_detail_only(env):
+    st, eng, ids, who, _ = env
+    t = sub(eng, ids["chris"])
+    setstatus(st, t, "done")
+    before = runviews.view_run(st, who["chris"], "login_fix")
+    eng.add_live_event(t.id, "notice", {"text": "The pull request was merged. No longer watching it."})
+    after = runviews.view_run(st, who["chris"], "login_fix")
+    assert after["last_event"] == eng.events(t.id)[-1]["id"] > before["last_event"]
+    assert {**after, "last_event": 0} == {**before, "last_event": 0}  # `updated`, the lists' order, stays

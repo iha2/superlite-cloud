@@ -172,13 +172,13 @@ def test_live_runs(env):
     st, eng, ids, who = env
     t = sub(eng, ids["chris"])
     assert runs.live_runs(st, who["chris"]) == [
-        {"name": "login_fix", "status": "queued", "step": None, "doing": None, "agent": "claude"}]
+        {"name": "login_fix", "status": "queued", "phase": None, "needs_you": 0, "step": None, "doing": None, "agent": "claude"}]
     eng.claim()
     eng.add_event(t.id, "tool", {"step": 13, "tool": "Read", "target": "a.py"})
     eng.add_event(t.id, "tool", {"step": 14, "tool": "Edit", "target": "api.py"})
     eng.add_event(t.id, "status", {"to": "running"})  # no step: skipped
     assert runs.live_runs(st, who["chris"]) == [
-        {"name": "login_fix", "status": "running", "step": 14, "doing": "Edit api.py", "agent": "claude"}]
+        {"name": "login_fix", "status": "running", "phase": "building", "needs_you": 0, "step": 14, "doing": "Edit api.py", "agent": "claude"}]
     assert runs.live_runs(st, who["pat"]) == []
     eng.transition(t.id, "done")
     assert runs.live_runs(st, who["chris"]) == []

@@ -198,6 +198,7 @@ describe("sse", () => {
     expect(result.current.events[0]).toMatchObject({ id: 1, kind: "status", data: { to: "running" } });
     expect(result.current.open).toBe(true);
     act(() => es.emit("status", { to: "done" }, 2));
+    act(() => es.onerror?.()); // the server ends the stream
     expect(es.closed).toBe(true);
     expect(result.current.open).toBe(false);
     expect(result.current.events).toHaveLength(2);

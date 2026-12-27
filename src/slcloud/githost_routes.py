@@ -26,6 +26,12 @@ async def json_object(request: Request) -> dict:
     return body
 
 
+def connected(saved: dict) -> str:
+    """The message for a stored token: who it is, plus the access note when there is one."""
+    note = saved.get("note")
+    return f"connected as {saved['login']}" + (f". {note}" if note else "")
+
+
 def make_router(creds, whoami, audit=None) -> APIRouter:
     """whoami yields a dict with "member" and optionally "email" and "workspace".
 
@@ -65,7 +71,7 @@ def make_router(creds, whoami, audit=None) -> APIRouter:
         if audit is not None:
             audit(who["member"], who.get("workspace"), "git-host.set", host)
         return {"host": host, "login": r["login"], "last4": r["last4"], "works": True,
-                "message": f"connected as {r['login']}"}
+                "message": connected(r)}
 
     @router.delete("/{host}")
     def delete_host(host: str, who: dict = Depends(whoami)):

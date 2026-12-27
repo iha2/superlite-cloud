@@ -47,6 +47,8 @@ class Notifier:
         except Exception:
             return
         name = _EVENT_OF.get(getattr(task, "status", None), getattr(task, "status", None))
+        if name == "started" and getattr(task, "phase", None) == "complete":
+            name = "complete"  # running, with its pull request open
         body = json.dumps({"task": task.public()}, sort_keys=True).encode()
         for h in hooks:
             subs = {e.removeprefix("run.") for e in _events(h.get("events"))}

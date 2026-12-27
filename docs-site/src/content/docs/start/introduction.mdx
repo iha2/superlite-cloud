@@ -36,7 +36,7 @@ server     queues it; a worker claims it and the agent writes a plan
 you        approve
 agent      builds in its sandbox, on its own branch
 you        watch the run live, or just wait
-server     pushes the branch to origin when the run ends
+server     pushes the branch and opens a pull request
 ```
 
 Every step after "approve" happens without you at the keyboard. You decide at the plan and, at the end, whether to merge the branch.

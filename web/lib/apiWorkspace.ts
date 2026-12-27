@@ -23,6 +23,9 @@ export const wsApi = {
   async recheckRepo(name: string): Promise<Err> {
     return errOf(await call("POST", `/repos/${enc(name)}/recheck`));
   },
+  async setStartBranch(name: string, branch: string | null): Promise<Err> {
+    return errOf(await call("PUT", `/repos/${enc(name)}/start-branch`, { branch }));
+  },
   async removeRepo(name: string): Promise<Err> {
     return errOf(await call("DELETE", `/repos/${enc(name)}`));
   },

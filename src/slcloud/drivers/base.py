@@ -63,6 +63,7 @@ class Driver:
     withheld = False  # the last turn's result was held back for a turn that never came: it is the outcome
     working = False  # background work runs now
     unread = False  # a nudge was handed over, or is being written, and the agent has not shown it read it
+    nudges_read = 0  # how many nudges the agent has read
     unfinished = False  # background work still runs, or ended with no turn to report it yet
     handshake = False  # True when start() returns only after the agent answered (it has started)
     # True once the agent has shown it took the prompt: starting, or opening a session, shows nothing.
@@ -162,6 +163,19 @@ class Driver:
             return "unsupported"
         self.proc.write(self.user_line(text))
         return "delivered"
+
+    def running_background(self) -> list[tuple[str, str]]:
+        """The agent's own background work still running: (task id, label)."""
+        return []
+
+    def server_message(self, text: str) -> None:
+        """A message from the server itself, not a person's nudge."""
+        if self.proc is not None and not self.stopped:
+            self.proc.write(self.user_line(text))
+
+    def stop_task(self, task_id: str) -> None:
+        """Give one background task up and ask the agent to stop it: it no longer counts as running. Follow with
+        `server_message`: the input stays open for that turn."""
 
     def input_over(self) -> bool:
         """For a lingering driver: a turn ended and nothing is left that keeps the agent going, so its stdin

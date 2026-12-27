@@ -23,7 +23,7 @@ vi.mock("@/lib/sse", () => ({
   useRuns: () => ({ runs: data, live: true, refresh: vi.fn() }),
   useRunFeed: () => ({ events: [], open: true }),
 }));
-vi.mock("@/lib/apiRuns", () => ({ runsApi: { give: vi.fn(), create: vi.fn(), remove: vi.fn(), files: vi.fn(), diff: vi.fn() } }));
+vi.mock("@/lib/apiRuns", () => ({ runsApi: { give: vi.fn(), create: vi.fn(), check: vi.fn(async () => ({ base: "trunk", problems: [] })), remove: vi.fn(), files: vi.fn(), diff: vi.fn() } }));
 vi.mock("@/lib/apiWorkspace", () => ({ wsApi: { repos: vi.fn() } }));
 
 import { api } from "@/lib/api";
@@ -146,6 +146,7 @@ describe("new run (c4893987056)", () => {
     await waitFor(() => expect(wsApi.repos).toHaveBeenCalled());
     fireEvent.change(await screen.findByLabelText("Prompt"), { target: { value: "do it" } });
     await waitFor(() => expect((screen.getByRole("button", { name: "Start run" }) as HTMLButtonElement).disabled).toBe(false));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Start run" }).getAttribute("aria-disabled")).toBeNull());
     fireEvent.click(screen.getByRole("button", { name: "Start run" }));
     await waitFor(() => expect(runsApi.create).toHaveBeenCalled());
     expect(m(runsApi.create).mock.calls[0][0]).toMatchObject({ repo: "https://github.com/acme/web", base: "trunk" });

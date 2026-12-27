@@ -6,7 +6,7 @@ sidebar:
 ---
 
 :::tip[TL;DR]
-A run is queued, claimed by the worker, plans, waits for your approval, builds, and ends as `done`, `failed` or `cancelled`. You decide at the plan.
+A run is queued, plans, waits for your approval, builds, and ends as `done`, `failed` or `cancelled`. `done` means a proven build with an open pull request.
 :::
 
 ```mermaid
@@ -15,8 +15,8 @@ stateDiagram-v2
   queued --> running: worker claims
   queued --> cancelled: cancel
   running --> waiting: plan ready
-  running --> done: branch handed back
-  running --> failed: error, timeout
+  running --> done: PR open and checked
+  running --> failed: refused, unproven, error
   running --> cancelled: cancel
   running --> queued: worker crashed
   waiting --> queued: you approve
@@ -32,13 +32,21 @@ stateDiagram-v2
 
 A run is one task on the server. It has a status, and the server only allows the moves in the diagram. Any other move is refused with a message like `done -> cancelled`.
 
-When you submit a task it is `queued`. The worker is the process that runs tasks. It takes the oldest queued run and sets it `running` as soon as it has a free slot, and runs several at once (see [`SLCLOUD_MAX_RUNS`](/superlite-cloud/server/configuration/)). A `waiting` run holds no slot. Only one worker can win a given run.
+When you submit a task the server first checks that it can be pushed (see [Before a run starts](#before-a-run-starts)). Then it is `queued`. The worker is the process that runs tasks. It takes the oldest queued run and sets it `running` as soon as it has a free slot, and runs several at once (see [`SLCLOUD_MAX_RUNS`](/superlite-cloud/server/configuration/)). A `waiting` run holds no slot. Only one worker can win a given run.
 
 The agent plans first. When its final message contains the line `Reply approve to start`, the worker saves the plan and sets the run `waiting`. The run folder stays on disk. This is the point where you decide.
 
 You approve with `/approve` (in a watch pane or attach mode, see [the commands](/superlite-cloud/use/commands/)) or with the `respond` tool. The run goes back to `queued` with your answer. The worker resumes the same agent session in the same folder and builds.
 
-When the build ends, the worker commits the work, hands the branch back, and sets the run `done`. The result holds `branch`, `sha`, `pushed`, `bundle` and `fetch`.
+When the build ends, the worker commits the work, checks the [proof](#proof-and-draft-pull-requests), hands the branch back and opens a pull request. Then [adversary](#adversary) checks that pull request, and the run is `done`. The result holds `branch`, `sha`, `pushed`, `bundle`, `fetch` and `pr_url`. A run that changed nothing is `done` with `changed: 0` and no pull request.
+
+A run also has a `phase`, next to its status:
+
+| `phase` | Meaning |
+|---|---|
+| `building` | `running`: the agent plans or builds. |
+| `complete` | The build is proven and its pull request is open; adversary is working or queued to work. |
+| `done` | The run is `done`. |
 
 ![The run branch fetched after a run is done](../../../assets/screens/run-branch.png)
 
@@ -46,9 +54,66 @@ When the build ends, the worker commits the work, hands the branch back, and set
 
 ### Hand-back
 
-If the push to origin works, `pushed` is `true` and `fetch` is `git fetch origin <branch>`. If it fails, or origin is unreachable, the worker writes a bundle file instead. `pushed` is `false` and `fetch` reads `git fetch <bundle-url> refs/runs/<id>:refs/heads/<branch>`. The `fetch_command` tool fills in the bundle URL for you.
+If the push to origin works, `pushed` is `true` and `fetch` is `git fetch origin <branch>`. If it fails, or origin is unreachable, the worker writes a bundle file instead and the run ends `failed`, because no pull request can open. `pushed` is `false` and `fetch` reads `git fetch <bundle-url> refs/runs/<id>:refs/heads/<branch>`. The `fetch_command` tool fills in the bundle URL for you.
 
 Files that look like secrets are never committed: `.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `.npmrc`, `.netrc`, `.pypirc` and `credentials*.json`.
+
+## Before a run starts
+
+A run that could not be pushed is refused at submit, with every problem at once and how to fix it. The worker checks again right before the agent starts.
+
+| Refused because | Fix |
+|---|---|
+| The repo is not on GitHub or Bitbucket Cloud | Use one that is. |
+| No token, or it is rejected or unreadable | Save one in Settings, Git hosts. |
+| The token may not use the repo, or cannot see it | Authorize it for the organisation, or give it access. |
+| The token can read but not push, or the repo is archived | Give it write access, or unarchive. |
+| The starting branch is missing or not a valid name | Pick or push another one. |
+| You have no email | Add it in Settings. |
+| No provider key (adversary also needs an Anthropic key) | Add it in Settings, Keys. |
+| The git host could not be reached | Try again in a few minutes. |
+
+At the start of a run, an unreachable host is retried every 30 seconds for 10 minutes before the run fails. Some tokens cannot be asked whether they may open a pull request: you get a warning, not a refusal.
+
+The starting branch is the one you name, else the repo's starting branch (an admin sets it on the repo's page), else the host's default branch.
+
+## Proof and draft pull requests
+
+superlite's own records decide whether a build is finished. The agent's words are not read. Changes to `.md`, `.mdx` and `.rst` files need no proof. A `.txt` file needs none only under a `docs` or `doc` folder, or when it is named README, LICENSE, NOTICE, CHANGELOG or AUTHORS; `requirements*.txt`, `constraints*.txt` and `CMakeLists.txt` count as code everywhere.
+
+| Agent | Needs |
+|---|---|
+| All | A green test run (full or affected) after the last code change. A repo with no test command is excused. |
+| `claude` | Also a final review. If it asked for changes, a green test run after it. |
+
+| Step | What happens |
+|---|---|
+| Something is missing | The agent is told what, up to 2 times. |
+| Still missing | The pull request opens as a draft that lists it (titled `Not finished:` where drafts are not available); one already open goes back to draft, with the list replaced. The run ends `failed`. |
+| The first such failure | The server reopens the run once by itself, to finish the work. If it cannot, the feed says why. |
+| Later | A nudge reopens it. The build starts from what others pushed to the pull request. A proven build marks the draft ready. |
+
+A review still counts after a nudge as long as no code changes after it, so a refused push or pull request needs no second review.
+
+## Adversary
+
+Once the pull request is open, the agent runs superlite's adversary skill on it in a fresh session. It checks the work against the approved plan, or your request, plus what you told the run later (answers and nudges; with a plan, those from its approval on), and handles the comments. It runs one pass, tries once more if that does not finish, and never merges.
+
+| Outcome | The run |
+|---|---|
+| Every criterion is checked at the newest commit and no comment is open | `done`. Items left for you are counted in `needs_you`. |
+| It does not finish | `failed` with `adversary did not finish: ...`. The pull request stays open. |
+| The pull request was merged or closed | `done`. |
+
+Its limits: it does not wait for CI or other reviewers, and failed or pending checks do not stop `done`. Set `SLCLOUD_ADVERSARY=off` to skip it.
+
+After `done`, the server looks at the open pull request, a draft too, about every 5 minutes and reopens the run for one more pass when there is news.
+
+| Rule | Detail |
+|---|---|
+| Wakes on | A new failed check, or a new comment from someone who may write to the repo, or from a known review bot. On a private Bitbucket repo, any person; on a public one, only you. |
+| Stops | When the pull request is merged or closed, after 10 wakes, or 14 days after it opened. Then nudge the run. |
+| Cannot read | With no token, or one the host refuses (401, 403, 404), the feed says once that comments no longer wake the run; fix the token in Settings, Git hosts. |
 
 ## Example: a run that needs one approval
 
@@ -62,15 +127,19 @@ watch      login_fix waiting   (the plan is saved)
 you        /approve
 watch      login_fix queued    (your answer is saved)
 worker     resumes the session: login_fix running
-worker     handed back on superlite/sessions/login-fix
+worker     handed back on superlite/sessions/login-fix, opens the pull request
+worker     adversary checks it
 watch      login_fix done
 ```
 
 ## Good to know
 
 - **Failing.** Any error sets `failed`, with `error` holding the masked message (the last 2000 characters). Common ones are `no <provider> key`, `invalid base` and `agent failed (exit <N>): <last stderr lines>`. `agent was killed (exit 137)` usually means the machine ran out of memory.
-- **Background work.** When Claude ends its turn while a subagent or command still runs in the background, the run stays `running` and its feed goes on until that work is over. A nudge sent in that time starts a new turn in the same sandbox, so a server you preview stays up. A server never ends by itself: the run then goes on until the idle limit below, which every nudge resets, or until you cancel it. When Claude ends a turn with a plan or a question, the run goes to `waiting` at once and its sandbox stops, with any server you preview; a nudge sent meanwhile is kept for after your answer. If the agent dies while that work is unfinished, the run fails. If a run limit stops the work between turns, the run keeps Claude's last answer, ends `done`, and its feed says `background work was stopped: <the limit>`. A call that a nudge moved to the background still belongs to its turn: a limit that hits while it runs fails the run.
-- **Run limits.** An agent run has no wall-clock limit by default. Except in the background case above, it fails with `no output for 60 min` when the agent prints nothing for `SLCLOUD_RUN_IDLE_MINUTES` (default 60; every output line resets it). Set `SLCLOUD_RUN_MAX_HOURS` to cap one attempt (default `0`, no cap); the error is then `hit the <N> h run cap`. A long command that prints nothing (a quiet test suite, say) counts as idle. The short git and setup jobs around the agent keep their own 3600 second timeout.
+- **Background work.** When Claude ends its turn while a subagent or command still runs in the background, the run stays `running` and its feed goes on until that work is over. Claude then gets a closing turn, and that answer is the result. A nudge sent in that time starts a new turn in the same sandbox, so a server you preview stays up.
+- **Background limits.** Waiting for background work does not count as idle. After 15 minutes of waiting (`SLCLOUD_BACKGROUND_REMIND_MINUTES`) Claude is reminded once, and told to stop anything that never exits. After 2 hours of waiting in one attempt, the build, reminders and adversary pass together (`SLCLOUD_BACKGROUND_MAX_HOURS`), the work is stopped, a server too, and Claude is asked for its final answer; the feed says `stopped background work after 2 h: <what>`. A step that starts late still gets the reminder time (15 minutes) for its own background work; `SLCLOUD_RUN_MAX_HOURS` caps the total. Each nudge that Claude reads restarts that clock.
+- **Plans and questions.** When Claude ends a turn with a plan or a question, the run goes to `waiting` at once and its sandbox stops, with any server you preview; a nudge sent meanwhile is kept for after your answer.
+- **Cut-off background work.** If the agent dies while that work is unfinished, the run fails. If a run limit stops the work between turns, the run keeps Claude's last answer, ends `done`, and its feed says `background work was stopped: <the limit>`. A call that a nudge moved to the background still belongs to its turn: a run limit that hits while it runs fails the run.
+- **Run limits.** An agent run has no wall-clock limit by default. Except while only background work is left, it fails with `no output for 60 min` when the agent prints nothing for `SLCLOUD_RUN_IDLE_MINUTES` (default 60; every output line resets it). Set `SLCLOUD_RUN_MAX_HOURS` to cap one attempt (default `0`, no cap); the error is then `hit the <N> h run cap`. A long command that prints nothing (a quiet test suite, say) counts as idle. The short git and setup jobs around the agent keep their own 3600 second timeout.
 - **Cancelling.** `cancel` works on `queued`, `running` and `waiting` runs. The worker notices, stops the agent and its sandbox, and writes nothing more. A run that is already `done` or `failed` cannot be cancelled, but a nudge can reopen it.
 - **Reopening.** A nudge to a `done` or `failed` run reopens the same run: it goes back to `queued` and keeps its id, name and events. The log gets `status {"to":"queued"}`, then `reopened {"from","by","text","error"}`: `text` is redacted like a nudge, and `error` (the reason the run ended, when it had one) feeds the reopen brief. A `cancelled` run is final: the nudge is refused with `<name> was cancelled; cancelled runs are final`. If a live run holds the same name, it is refused with `name in use`.
 - **Retention.** After a run ends `done` or `failed`, the worker keeps its run folder and agent session for `SLCLOUD_RETAIN_HOURS` (default 12; `0` turns it off). Runs which were stopped with the worker, crashed a third time or were blocked by a leftover sandbox still keep their checkout for 12 hours with `0` too, so that a nudge can continue them. A reopen inside that window resumes the agent with its memory. After it, the 900 second sweep deletes the folder and clears the session. A later reopen rebuilds from the run's final commit (`refs/final/<id>`), then the pushed branch, then the base, and the agent gets a reopen brief: the original request, why the run ended, recent activity and your message.

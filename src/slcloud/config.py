@@ -28,6 +28,10 @@ class Settings:
     sandbox_network: str = ""
     sandbox_subnet: str = ""
     max_runs: int | None = None  # None = automatic, see capacity.limit
+    require_pr: bool = False  # a run is done only once its PR is open; load_settings always sets it
+    adversary: bool = True
+    background_remind_minutes: float = 15  # remind an agent that only waits on background work; 0 = off
+    background_max_hours: float = 2  # stop background work after this long; 0 = off
 
 
 def _limit(env: dict[str, str], name: str, default: float) -> float:
@@ -88,4 +92,8 @@ def load_settings(env: dict[str, str]) -> Settings:
         sandbox_network=env.get("SLCLOUD_SANDBOX_NETWORK", ""),
         sandbox_subnet=env.get("SLCLOUD_SANDBOX_SUBNET", ""),
         max_runs=_max_runs(env),
+        require_pr=True,
+        adversary=env.get("SLCLOUD_ADVERSARY", "").strip().lower() not in ("off", "0", "false", "no"),
+        background_remind_minutes=_limit(env, "SLCLOUD_BACKGROUND_REMIND_MINUTES", 15),
+        background_max_hours=_limit(env, "SLCLOUD_BACKGROUND_MAX_HOURS", 2),
     )

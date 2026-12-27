@@ -18,7 +18,7 @@ vi.mock("@/components/AppShell", () => ({
 }));
 let data: RunSummary[] = [];
 vi.mock("@/lib/sse", () => ({ useRuns: () => ({ runs: data, live: true }) }));
-vi.mock("@/lib/apiRuns", () => ({ runsApi: { create: vi.fn() } }));
+vi.mock("@/lib/apiRuns", () => ({ runsApi: { create: vi.fn(), check: vi.fn() } }));
 vi.mock("@/lib/apiWorkspace", () => ({
   wsApi: {
     repos: vi.fn(),
@@ -39,6 +39,12 @@ import RunsPage from "@/app/runs/page";
 const r = runsApi as unknown as Record<string, ReturnType<typeof vi.fn>>;
 const w = wsApi as unknown as Record<string, ReturnType<typeof vi.fn>>;
 const wrap = (ui: React.ReactElement) => render(<Theme theme={themes.neutral}>{ui}</Theme>);
+// Start stays off until the run check has answered.
+const clickStart = async () => {
+  const start = screen.getByRole("button", { name: "Start run" }) as HTMLButtonElement;
+  await waitFor(() => expect(start.disabled || start.getAttribute("aria-disabled") === "true").toBe(false));
+  fireEvent.click(start);
+};
 const addOff = () => {
   const b = screen.getByRole("button", { name: "Add" });
   return (b as HTMLButtonElement).disabled || b.getAttribute("aria-disabled") === "true";
@@ -61,12 +67,13 @@ beforeEach(() => {
   window.history.replaceState(null, "", "/");
   params = { name: ["iha2", "superlite"] };
   me.mockResolvedValue(chris);
-  w.repos.mockResolvedValue([repo({}), repo({ name: "acme/billing", default_branch: "develop" })]);
+  r.check.mockResolvedValue({ base: "main", problems: [] });
+  w.repos.mockResolvedValue([repo({}), repo({ name: "acme/billing", url: "https://github.com/acme/billing", default_branch: "develop" })]);
   data = [];
 });
 
 describe("new run", () => {
-  it("requires an explicit branch when the selected repo has no known default", async () => {
+  it("sends a typed branch when the selected repo has no known default", async () => {
     w.repos.mockResolvedValue([
       repo({}),
       repo({ name: "acme/legacy", default_branch: null, url: "https://github.com/acme/legacy" }),
@@ -81,13 +88,9 @@ describe("new run", () => {
     const start = screen.getByRole("button", { name: "Start run" }) as HTMLButtonElement;
     expect(branch.value).toBe("");
     fireEvent.change(screen.getByLabelText(/prompt/i), { target: { value: "Fix it" } });
-    fireEvent.change(branch, { target: { value: "  " } });
-    expect(start.disabled || start.getAttribute("aria-disabled") === "true").toBe(true);
-    fireEvent.click(start);
-    expect(r.create).not.toHaveBeenCalled();
+    expect(start).toBeTruthy();
     fireEvent.change(branch, { target: { value: " develop " } });
-    expect(start.disabled || start.getAttribute("aria-disabled") === "true").toBe(false);
-    fireEvent.click(start);
+    await clickStart();
     await waitFor(() => expect(r.create).toHaveBeenCalledWith(expect.objectContaining({
       repo: "https://github.com/acme/legacy", base: "develop",
     })));
@@ -101,7 +104,7 @@ describe("new run", () => {
     expect(screen.queryByRole("radio", { name: "Human" })).toBeNull();
     expect((screen.getByRole("radio", { name: "AI" }) as HTMLInputElement).checked).toBe(true);
     fireEvent.change(screen.getByLabelText(/prompt/i), { target: { value: "Fix it" } });
-    fireEvent.click(screen.getByRole("button", { name: "Start run" }));
+    await clickStart();
     await waitFor(() => expect(r.create).toHaveBeenCalledWith(expect.objectContaining({ agent: "codex", orchestrator: "ai" })));
     fireEvent.click(screen.getByRole("combobox", { name: "Agent" }));
     fireEvent.click(await screen.findByRole("option", { name: "claude" }));
@@ -134,7 +137,7 @@ describe("new run", () => {
     await screen.findByRole("combobox", { name: /repo/i });
     await waitFor(() => expect((screen.getByLabelText(/base branch/i) as HTMLInputElement).value).toBe("main"));
     fireEvent.change(screen.getByLabelText(/prompt/i), { target: { value: "Fix the login redirect" } });
-    fireEvent.click(screen.getByRole("button", { name: "Start run" }));
+    await clickStart();
     await waitFor(() =>
       expect(r.create).toHaveBeenCalledWith({
         repo: "https://github.com/iha2/superlite", base: "main", agent: "claude", orchestrator: "human", prompt: "Fix the login redirect",
@@ -149,7 +152,7 @@ describe("new run", () => {
     await waitFor(() => expect(w.repos).toHaveBeenCalled());
     await screen.findByLabelText(/prompt/i);
     fireEvent.change(screen.getByLabelText(/prompt/i), { target: { value: "x" } });
-    fireEvent.click(screen.getByRole("button", { name: "Start run" }));
+    await clickStart();
     expect(await screen.findByText("repo has no access")).toBeTruthy();
     expect(push).not.toHaveBeenCalled();
   });
@@ -175,7 +178,7 @@ describe("new run", () => {
     fireEvent.click(screen.getByRole("option", { name: "https://gitlab.example.com/acme/app" }));
     await waitFor(() => expect((screen.getByLabelText(/base branch/i) as HTMLInputElement).value).toBe("dev"));
     fireEvent.change(screen.getByLabelText(/prompt/i), { target: { value: "Go" } });
-    fireEvent.click(screen.getByRole("button", { name: "Start run" }));
+    await clickStart();
     await waitFor(() => expect(r.create).toHaveBeenCalledWith(expect.objectContaining({
       repo: "https://gitlab.example.com/acme/app", base: "dev",
     })));
@@ -214,7 +217,7 @@ describe("plan realignment F-PLN-2", () => {
     fireEvent.change(screen.getByLabelText(/paste a git url/i), { target: { value: " https://example.com/x/unlisted.git " } });
     fireEvent.change(screen.getByLabelText(/base branch/i), { target: { value: "dev" } });
     fireEvent.change(screen.getByLabelText(/prompt/i), { target: { value: "Go" } });
-    fireEvent.click(screen.getByRole("button", { name: "Start run" }));
+    await clickStart();
     await waitFor(() => expect(r.create).toHaveBeenCalledWith(expect.objectContaining({
       repo: "https://example.com/x/unlisted.git", base: "dev",
     })));

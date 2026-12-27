@@ -21,6 +21,18 @@ const VARIANT: Record<Status, "neutral" | "info" | "success" | "warning" | "erro
   cancelled: "neutral",
 };
 
+/** The words shown for a run. A server without `phase` gets the status as it is. */
+export function runLabel(run: { status: Status; phase?: string | null; needs_you?: number }): string {
+  if (run.status === "running" && (run.phase === "building" || run.phase === "complete")) return run.phase;
+  if (run.status === "done" && run.needs_you) return `done, needs you (${run.needs_you})`;
+  return run.status;
+}
+
+/** Hover text that says what "complete" means. */
+export function runHint(run: { status: Status; phase?: string | null }): string | undefined {
+  return run.status === "running" && run.phase === "complete" ? "PR open, adversary working" : undefined;
+}
+
 export function relTime(iso: string, now = Date.now()): string {
   const s = Math.max(0, Math.round((now - Date.parse(iso)) / 1000));
   if (Number.isNaN(s)) return "";
@@ -33,6 +45,7 @@ export function relTime(iso: string, now = Date.now()): string {
 /** `hrefFor` overrides the link of each run (the operator drill-down opens runs under /operator/<ws>/runs). */
 export function RunsTable({ runs, hrefFor }: { runs: RunSummary[]; hrefFor?: (r: RunSummary) => string }) {
   const narrow = useMediaQuery("(max-width: 639px)");
+  const needsYou = runs.some((r) => r.status === "done" && r.needs_you);
   const columns = [
     {
       key: "name",
@@ -75,10 +88,10 @@ export function RunsTable({ runs, hrefFor }: { runs: RunSummary[]; hrefFor?: (r:
     {
       key: "status",
       header: <div className={styles.center}>Status</div>,
-      width: pixel(narrow ? 112 : 120),
+      width: pixel(needsYou ? 176 : narrow ? 112 : 120),
       renderCell: (r: RunSummary) => (
-        <div className={styles.center}>
-          <Badge label={r.status} variant={VARIANT[r.status]} className={`${styles.square} ${styles.nowrap}`} />
+        <div className={styles.center} title={runHint(r)}>
+          <Badge label={runLabel(r)} variant={VARIANT[r.status]} className={`${styles.square} ${styles.nowrap}`} />
         </div>
       ),
     },

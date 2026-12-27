@@ -1,6 +1,8 @@
 """Product routes over fake domain modules that return exactly the plan's examples."""
+import json
 import sys
 from types import SimpleNamespace
+from urllib.parse import quote
 
 import pytest
 from fastapi import APIRouter, Depends, FastAPI, Request
@@ -46,7 +48,7 @@ def _fakes(monkeypatch):
     key = {"provider": "openai", "tail": "x9Qz", "set_at": "2026-12-11T09:00:00Z", "source": "workspace"}
     mods = {
         "repos": SimpleNamespace(list_repos=lambda s, ws: [repo], remove_repo=remove_repo,
-                                 add_repo=add_repo, recheck=recheck),
+                                 add_repo=add_repo, recheck=recheck, set_start_branch=rec("start_branch")),
         "keys": SimpleNamespace(list_model_keys=lambda s, v, ws: [key], set_model_key=rec("keys.set", key),
                                 remove_model_key=rec("keys.rm")),
         "webhooks": SimpleNamespace(
@@ -170,6 +172,25 @@ def test_admin_flow_and_shapes(env):
     s = c.get("/web/api/stats?range=7d").json()
     assert s["runs"] == 1 and s["done"] == 1 and s["by_agent"][0]["agent"] == "claude"
     assert c.get("/web/api/stats?range=1y").status_code == 400
+
+
+@pytest.mark.parametrize("name", ["https://github.com/acme/app", "acme/app"])
+def test_start_branch_takes_what_the_web_page_sends(env, name):
+    c = session(env, "ada")  # web/lib/apiWorkspace.ts sends encodeURIComponent(repo.url)
+    r = c.put(f"/web/api/repos/{quote(name, safe='')}/start-branch", json={"branch": "develop"}, headers=ORIGIN)
+    assert r.status_code == 200, r.text
+    assert CALLS[-1][0] == "start_branch" and CALLS[-1][1][2:] == ("https://github.com/acme/app", "develop")
+
+
+@pytest.mark.parametrize("sent,stored", [(["complete"], ["run.complete"]), ([], []), (None, []),
+                                         (["bogus"], None), ("done", None)])
+def test_webhook_events_are_never_widened(env, sent, stored):
+    c, store = session(env, "ada"), env[2]
+    body = {"url": "https://x.example/h", "secret": "s", **({} if sent is None else {"events": sent})}
+    r = c.post("/web/api/webhooks", json=body, headers=ORIGIN)
+    assert r.status_code == (400 if stored is None else 200)
+    rows = store.query("SELECT events FROM webhooks")
+    assert [json.loads(x["events"]) for x in rows] == ([] if stored is None else [stored])
 
 
 def test_new_run_needs_email():
