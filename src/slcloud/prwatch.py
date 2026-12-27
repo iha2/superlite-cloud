@@ -21,6 +21,9 @@ _MARK = "<!-- adversary"
 _REVIEWERS = re.compile("copilot|coderabbit|codex|gemini-code-assist|^cursor|greptile|^claude", re.I)
 _TRIGGERS = {"@coderabbitai review", "@codex review", "/gemini review", "bugbot run", "@greptileai review",
              "@claude review"}
+# The row and its run as the sweep read them (_as_read): a newer build's writes are not written over.
+_AS_READ = ("task=? AND number IS ? AND head IS ? AND state='open' "
+            "AND EXISTS (SELECT 1 FROM tasks WHERE id=? AND status='done' AND COALESCE(reopens,0)=?)")
 
 
 def sweep(engine: Engine, vault: Vault, http: Callable, now: float, *, limit: int = 20) -> int:
@@ -28,7 +31,7 @@ def sweep(engine: Engine, vault: Vault, http: Callable, now: float, *, limit: in
     store = engine.store
     due = datetime.fromtimestamp(now - EVERY_S, timezone.utc).isoformat()
     rows = store.query(
-        "SELECT p.* FROM pull_requests p JOIN tasks t ON t.id=p.task "
+        "SELECT p.*, COALESCE(t.reopens,0) AS reopens FROM pull_requests p JOIN tasks t ON t.id=p.task "
         "WHERE p.state='open' AND t.status='done' AND (p.checked IS NULL OR p.checked<?) "
         "AND NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.id=t.workspace "
         "AND (w.deleted_at IS NOT NULL OR w.purging IS NOT NULL)) ORDER BY p.checked LIMIT ?", (due, limit))
@@ -46,15 +49,19 @@ def sweep(engine: Engine, vault: Vault, http: Callable, now: float, *, limit: in
     return taken
 
 
-def _stop(engine: Engine, task_id: str, state: str, text: str) -> None:
-    if engine.store.exec("UPDATE pull_requests SET state=? WHERE task=? AND state='open'", (state, task_id)):
-        engine.add_live_event(task_id, "notice", {"text": text})
+def _as_read(row: dict) -> tuple:
+    return row["task"], row["number"], row["head"], row["task"], row["reopens"]
 
 
-def _blind(engine: Engine, task_id: str, why: str, fix: str) -> None:
+def _stop(engine: Engine, row: dict, state: str, text: str) -> None:
+    if engine.store.exec(f"UPDATE pull_requests SET state=? WHERE {_AS_READ}", (state, *_as_read(row))):
+        engine.add_live_event(row["task"], "notice", {"text": text})
+
+
+def _blind(engine: Engine, row: dict, why: str, fix: str) -> None:
     """Say once per outage that the watch cannot read the pull request."""
-    if engine.store.exec("UPDATE pull_requests SET blind=1 WHERE task=? AND blind=0", (task_id,)):
-        engine.add_live_event(task_id, "notice", {"text": (
+    if engine.store.exec(f"UPDATE pull_requests SET blind=1 WHERE blind=0 AND {_AS_READ}", _as_read(row)):
+        engine.add_live_event(row["task"], "notice", {"text": (
             f"Cannot read the pull request ({why}), so new comments no longer wake this run. {fix}")})
 
 
@@ -87,7 +94,7 @@ def _line(text: str) -> str:
 def _check(engine: Engine, vault: Vault, http: Callable, now: float, row: dict) -> None:
     task_id, opened = row["task"], _epoch(row["opened"])
     if opened and now - opened >= DAYS * 86400:
-        _stop(engine, task_id, "stopped", f"No longer watching the pull request after {DAYS} days. "
+        _stop(engine, row, "stopped", f"No longer watching the pull request after {DAYS} days. "
                                           "Nudge this run to act on new comments.")
         return
     found = engine.store.query(
@@ -97,19 +104,19 @@ def _check(engine: Engine, vault: Vault, http: Callable, now: float, row: dict) 
     repo, member = found[0]["repo"], found[0]["member"]
     cred = GitCreds(engine.store, vault, None).for_run(member, hostapi.host_for_repo(repo))
     if cred is None:  # connected again later: looked at then
-        _blind(engine, task_id, "no git host credential", "Connect one in Settings \u2192 Git hosts.")
+        _blind(engine, row, "no git host credential", "Connect one in Settings \u2192 Git hosts.")
         return
     since = (row["synced_at"] or opened) - SLACK_S
     try:
         pr = pullrequest.read_pr(cred, repo, row["number"], since, http)
     except pullrequest.PRError as e:  # an unreachable host or a 5xx passes by itself, as a rate limit does
         if e.status in (401, 403, 404) and "rate limit" not in e.detail.lower():
-            _blind(engine, task_id, f"HTTP {e.status}",
+            _blind(engine, row, f"HTTP {e.status}",
                    "Save a token with access to the repo in Settings \u2192 Git hosts.")
         raise
     engine.store.exec("UPDATE pull_requests SET blind=0 WHERE task=? AND blind=1", (task_id,))
     if pr["state"] != "open":
-        _stop(engine, task_id, pr["state"], f"The pull request was {pr['state']}. No longer watching it.")
+        _stop(engine, row, pr["state"], f"The pull request was {pr['state']}. No longer watching it.")
         return
     listed = _listed(row["checklist"])
     fresh = [c for c in pr["comments"] if c["at"] > since and c["url"] not in listed and _wakes(c)]
@@ -118,16 +125,20 @@ def _check(engine: Engine, vault: Vault, http: Callable, now: float, row: dict) 
     if not fresh and not bad:
         return
     if row["wakes"] >= MAX_WAKES:
-        _stop(engine, task_id, "stopped", f"Adversary was woken {MAX_WAKES} times on this pull request. "
+        _stop(engine, row, "stopped", f"Adversary was woken {MAX_WAKES} times on this pull request. "
                                           "No longer watching it. Nudge this run if more is needed.")
         return
     # a name is the host's free text and goes into the agent's instruction: one short line
     why = (f"comment by {_line(fresh[0]['author'])}" if fresh else f"check failed: {_line(bad[0])}")
+    seen += [f"{pr['head']}:{name}" for name in bad]
+
+    def count(db) -> None:
+        if not db.execute(f"UPDATE pull_requests SET wakes=wakes+1, seen_checks=? WHERE {_AS_READ}",
+                          (json.dumps(seen), *_as_read(row))).rowcount:
+            raise BadTransition("the run or its pull request moved on")
+
     try:
         engine.reopen(task_id, "server", mask(f"New on the pull request: {why}. Make one more pass.", [cred.token]),
-                      phase="complete")
+                      phase="complete", before=count)
     except (Conflict, BadTransition, NotFound):
-        return  # the name is in use, or the owner got there first: the next sweep looks again
-    seen += [f"{pr['head']}:{name}" for name in bad]
-    engine.store.exec("UPDATE pull_requests SET wakes=wakes+1, seen_checks=? WHERE task=?",
-                      (json.dumps(seen), task_id))
+        return  # the name is in use, or the run moved on: the next sweep looks again

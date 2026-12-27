@@ -3,6 +3,7 @@ import json
 import os
 import shutil
 import subprocess
+from types import SimpleNamespace
 import textwrap
 import threading
 import time
@@ -775,3 +776,100 @@ def test_only_a_newer_red_run_matters_at_an_accepted_head(run, red):
     r2 = again(run, t.id)
     assert r2.status == "done", r2.error
     assert len(calls(run)) == 2 and "nothing new since the pull request" in notices(run, t.id)
+
+
+def test_changed_reads_every_name_as_it_is(tmp_path):
+    box = str(tmp_path)
+
+    def git(*args, inp=None):
+        return subprocess.run(["git", "-C", box, "-c", "user.name=a", "-c", "user.email=a@x", *args], input=inp,
+                              capture_output=True, check=True).stdout.strip()
+
+    git("init", "-q")
+    base = git("commit-tree", git("mktree", inp=b""), "-m", "base")
+    blob = git("hash-object", "-w", "--stdin", inp=b"x = 1\n")
+    names = [b"\napp.py", b" lead.py", b"a\r\nb.py", b"caf\xe9.py", b"notes.md ", b"tail.py\n"]
+    tree = git("mktree", "-z", inp=b"".join(b"100644 blob " + blob + b"\t" + n + b"\0" for n in names))
+    got = worker._changed(box, base.decode(), git("commit-tree", tree, "-p", base, "-m", "work").decode())
+    assert sorted(os.fsencode(n) for n in got) == names
+    head = git("-c", f"user.email={worker._GIT_ENV['GIT_COMMITTER_EMAIL']}", "commit-tree", tree, "-p", base,
+               "-m", "pass").decode()
+    cache = SimpleNamespace(path=box, tip=lambda branch: "")
+    assert sorted(os.fsencode(n) for n in worker._pass_code(cache, "main", base.decode(), head)) == names
+    assert proof.code(got) == got  # "notes.md " is no document
+    proof.missing(box, got, 0.0)  # and no name breaks the look at the files
+
+
+@pytest.mark.parametrize("state", ["merged", "closed"])
+def test_a_nudge_takes_in_the_kept_branch_of_a_pr_that_is_over(run, state):
+    t, r = go(run)
+    branch = r.result["branch"]
+    others_push(run, branch)
+    run.store.exec("UPDATE pull_requests SET state=? WHERE task=?", (state, t.id))
+    run.http.pr, run.http.number = None, 8
+    run.eng.reopen(t.id, run.chris, "more")
+    r2 = again(run, t.id)
+    assert r2.status == "done", r2.error
+    assert "theirs.py" in calls(run)[1]["files"] and branches(run) == [branch]
+    assert "theirs" in subjects(run, branch) and len(run.http.posts()) == 2
+    assert row(run, t.id, "pull_requests", "task")["number"] == 8
+
+
+@pytest.mark.parametrize("during,recorded", [(False, True), (True, True), (True, False)])
+def test_a_pushed_branch_without_a_pr_stays_the_runs(run, during, recorded):
+    plan(run, ["code", "proof"], (["push theirs.py"] if during else []) + ["code", "proof"], ["proof"])
+    run.http.refuse = 403
+    t, r = go(run)
+    assert r.status == "failed" and r.result["pushed"], r.result
+    branch = r.result["branch"]
+    if not recorded:  # as when the agent pushed the branch itself
+        os.remove(files.pushed_path(run.deps.settings.data_dir, t.id))
+    run.http.refuse = None
+    if not during:
+        others_push(run, branch)
+    run.eng.reopen(t.id, run.chris, "more")
+    r2 = again(run, t.id)
+    if during:
+        assert r2.status == "failed" and f"{branch} moved" in r2.error, r2.error
+        run.eng.reopen(t.id, run.chris, "again")
+        r2 = again(run, t.id)
+    assert r2.status == "done", r2.error
+    assert branches(run) == [branch] and "theirs" in subjects(run, branch)
+    assert "theirs.py" in calls(run)[-1]["files"]
+
+
+def test_a_branch_the_run_never_pushed_is_not_taken_in(run):
+    hook = run.tmp / "origin.git" / "hooks" / "pre-receive"
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    t, r = go(run)
+    assert r.status == "failed" and r.result["pushed"] is False, r.result
+    branch = r.result["branch"]
+    hook.unlink()
+    subprocess.run(["git", "-C", str(run.origin), "branch", branch, "main"], check=True)
+    theirs = others_push(run, branch)
+    run.eng.reopen(t.id, run.chris, "more")
+    r2 = again(run, t.id)
+    assert r2.status == "done", r2.error
+    assert "theirs.py" not in calls(run)[1]["files"] and r2.result["branch"] == f"{branch}-2"
+    assert subprocess.run(["git", "-C", str(run.origin), "rev-parse", branch], capture_output=True, text=True,
+                          check=True).stdout.strip() == theirs
+
+
+def test_what_others_pushed_stays_accepted_so_a_rewrite_drops_it(run):
+    plan(run, ["code", "proof"], [])
+    t, r = go(run)
+    branch = r.result["branch"]
+    theirs = others_push(run, branch)
+    run.eng.reopen(t.id, run.chris, "thanks")
+    r2 = again(run, t.id)
+    assert r2.status == "done", r2.error
+    cache = repocache.cache_for(run.deps.settings.data_dir, "w1", t.repo)
+    assert row(run, t.id, "pull_requests", "task")["head"] == theirs == r2.result["sha"]
+    assert files._ref_sha(cache, files.final_ref(t.id)) == theirs
+    newer = others_push(run, branch, name="newer.py", rewrite=r.result["sha"])
+    run.eng.reopen(t.id, run.chris, "thanks again")
+    r3 = again(run, t.id)
+    assert r3.status == "done", r3.error
+    assert "newer.py" in calls(run)[2]["files"] and "theirs.py" not in calls(run)[2]["files"]
+    assert r3.result["sha"] == newer == row(run, t.id, "pull_requests", "task")["head"]

@@ -249,11 +249,25 @@ def _record_push(deps, cache, task_id: str, ref: str, branch: str) -> None:
     _replace_file(_pushed_path(deps, task_id), "".join(f"{x}\n" for x in [*(x for x in lines if x != line), line]))
 
 
-def _drop_pushed(deps, task_id: str) -> None:
+def _own_path(deps, task_id: str) -> str:
+    return os.path.join(deps.settings.data_dir, "gitstate", task_id, "own")
+
+
+def _own_branches(deps, task_id: str) -> list[str]:
+    """The branches a build of the run found to be its own."""
     try:
-        os.remove(_pushed_path(deps, task_id))
-    except OSError:
-        pass
+        with open(_own_path(deps, task_id)) as f:
+            return f.read().splitlines()
+    except FileNotFoundError:
+        return []
+
+
+def _drop_pushed(deps, task_id: str) -> None:
+    for path in (_pushed_path(deps, task_id), _own_path(deps, task_id)):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
 
 
 def _push_over_own(deps, cache, task_id: str, ref: str, branch: str) -> bool:
@@ -2281,10 +2295,10 @@ def _elsewhere(cache, sb, run_dir: str, head: str, base: str) -> list[str]:
 
 
 def _nothing_to_hand_off(task, deps: Deps, box: dict, run_dir: str, head: str, base: str, final: str,
-                         branch: str, review: Callable[[dict], Any] | None = None):
+                         branch: str, cache, review: Callable[[dict], Any] | None = None):
     """The run as done when it changed nothing, or nothing since its pull request; else None. Failed
     when it holds nothing and its pull request is open: the work of that one is gone.
-    `review` runs the adversary pass, for a pull request that never had one."""
+    `review` runs the adversary pass, for a pull request whose head never had one."""
     if head == base or _is_ancestor(run_dir, head, base):
         rows = deps.engine.store.query("SELECT url, state, draft FROM pull_requests WHERE task=?", (task.id,))
         if rows and rows[0]["state"] == "open":
@@ -2304,6 +2318,17 @@ def _nothing_to_hand_off(task, deps: Deps, box: dict, run_dir: str, head: str, b
             return None
         result = {**(task.result if isinstance(task.result, dict) else {}), "pr_url": rows[0]["url"]}
         note = "nothing new since the pull request"
+        if head != rows[0]["head"]:
+            # What others pushed is accepted from here on, so that a rewrite that drops it is not undone
+            # by a merge; the pass it is owed stays owed until one succeeds.
+            result |= {"branch": branch, "sha": head, "pushed": True, "bundle": None,
+                       "fetch": f"git fetch origin {branch}"}
+            with _writing(deps, task, box) as ours:
+                if ours:
+                    deps.engine.store._db.execute(
+                        "UPDATE pull_requests SET head=?, synced_at=NULL WHERE task=?", (head, task.id))
+            rows[0]["synced_at"] = None
+            _keep_final(task, deps, cache, gitops.HandBack(branch, head, True, None, result["fetch"]), box)
     deps.engine.add_live_event(task.id, "notice", {"text": note})
     deps.engine.add_live_event(task.id, "result", {"text": final})
     if review is not None and "pr_url" in result and rows[0]["synced_at"] is None:
@@ -2313,8 +2338,12 @@ def _nothing_to_hand_off(task, deps: Deps, box: dict, run_dir: str, head: str, b
 
 
 def _changed(run_dir: str, base: str, head: str) -> list[str]:
-    out = _run_git(run_dir, "diff-tree", "-r", "--name-only", "--no-renames", "--no-ext-diff", "-z", base, head)
-    return [n for n in out.split("\0") if n]
+    # bytes, not _run_git: a name may start or end with blanks and need not be UTF-8
+    p = repocache.in_checkout(run_dir, "diff-tree", "-r", "--name-only", "--no-renames", "--no-ext-diff", "-z",
+                              base, head)
+    if p.returncode != 0:
+        raise RuntimeError(f"git diff-tree failed: {p.stderr.decode(errors='replace').strip()[:300]}")
+    return [os.fsdecode(n) for n in p.stdout.split(b"\0") if n]
 
 
 def _gaps(task, deps: Deps, run_dir: str, base: str, head: str, taken: str | None = None) -> list[str]:
@@ -2406,27 +2435,44 @@ _ON_BRANCH = ('if git merge-base --is-ancestor "refs/heads/$1" HEAD; then git up
 
 
 def _take_pr_in(task, deps: Deps, box: dict, run_dir: str, cache, sb, who: dict, branch: str) -> str:
-    """Before a build of a run with an open pull request: take in what others pushed to it. The sentence that
-    leaves a merge to the agent, else "". Never fails the run."""
-    rows = deps.engine.store.query("SELECT head FROM pull_requests WHERE task=? AND state NOT IN ('merged', 'closed')",
-                                   (task.id,))
-    if not rows:
+    """Before a build: take in what others pushed to `branch` if it is the run's own, whatever became of its
+    pull request: the run pushed it, or its result or pull request names it. box["own"] then says so, and it
+    stays so. The sentence that leaves a merge to the agent, else "". Never fails the run."""
+    rows = deps.engine.store.query("SELECT head FROM pull_requests WHERE task=?", (task.id,))
+    last = task.result if isinstance(task.result, dict) else {}
+    marks = _own_branches(deps, task.id)
+    named = (branch in marks or bool(last.get("pushed")) and last.get("branch") == branch
+             or bool(rows) and last.get("branch") in (None, branch))
+    recorded = _pushed(deps, task.id, branch)  # about to be pushed: its own once origin holds one
+    if not (named or recorded):
         return ""
-    accepted = rows[0]["head"] or ""
+    accepted = (rows[0]["head"] if rows else "") or ""
+    what = "pull request branch" if rows else "run's branch"
+
+    def keep() -> None:
+        box["own"] = branch
+        if branch not in marks:  # a refused push leaves a result that no longer says so
+            _replace_file(_own_path(deps, task.id), "".join(f"{b}\n" for b in [*marks, branch]))
 
     def say(text: str) -> None:
         deps.engine.add_live_event(task.id, "notice", {"text": text})
 
+    if named:
+        keep()
     try:
         with cache.lock():
             _require(deps, task, box)
             cache.fetch()
             tip = cache.tip(branch)
     except RuntimeError:
-        say("could not read the pull request branch")
+        say(f"could not read the {what}")
         return ""
     if not tip:
         return ""
+    if not named:
+        if not any(_is_ancestor(cache.path, sha, tip) for sha in recorded):
+            return ""  # someone else's branch of that name: the hand back renames
+        keep()
     try:
         sb.sh(["sh", "-c", _PR_CATCH_UP, "sh", cache.path, branch, accepted,
                "Merge what others pushed to the pull request"], who)
@@ -2434,10 +2480,10 @@ def _take_pr_in(task, deps: Deps, box: dict, run_dir: str, cache, sb, who: dict,
         if deps.closed.is_set():
             raise
         if _run_git(run_dir, "rev-parse", "--verify", "-q", f"refs/remotes/pr/{branch}", check=False) != tip:
-            say("could not read the pull request branch")
+            say(f"could not read the {what}")
             return ""
-        say("others pushed to the pull request branch and it could not be merged; the agent is asked to")
-        return (f"\n\nOthers pushed to this run's pull request branch: before anything else, merge "
+        say(f"others pushed to the {what} and it could not be merged; the agent is asked to")
+        return (f"\n\nOthers pushed to this run's {what}: before anything else, merge "
                 f"refs/remotes/pr/{branch} into {branch} and resolve the conflicts.")
     try:
         if (accepted and _run_git(run_dir, "rev-parse", "HEAD") == tip
@@ -2489,10 +2535,19 @@ def _pass_code(cache, base: str, start: str, tip: str) -> list[str]:
     """The files changed after `start` by commits made in this server's sandboxes: what others pushed, and what
     the base branch brought in, is not the pass's own."""
     upstream = cache.tip(base)
-    out = files._git(cache, ["log", "-c", "--name-only", "--no-renames", "--format=", "-z", "--fixed-strings",
-                             f"--committer=<{_GIT_ENV['GIT_COMMITTER_EMAIL']}>", tip, f"^{start}",
-                             *([f"^{upstream}"] if upstream else []), "--"]).stdout
-    return sorted({n for n in (part.strip("\n") for part in out.split("\0")) if n})
+    # bytes, as in _changed
+    p = repocache.run(["git", "-C", cache.path, "log", "-c", "--name-only", "--no-renames", "--format=", "-z",
+                       "--fixed-strings", f"--committer=<{_GIT_ENV['GIT_COMMITTER_EMAIL']}>", tip, f"^{start}",
+                       *([f"^{upstream}"] if upstream else []), "--"], capture_output=True, timeout=120)
+    if p.returncode != 0:
+        raise RuntimeError(f"git log failed: {p.stderr.decode(errors='replace').strip()[:300]}")
+    return sorted({os.fsdecode(n) for n in p.stdout.split(b"\0") if n})
+
+
+def _has_code(task, cache, sha: str) -> bool:
+    """False only when the run's changes up to `sha` are known to hold no code."""
+    base = files.artifact_merge_base(cache, task.id, task.base, sha)
+    return not base or bool(proof.code(_changed(cache.path, base, sha)))
 
 
 def _adversary(task, deps: Deps, box: dict, run_dir: str, cache, sb, cred, tokdir: str, result: dict,
@@ -2575,6 +2630,8 @@ def _adversary(task, deps: Deps, box: dict, run_dir: str, cache, sb, cred, tokdi
             untested = proof.missing(run_dir, _pass_code(cache, task.base, pr["head"], tip), 0.0,
                                      reviews=False) if pushed and tip else []
             red = proof.red_since(run_dir, tested, started)  # also when the pass changed no code
+            if red and tip and not _has_code(task, cache, tip):  # but the pull request has some, as `_gaps` asks
+                red = ""
             if turns.error:
                 reason = turns.error
             elif not pushed:
@@ -2868,7 +2925,7 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
                 if stray:
                     eng.add_live_event(task.id, "notice",
                                        {"text": mask(f"not part of {branch}: {'; '.join(stray)}", secrets)})
-                ended = _nothing_to_hand_off(task, deps, box, run_dir, head, base, final, branch,
+                ended = _nothing_to_hand_off(task, deps, box, run_dir, head, base, final, branch, cache,
                                              review if review_on else None)
                 if ended is not None:
                     return ended
@@ -2905,7 +2962,7 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
             return _gone(task, deps)
         pr = eng.store.query("SELECT url, state FROM pull_requests WHERE task=?", (task.id,))
         # the branch of its pull request stays its own, also after a refused push
-        own = {task.name} if pushed_gate or pr else set()
+        own = {task.name} if pushed_gate or pr or box.get("own") == _PREFIX + names.slug(task.name) else set()
         push_env = None
         if cred is not None:
             from slcloud import sandboxgit

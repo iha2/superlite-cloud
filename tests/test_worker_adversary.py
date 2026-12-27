@@ -513,3 +513,30 @@ def test_a_rewritten_pr_branch_never_costs_unaccepted_work(run, committed):
     assert tip(run, branch) == theirs  # never forced
     with open(os.path.join(box, "own.md")) as f:
         assert f.read() == "mine\n"
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_what_others_pushed_gets_its_pass_before_done(run, fails):
+    plan(run, ["code", "proof"], [])
+    review(run, ["list"], *([["die"], ["die"]] if fails else []), ["list"])
+    t, r = go(run)
+    assert r.status == "done", r.error
+    theirs = others_push(run, r.result["branch"])
+    run.eng.reopen(t.id, run.chris, "thanks")
+    r2 = again(run, t.id)
+    if fails:  # the pass is still owed
+        assert r2.status == "failed", r2.result
+        run.eng.reopen(t.id, run.chris, "again")
+        r2 = again(run, t.id)
+    assert r2.status == "done", r2.error
+    assert len(passes(run)) == (4 if fails else 2)
+    pr = row(run, t.id, "pull_requests", "task")
+    assert pr["head"] == theirs == r2.result["sha"] and pr["synced_at"] is not None
+
+
+def test_a_red_suite_on_a_pr_without_code_does_not_block_it(run):
+    plan(run, ["docs"])
+    review(run, ["red", "list"])
+    t, r = go(run)
+    assert r.status == "done", r.error
+    assert len(passes(run)) == 1

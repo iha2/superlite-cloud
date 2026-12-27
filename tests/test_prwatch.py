@@ -313,3 +313,51 @@ def test_author_name_is_one_short_line_in_the_instruction(env):
     env.sweep()
     answer = env.task(tid).answer
     assert "\n" not in answer and len(answer) < 200
+
+
+def while_reading(monkeypatch, act):
+    """`act` happens while the sweep waits on the host."""
+    read = pullrequest.read_pr
+
+    def read_pr(*a):
+        pr = read(*a)
+        act()
+        return pr
+
+    monkeypatch.setattr(pullrequest, "read_pr", read_pr)
+
+
+@pytest.mark.parametrize("ends", ["failed", "done", "queued"])
+def test_a_stale_wake_writes_nothing_over_a_newer_build(env, monkeypatch, ends):
+    tid = env.run()
+    env.host.checks = ["tests"]
+
+    def nudged():
+        env.engine.reopen(tid, env.ada, "do more")
+        env.store.exec("UPDATE tasks SET status=?, phase=NULL, error='boom' WHERE id=?", (ends, tid))
+
+    while_reading(monkeypatch, nudged)
+    env.sweep()
+    task = env.task(tid)
+    assert (task.status, task.phase, task.error) == (ends, None, "boom")
+    assert (env.row(tid)["wakes"], env.row(tid)["seen_checks"]) == (0, None)
+
+
+@pytest.mark.parametrize("column, value", [("head", "def"), ("number", 8)])
+@pytest.mark.parametrize("news", ["wake", "stop", "blind"])
+def test_a_newer_pr_row_is_not_written_over(env, monkeypatch, news, column, value):
+    tid = env.run()
+    env.host.comments = [note("1")]
+    if news == "stop":
+        env.host.state = "merged"
+
+    def replaced():
+        env.store.exec(f"UPDATE pull_requests SET {column}=? WHERE task=?", (value, tid))
+        if news == "blind":
+            raise pullrequest.PRError(404)
+
+    while_reading(monkeypatch, replaced)
+    env.sweep()
+    row = env.row(tid)
+    assert env.task(tid).status == "done" and env.notices(tid) == []
+    assert (row["state"], row["blind"], row["wakes"], row["seen_checks"]) == ("open", 0, 0, None)

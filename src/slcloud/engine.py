@@ -419,7 +419,7 @@ class Engine:
                                    (json.dumps(result), _now(), task_id)).rowcount)
 
     def reopen(self, task_id: str, member: str, text: str, *, phase: str | None = None,
-               auto: bool = False) -> Task:
+               auto: bool = False, before=None) -> Task:
         """Put a done or failed run back in the queue with `text` as its next instruction, after any
         answer or instruction that no agent has received yet.
 
@@ -427,7 +427,9 @@ class Engine:
         runs are final.
 
         `auto` is the server's own retry: it is counted and keeps proof_since. phase="complete" is a
-        wake of a finished build and keeps both. Any other reopen starts them afresh."""
+        wake of a finished build and keeps both. Any other reopen starts them afresh.
+
+        `before(db)` runs inside the write transaction; it raises to have nothing written."""
         if auto:
             marks = ", auto_reopens=auto_reopens+1"
         else:
@@ -445,6 +447,8 @@ class Engine:
                     raise BadTransition(f"reopen needs done or failed, task is {cur.status}")
                 if cur.name in self._live_names_of(cur.ws, cur.repo, skip=task_id):
                     raise Conflict("name in use")
+                if before is not None:
+                    before(db)
                 now = _now()
                 owed = ""
                 if db.execute("SELECT undelivered FROM tasks WHERE id=?", (task_id,)).fetchone()["undelivered"]:
