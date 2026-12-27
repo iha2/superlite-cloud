@@ -141,6 +141,9 @@ class ClaudeDriver(Driver):
 
     def end_input(self) -> bool:
         with self._lock:
+            if self._owed and not (self._in_turn or self._held or self._writing) and self._quiet_since is not None \
+                    and self._clock() - self._quiet_since >= self.report_grace:
+                self._owed.clear()  # no turn came for it, also while other work such as a server runs on
             if self.stopped or not self._input_over():
                 return False
             self.stopped = True
@@ -149,7 +152,7 @@ class ClaudeDriver(Driver):
     @property
     def withheld(self) -> bool:
         with self._lock:
-            return self._withheld and not (self._in_turn or self._held or self._background)
+            return self._withheld and not (self._in_turn or self._held or self._owed)
 
     def start(self, prompt: str) -> None:
         with self._lock:

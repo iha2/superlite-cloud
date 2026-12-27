@@ -2125,9 +2125,9 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
             watching.set()
             dog.stop()
         sb.clear()  # the turn's container is gone; the preview is stopped
-        if (end is None and driver.withheld and not dog.why and not killing.is_set()
-                and r is not None and r.code == 0 and not r.timed_out):
-            end = "done"  # it exited well, and the turn its last result was held back for never came
+        if (end is None and driver.withheld and r is not None and not r.timed_out
+                and (dog.why or (r.code == 0 and not killing.is_set()))):
+            end = "done"  # the turn its last result was held back for never came; a bad exit still fails
         if cancel.is_set() or _cancelled(task, deps):
             return _gone(task, deps)
         if dog.why and end is None:  # a hang after the result only cost the teardown: the result stands

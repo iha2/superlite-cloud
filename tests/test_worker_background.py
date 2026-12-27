@@ -192,6 +192,23 @@ def test_a_moved_call_that_ends_in_its_turn_does_not_hold_the_run(env, monkeypat
     assert "no output" not in str(r.error)
 
 
+def test_a_limit_beside_a_server_keeps_the_answer_of_a_turn_with_a_moved_call(env, monkeypatch):
+    monkeypatch.setattr(ClaudeDriver, "report_grace", 0.5)
+    env.deps.settings.run_idle_minutes = 0.05  # 3 s
+    env.deps.settings.nudge_background_seconds = 0.01
+    up = env.tmp / "up"
+    server = AUDIT.replace("task('task_started',", "task('task_started', task_id='srv',").replace("toolu_1", "toolu_9")
+    set_claude(env, f"UP = {str(up)!r}\n" + FIRST.replace("'task_id': 'a1', ", "'task_id': kw.pop('task_id', 'a1'), ")
+               + server + MOVED_CALL + "result('all good')\ntime.sleep(30)\n")
+    t = submit(env, "Fix the login redirect")
+    th, _ = add_nudges(env, t, (up, "use v2"))
+    r = worker.run_task(t, env.deps)
+    th.join()
+    assert r.status == "done", r.error
+    assert ("result", "all good") in texts(env, t.id)
+    assert ("notice", "background work was stopped: no output for 0.05 min") in texts(env, t.id)
+
+
 def test_nudge_after_the_input_is_closed_stays_queued(env):
     env.deps.settings.run_idle_minutes = 0.2  # 12 s
     closed = env.tmp / "stdin-closed"
