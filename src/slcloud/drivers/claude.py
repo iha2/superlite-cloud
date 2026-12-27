@@ -62,6 +62,13 @@ def _replayed_text(e: dict) -> str | None:
     return None
 
 
+def _reports(e: dict) -> bool:
+    """A result of a turn that claude started for ended background work. A resumed session opens with one,
+    before it reads the prompt, when its last process was killed with such work running."""
+    origin = e.get("origin") if isinstance(e.get("origin"), dict) else {}
+    return origin.get("kind") == "task-notification"
+
+
 class ClaudeDriver(Driver):
     """Nudges work like Claude Code's own mid-turn messages. A nudge is written to stdin and stays
     `queued` until claude echoes it back (`--replay-user-messages`): only then has the agent read it.
@@ -112,6 +119,7 @@ class ClaudeDriver(Driver):
         self._reporting: set[str] = set()  # what was unreported when the current turn started
         self._withheld = False  # the last result gave no event: a turn was to follow
         self._writing = False  # a nudge is being written
+        self._reported = False  # the last turn only reported background work: an unread prompt comes next
         self._read_early = False  # claude echoed a nudge between turns: its turn is about to start
         self._quiet_since: float | None = None  # the last result, or what may start a turn since
         self._req = 0
@@ -135,7 +143,8 @@ class ClaudeDriver(Driver):
     def _input_over(self) -> bool:
         if self._quiet_since is None or self._in_turn or self._background or self._held or self._writing:
             return False
-        if self._unreported or self._owed or self._read_early or any(n for _, n in self._sent):
+        if self._unreported or self._owed or self._read_early or any(n for _, n in self._sent) \
+                or (self._reported and self._sent):
             return self._clock() - self._quiet_since >= self.report_grace
         return True
 
@@ -150,9 +159,14 @@ class ClaudeDriver(Driver):
             return True
 
     @property
+    def between_turns(self) -> bool:
+        with self._lock:
+            return self._quiet_since is not None and not self._in_turn
+
+    @property
     def withheld(self) -> bool:
         with self._lock:
-            return self._withheld and not (self._in_turn or self._held or self._owed)
+            return self._withheld and not (self._in_turn or self._held)
 
     def start(self, prompt: str) -> None:
         with self._lock:
@@ -236,7 +250,7 @@ class ClaudeDriver(Driver):
             # Its own message, or a turn that ended well, shows the prompt was taken even by a claude
             # that echoes nothing; a "<synthetic>" message is claude's, not the model's.
             if (kind == "assistant" and top and msg.get("model") != "<synthetic>") \
-                    or (kind == "result" and not e.get("is_error")):
+                    or (kind == "result" and not e.get("is_error") and not _reports(e)):
                 self.accepted = True
             if kind == "assistant" and top:
                 for b in blocks:
@@ -323,6 +337,7 @@ class ClaudeDriver(Driver):
                 self._unreported -= self._reporting
                 self._in_turn, self._turn_owed, self._reporting = False, set(), set()
                 self._withheld = self._read_early = False
+                self._reported = _reports(e)
                 self._quiet_since = self._clock()
         if resumed and self.on_resume is not None:
             self.on_resume(resumed)

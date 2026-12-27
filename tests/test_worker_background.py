@@ -10,7 +10,7 @@ import pytest
 
 from slcloud import worker
 from slcloud.drivers.claude import ClaudeDriver
-from test_worker import env, submit, texts  # noqa: F401 - the fixture and helpers of the worker tests
+from test_worker import env, submit, submit_as, texts  # noqa: F401 - the fixture and helpers of the worker tests
 from test_worker_limits import set_claude
 
 FIRST = """
@@ -126,6 +126,74 @@ def test_a_nudge_resets_the_idle_limit_of_a_lingering_run(env):
     assert ("result", "all good") in texts(env, t.id)
 
 
+PLAN = "the plan\\nReply approve to start"
+QUESTION = "Which one?\\nReply to answer"
+
+
+@pytest.mark.parametrize("said, who, on", [(PLAN, "ai", "plan"), (PLAN, "human", "plan"), (QUESTION, "human", "question")])
+def test_a_plan_or_question_pauses_at_once_beside_a_server(env, said, who, on):
+    """The server never ends, so waiting for Claude to exit would leave the run `running`."""
+    env.deps.settings.run_idle_minutes = 0.25  # 15 s
+    set_claude(env, FIRST + AUDIT + f"text('{said}')\nresult('{said}')\ntime.sleep(60)\n")
+    t = submit_as(env, "Fix the login redirect", who)
+    r = worker.run_task(t, env.deps)
+    assert (r.status, r.waiting_on) == ("waiting", on), r.error
+    notices = [v for k, v in texts(env, t.id) if k == "notice"]
+    assert any("waits for you" in str(v) for v in notices)
+    assert not any("no output" in str(v) for v in notices)
+
+
+def test_a_nudge_after_a_plan_beside_a_server_does_not_replace_it(env):
+    env.deps.settings.run_idle_minutes = 0.1  # 6 s
+    up = env.tmp / "up"
+    set_claude(env, FIRST + REPLY + AUDIT + f"text('{PLAN}')\nresult('{PLAN}')\n"
+               f"open({str(up)!r}, 'w').close()\nreply()\ntime.sleep(60)\n")
+    t = submit(env, "Fix the login redirect")
+    th, added = add_nudges(env, t, (up, "make the button blue"))
+    r = worker.run_task(t, env.deps)
+    th.join()
+    assert (r.status, r.waiting_on) == ("waiting", "plan"), r.error
+    assert nudge_status(env, added[0]) == "queued"  # for the attempt after the approval
+
+
+# What claude 2.1.358 prints first when it resumes a session whose background work was killed with it: the
+# end of that work, as a turn of its own with an empty result, before it reads the prompt.
+LEFTOVER = """
+task('task_notification', status='stopped')
+say({'type': 'system', 'subtype': 'init', 'session_id': 's_1'})
+say({'type': 'result', 'session_id': 's_1', 'result': '', 'is_error': False, 'origin': {'kind': 'task-notification'}})
+"""
+
+
+def test_the_report_of_killed_work_on_resume_does_not_close_the_input(env):
+    env.deps.settings.run_idle_minutes = 0.05  # 3 s
+    up = env.tmp / "up"
+    set_claude(env, FIRST.replace("text('waiting for the audit')\n", "") + REPLY + LEFTOVER + "time.sleep(1)\n"
+               "text('building')\n" + AUDIT + "result('built')\n"
+               f"open({str(up)!r}, 'w').close()\nreply()\ntime.sleep(30)\n")
+    t = submit(env, "Fix the login redirect")
+    th, added = add_nudges(env, t, (up, "use v2"))
+    r = worker.run_task(t, env.deps)
+    th.join()
+    assert r.status == "done", r.error
+    assert nudge_status(env, added[0]) == "delivered"
+    assert ("result", "read: use v2") in texts(env, t.id)
+
+
+def test_dying_after_the_report_of_killed_work_is_no_result(env):
+    set_claude(env, FIRST.replace("text('waiting for the audit')\n", "") + LEFTOVER + "time.sleep(0.3)\nsys.exit(1)\n")
+    t = submit(env, "Fix the login redirect")
+    r = worker.run_task(t, env.deps)
+    assert r.status == "failed", r
+
+
+def test_a_question_marker_in_an_ai_run_does_not_pause(env):
+    env.deps.settings.run_idle_minutes = 0.04  # 2.4 s
+    set_claude(env, FIRST + AUDIT + f"text('{QUESTION}')\nresult('{QUESTION}')\ntime.sleep(60)\n")
+    r = worker.run_task(submit(env, "Fix the login redirect"), env.deps)
+    assert r.status == "done", r.error
+
+
 UNTIL_EOF = "while sys.stdin.readline():\n    pass\n"
 
 
@@ -207,6 +275,21 @@ def test_a_limit_beside_a_server_keeps_the_answer_of_a_turn_with_a_moved_call(en
     assert r.status == "done", r.error
     assert ("result", "all good") in texts(env, t.id)
     assert ("notice", "background work was stopped: no output for 0.05 min") in texts(env, t.id)
+
+
+def test_a_limit_before_the_report_of_a_moved_call_keeps_the_answer(env, monkeypatch):
+    monkeypatch.setattr(ClaudeDriver, "report_grace", 60)
+    env.deps.settings.run_idle_minutes = 0
+    env.deps.settings.run_max_hours = 0.0008  # 2.9 s, inside the grace
+    env.deps.settings.nudge_background_seconds = 0.01
+    up = env.tmp / "up"
+    set_claude(env, f"UP = {str(up)!r}\n" + FIRST + MOVED_CALL + "result('all good')\ntime.sleep(30)\n")
+    t = submit(env, "Fix the login redirect")
+    th, _ = add_nudges(env, t, (up, "use v2"))
+    r = worker.run_task(t, env.deps)
+    th.join()
+    assert r.status == "done", r.error
+    assert ("result", "all good") in texts(env, t.id)
 
 
 def test_nudge_after_the_input_is_closed_stays_queued(env):

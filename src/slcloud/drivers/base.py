@@ -59,6 +59,7 @@ class Driver:
     # turn started, and closes stdin once `end_input()`.
     lingers = False
     in_turn = False
+    between_turns = False  # a turn ended and no other one started, also when its result was held back
     withheld = False  # the last turn's result was held back for a turn that never came: it is the outcome
     unfinished = False  # background work still runs, or ended with no turn to report it yet
     handshake = False  # True when start() returns only after the agent answered (it has started)

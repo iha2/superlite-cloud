@@ -1351,6 +1351,19 @@ def _kill(driver) -> None:
         driver.stop()
 
 
+def _asks(driver) -> str | None:
+    """What the driver's last answer waits for: "plan", "question" (human-orchestrated runs only) or None."""
+    res = driver.result()
+    if not res.ok:
+        return None
+    if res.plan or PLAN_MARK in (res.text or ""):
+        return "plan"
+    return "question" if driver.orchestrator == "human" and is_question(res.text or "") else None
+
+
+_LEAVE_S = 2  # how long an agent that asked something has to exit by itself, before its sandbox is stopped
+
+
 def _close_input(driver) -> None:
     """End a lingering agent's input once it is over, so the agent exits. On another thread: closing waits
     for a nudge write blocked on a full pipe."""
@@ -2086,7 +2099,7 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
         pump = threading.Thread(target=_pump_nudges, args=(task, deps, driver, stop, secrets, cancel),
                                 daemon=True)
         pump.start()
-        end = None
+        end, asked = None, False
         try:  # the limits hold through teardown too: agent jobs have no timeout of their own
             try:
                 for line in driver.lines():
@@ -2096,15 +2109,20 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
                     events = list(driver.events(line))
                     save_session()
                     for ev in events:
-                        if _turn_end(ev) == "done":
+                        if _turn_end(ev) == "done" and (driver.accepted or not driver.lingers):
                             box["accepted"] = True
                         end = _turn_end(ev) or end
                         if _turn_end(ev) is None:
                             cap.feed(ev)
                             _announce(task, deps, ev, secrets)
-                    if end and driver.lingers and driver.in_turn:
-                        end = None  # a later turn started: the last result is not the outcome
+                    if end and driver.lingers and (driver.in_turn or (end == "done" and not driver.accepted)):
+                        end = None  # a later turn started, or the prompt's is to come: not the outcome
                     if cancel.is_set() or end == "error" or (end and not driver.lingers):
+                        break
+                    if driver.lingers and driver.between_turns and _asks(driver):
+                        # The run waits for a person now. Other work, such as a preview's server, may never
+                        # end, and a nudge's turn would replace the plan: nudges stay for the next attempt.
+                        end, asked, driver.stopped = "done", True, True
                         break
                     if end:
                         # Not while background work runs: it may never end (a preview's server), and a
@@ -2120,6 +2138,16 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
                     cap.flush()
                     driver.stop()
             proc = getattr(driver, "proc", None)
+            if asked and not cancel.is_set():
+                ours = threading.Event()
+                late = threading.Timer(_LEAVE_S, lambda: (ours.set(), kill_all()))
+                late.start()
+                for _ in proc.lines():  # drained, so it can exit; the answer above stands
+                    pass
+                late.cancel()
+                if ours.is_set() and not cancel.is_set():
+                    eng.add_live_event(task.id, "notice", {
+                        "text": "background work was stopped (a preview too): the run waits for you"})
             r = proc.wait() if proc is not None else None
         finally:
             watching.set()
@@ -2137,7 +2165,7 @@ def _run_task_inner(task, deps: Deps, run_dir: str, box: dict | None, secrets: l
         res = driver.result()
         # Died between turns, not by our own kill, with background work cut off: the last result was
         # an interim one.
-        died = bool(end == "done" and driver.unfinished and r is not None and r.code != 0
+        died = bool(end == "done" and not asked and driver.unfinished and r is not None and r.code != 0
                     and not killing.is_set())
         if end is None or died:
             interim = driver.lingers and res.ok  # an earlier turn's answer, not why the agent died
