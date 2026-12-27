@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  Self-hosted. Each task runs in its own sandbox with the agent CLI you chose: Claude, Codex, Gemini or Cursor. You approve the plan, and steer the run from your own Claude session as if it were local.
+  Self-hosted. Each task runs in its own sandbox with the agent CLI you chose: Claude, Codex, Gemini or Cursor. You can approve the plan first, and you steer the run from your own Claude session as if it were local.
 </p>
 
 <p align="center">
@@ -111,7 +111,7 @@ Every GIF is a recording of the installed product, on a local server.
 <tr>
 <td width="42%" valign="top">
 <h4>Read plans in the terminal</h4>
-<p>The same plan opens from the runs pane with <code>p</code>.</p>
+<p>A run's plan opens from the runs pane with <code>p</code>.</p>
 <p><a href="https://iha2.github.io/superlite-cloud/use/asking/"><sub>Docs · Ask for a run</sub></a></p>
 <p><a href="https://github.com/iha2/superlite#runs-pane"><sub>superlite · Runs pane</sub></a></p>
 </td>
@@ -452,7 +452,7 @@ No. Your local Claude spends no tokens on it: nudges, approvals and the live vie
 
 ### Where does the result go?
 
-To a branch on origin, `superlite/sessions/<run>`. If the push fails, you get a bundle and the command to fetch it. If you connected GitHub or Bitbucket, the server also opens a pull request once the branch is pushed. See [the sandbox and provider keys](https://iha2.github.io/superlite-cloud/run/sandbox-and-keys/).
+To a branch on origin, `superlite/sessions/<name>`, where `<name>` is the run's name with hyphens: `login_fix` gives `superlite/sessions/login-fix`. If the push fails, you get a bundle and the command to fetch it. For a GitHub or Bitbucket repo, if you connected that account, the server also opens a pull request when the run ends `done` and the branch is pushed. See [the sandbox and provider keys](https://iha2.github.io/superlite-cloud/run/sandbox-and-keys/).
 
 ### Which agents can it run?
 
