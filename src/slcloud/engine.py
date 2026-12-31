@@ -23,9 +23,10 @@ ALLOWED = {
     "failed": set(),
     "cancelled": set(),
 }
-FIELDS = {"session", "plan", "answer", "result", "error", "dir", "waiting_on", "retain_until"}
+FIELDS = {"session", "plan", "answer", "result", "error", "dir", "waiting_on", "retain_until",
+          "needs_you", "phase"}
 PUBLIC = ("id", "name", "owner", "repo", "prompt", "agent", "base", "status", "plan", "result", "error", "created", "updated",
-          "orchestrator", "waiting_on")
+          "orchestrator", "waiting_on", "phase", "needs_you")
 MAX_CONTINUES = 2  # crashes a run is continued after; the next one fails it
 CRASHED = "the worker crashed 3 times during this run; nudge it to continue"
 CONTINUE = "the worker crashed during this run; continue where you left off"
@@ -54,6 +55,15 @@ def _bad_row(e: Exception) -> bool:
     return isinstance(e, (ValueError, TypeError, RecursionError))
 
 
+def phase_of(row: dict) -> str | None:
+    """The phase to show for a run's row. Queued shows one only for a finished build ("complete");
+    a row from before phases is read from its status."""
+    status, phase = row["status"], row.get("phase")
+    if status == "queued":
+        return phase if phase == "complete" else None
+    return phase or {"running": "building", "done": "done"}.get(status)
+
+
 @dataclass
 class Task:
     id: str
@@ -78,6 +88,10 @@ class Task:
     started_by: str | None = None  # not in PUBLIC: /api shapes are frozen
     reopens: int = 0  # not in PUBLIC
     retain_until: str | None = None  # not in PUBLIC
+    phase: str | None = None
+    needs_you: int = 0
+    auto_reopens: int = 0  # not in PUBLIC
+    proof_since: str | None = None  # not in PUBLIC
 
     @classmethod
     def from_row(cls, r: dict) -> "Task":
@@ -86,12 +100,25 @@ class Task:
                    r["session"], r["plan"], r["answer"], json.loads(res) if res else None,
                    r["error"], r["created"], r["updated"], r["name"], r["owner"], r.get("dir"),
                    r.get("orchestrator") or "ai", r.get("waiting_on"), r.get("started_by"),
-                   r.get("reopens") or 0, r.get("retain_until"))
+                   r.get("reopens") or 0, r.get("retain_until"), r.get("phase"), r.get("needs_you") or 0,
+                   r.get("auto_reopens") or 0, r.get("proof_since"))
 
     def public(self) -> dict:
         out = {k: getattr(self, k) for k in PUBLIC}
         out["repo"] = repos.display_url(out["repo"])
+        out["phase"] = phase_of(out)
         return out
+
+
+def check_request(prompt: str, agent: str, orchestrator: str, name: str | None) -> str:
+    """The new run's name; raises for a request that is wrong by itself. No I/O, so every submit surface
+    calls it ahead of the baseline's network calls (which judge the repo first themselves)."""
+    if orchestrator not in ("ai", "human"):
+        raise ValueError("orchestrator must be ai or human")
+    get_adapter(agent)  # raises ValueError for an unknown agent
+    if orchestrator == "human" and agent != "claude":
+        raise ValueError("human orchestration requires claude")
+    return names.check_name(name) if name is not None else names.make_name(prompt)
 
 
 class Engine:
@@ -146,13 +173,8 @@ class Engine:
 
     def submit(self, ws: str, repo: str, prompt: str, agent: str, base: str, *,
                owner: str, name: str | None = None, orchestrator: str = "ai") -> Task:
-        if orchestrator not in ("ai", "human"):
-            raise ValueError("orchestrator must be ai or human")
-        get_adapter(agent)  # raises ValueError for an unknown agent
-        if orchestrator == "human" and agent != "claude":
-            raise ValueError("human orchestration requires claude")
+        name = check_request(prompt, agent, orchestrator, name)
         repo = repos.canonical(repos.expand_shorthand(repo))
-        name = names.check_name(name) if name is not None else names.make_name(prompt)
         tid = "t_" + secrets.token_hex(6)
         now = _now()
         # One write transaction: a purge in another process comes wholly before it or finds all of it.
@@ -256,11 +278,13 @@ class Engine:
                     broken = f"this run's saved data could not be read ({type(e).__name__})"
                 if broken:
                     status = "failed"
-                    db.execute("UPDATE tasks SET status='failed', error=?, updated=? WHERE id=?",
+                    db.execute("UPDATE tasks SET status='failed', phase=NULL, error=?, updated=? WHERE id=?",
                                (broken, now, tid))
                 else:
                     status = "running"
-                    db.execute("UPDATE tasks SET status='running', worker=?, updated=? WHERE id=?",
+                    db.execute("UPDATE tasks SET status='running', worker=?, updated=?, "
+                               "phase=CASE WHEN phase='complete' THEN phase ELSE 'building' END, "
+                               "needs_you=CASE WHEN phase='complete' THEN needs_you ELSE 0 END WHERE id=?",
                                (self.worker_id, now, tid))
                 db.execute("INSERT INTO events(task,kind,data,at) VALUES(?,?,?,?)",
                            (tid, "status", json.dumps({"to": status}), now))
@@ -303,7 +327,8 @@ class Engine:
             now = _now()
             if row["recoveries"] >= MAX_CONTINUES:
                 status, note = "failed", CRASHED
-                db.execute("UPDATE tasks SET status='failed', error=?, waiting_on=NULL, retain_until=?, "
+                db.execute("UPDATE tasks SET status='failed', phase=NULL, error=?, waiting_on=NULL, "
+                           "retain_until=?, "
                            "updated=? WHERE id=?", (CRASHED, retain_until, now, task_id))
             else:
                 status, note = "queued", "the worker crashed during this run; it is queued to continue"
@@ -329,7 +354,7 @@ class Engine:
         return task
 
     def _move(self, task_id: str, status: str, fields: dict, *, before=None,
-              attempt: tuple | None = None) -> tuple[Task, str]:
+              attempt: tuple | None = None, said: dict | None = None) -> tuple[Task, str]:
         """Change the status under the lock; return the task and the status it left. With `attempt`,
         raise Superseded and write nothing unless that attempt still owns the run."""
         bad = set(fields) - FIELDS
@@ -350,6 +375,8 @@ class Engine:
                     before(db)
                 if status != "waiting" and "waiting_on" not in fields:
                     fields["waiting_on"] = None  # leaving waiting clears what it waited on
+                if status in ("done", "failed", "cancelled"):
+                    fields["phase"] = "done" if status == "done" else None
                 if "result" in fields and fields["result"] is not None:
                     fields["result"] = json.dumps(fields["result"])
                 cols = ["status=?", "updated=?"] + [f"{k}=?" for k in fields]
@@ -360,7 +387,7 @@ class Engine:
                 db.execute(f"UPDATE tasks SET {', '.join(cols)} WHERE id=? AND status=?",
                            (status, _now(), *fields.values(), task_id, cur.status))
                 db.execute("INSERT INTO events(task,kind,data,at) VALUES(?,?,?,?)",
-                           (task_id, "status", json.dumps({"to": status}), _now()))
+                           (task_id, "status", json.dumps({"to": status, **(said or {})}), _now()))
                 task = self._load(task_id)
                 db.commit()
             except BaseException:
@@ -368,12 +395,45 @@ class Engine:
                 raise
         return task, cur.status
 
-    def reopen(self, task_id: str, member: str, text: str) -> Task:
+    def set_phase(self, task_id: str, phase: str, *, attempt: tuple | None = None) -> bool:
+        """Move a running run to another phase; False if it is not running or `attempt` lost it."""
+        with self._write() as db:
+            if attempt is not None and not owns(self.store, task_id, attempt):
+                return False
+            now = _now()
+            if not db.execute("UPDATE tasks SET phase=?, updated=? WHERE id=? AND status='running'",
+                              (phase, now, task_id)).rowcount:
+                return False
+            db.execute("INSERT INTO events(task,kind,data,at) VALUES(?,?,?,?)",
+                       (task_id, "status", json.dumps({"to": "running", "phase": phase}), now))
+            task = self._load(task_id)
+        self._fire(task)
+        return True
+
+    def save_result(self, task_id: str, result: dict, *, attempt: tuple | None = None) -> bool:
+        """Keep a running run's result so far; False if it is not running or `attempt` lost it."""
+        with self._write() as db:
+            if attempt is not None and not owns(self.store, task_id, attempt):
+                return False
+            return bool(db.execute("UPDATE tasks SET result=?, updated=? WHERE id=? AND status='running'",
+                                   (json.dumps(result), _now(), task_id)).rowcount)
+
+    def reopen(self, task_id: str, member: str, text: str, *, phase: str | None = None,
+               auto: bool = False, before=None) -> Task:
         """Put a done or failed run back in the queue with `text` as its next instruction, after any
         answer or instruction that no agent has received yet.
 
         Compare-and-set on the status, so of two concurrent reopens exactly one wins. Cancelled
-        runs are final."""
+        runs are final.
+
+        `auto` is the server's own retry: it is counted and keeps proof_since. phase="complete" is a
+        wake of a finished build and keeps both. Any other reopen starts them afresh.
+
+        `before(db)` runs inside the write transaction; it raises to have nothing written."""
+        if auto:
+            marks = ", auto_reopens=auto_reopens+1"
+        else:
+            marks = "" if phase == "complete" else ", auto_reopens=0, proof_since=NULL"
         with self.store._lock:
             db = self.store._db
             db.execute("BEGIN IMMEDIATE")
@@ -387,14 +447,17 @@ class Engine:
                     raise BadTransition(f"reopen needs done or failed, task is {cur.status}")
                 if cur.name in self._live_names_of(cur.ws, cur.repo, skip=task_id):
                     raise Conflict("name in use")
+                if before is not None:
+                    before(db)
                 now = _now()
                 owed = ""
                 if db.execute("SELECT undelivered FROM tasks WHERE id=?", (task_id,)).fetchone()["undelivered"]:
                     owed = (cur.answer or "").replace(CONTINUE, "").strip()  # a crash note says nothing now
                 n = db.execute(
                     "UPDATE tasks SET status='queued', answer=?, error=NULL, waiting_on=NULL, retain_until=NULL, "
-                    "reopens=COALESCE(reopens,0)+1, recoveries=0, undelivered=1, updated=? WHERE id=? AND status=?",
-                    (f"{owed}\n\n{text}" if owed else text, now, task_id, cur.status)).rowcount
+                    f"reopens=COALESCE(reopens,0)+1, recoveries=0, undelivered=1, phase=?, updated=?{marks} "
+                    "WHERE id=? AND status=?",
+                    (f"{owed}\n\n{text}" if owed else text, phase, now, task_id, cur.status)).rowcount
                 if not n:
                     raise BadTransition(f"{cur.name} has ended")
                 db.execute("INSERT INTO events(task,kind,data,at) VALUES(?,?,?,?)",
@@ -420,7 +483,12 @@ class Engine:
         cur = self.get(ws, task_id)
         if cur.status != "waiting":
             raise BadTransition(f"respond needs waiting, task is {cur.status}")
-        return self.transition(task_id, "queued", answer=answer, waiting_on=None)
+        # The answer stays in the log, redacted like a nudge: adversary's contract holds what people said.
+        from slcloud.adapters import redact
+        task, _ = self._move(task_id, "queued", {"answer": answer, "waiting_on": None},
+                             said={"answer": redact(str(answer)), "on": cur.waiting_on})
+        self._fire(task)
+        return task
 
     def cancel(self, ws: str, task_id: str) -> Task:
         self.get(ws, task_id)

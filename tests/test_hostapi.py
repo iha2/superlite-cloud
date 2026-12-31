@@ -1,4 +1,6 @@
+import threading
 import urllib.error
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
@@ -171,3 +173,27 @@ def test_push_url_leading_dots_hyphens_and_ports(url, want):
 ])
 def test_push_url_still_rejects_unsafe_segments(url):
     assert hostapi.push_url(url) is None
+
+
+def test_credential_question_does_not_follow_a_redirect():
+    asked = []
+
+    class Moved(BaseHTTPRequestHandler):
+        def do_GET(self):
+            asked.append(self.path)
+            self.send_response(301 if self.path == "/old" else 200)
+            self.send_header("Location", "/new")
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Moved)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}/old"
+        assert hostapi.urllib_http("GET", url, hostapi.Direct(Authorization="Basic abc"), None) == (301, {"location": "/new"})
+        assert asked == ["/old"]
+    finally:
+        server.shutdown()
+        server.server_close()

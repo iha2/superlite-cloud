@@ -31,7 +31,8 @@ Every event has an id, a kind and a JSON body. The worker turns agent output int
 
 | Kind | Body |
 |---|---|
-| `status` | `to`: the new status |
+| `status` | `to`: the new status; `phase: "complete"` when the pull request is open and adversary starts; `answer` (redacted) and `on` (`plan` or `question`) when a person answered |
+| `pr` | `host`, `url`, `number` |
 | `text`, `tool`, `file` | a running `step` number and the content |
 | `result` | `text` |
 | `nudge` | `by`, `text` |
@@ -72,7 +73,7 @@ result: ...
 login_fix done
 ```
 
-Behind the pane the full order is: `status queued`, `status running`, steps, `result` (the plan), `status waiting`. After approval: `status queued`, `status running`, steps, `handback`, `result`, `status done`.
+Behind the pane the full order is: `status queued`, `status running`, steps, `result` (the plan), `status waiting`. After approval: `status queued`, `status running`, steps, `handback`, `result`, `pr`, `status running` with `phase` `complete`, adversary's steps, `status done`.
 
 ## Good to know
 

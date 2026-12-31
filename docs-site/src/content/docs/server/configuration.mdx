@@ -42,6 +42,9 @@ The server and the worker read their settings from the environment. Compose copi
 | `SLCLOUD_RUN_IDLE_MINUTES` | `60` | Worker: fails an agent run with `no output for <N> min` when the agent prints no output line for this long. Every line resets it. If only background work was left, the run keeps its last answer instead. `0` turns it off. |
 | `SLCLOUD_RUN_MAX_HOURS` | `0` (no cap) | Worker: an optional wall-clock cap on one agent attempt; the run fails with `hit the <N> h run cap`, or keeps its last answer if only background work was left. |
 | `SLCLOUD_NUDGE_BACKGROUND_SECONDS` | `30` | Worker, Claude runs: when a nudge arrives while a Bash call or subagent has run this long, the worker moves that call to the background, as Claude Code does with a message typed mid-turn. The call keeps running and the agent reads the nudge within seconds. A younger call is moved once it reaches this age, if the nudge is still unread. `0` turns it off: the nudge then waits for the call to end. |
+| `SLCLOUD_ADVERSARY` | on | Worker and server: `off`, `0`, `false` or `no` skips the [adversary pass](/superlite-cloud/run/lifecycle/) on pull requests. |
+| `SLCLOUD_BACKGROUND_REMIND_MINUTES` | `15` | Worker, Claude runs: remind an agent that only waits for its background work. `0` turns it off. |
+| `SLCLOUD_BACKGROUND_MAX_HOURS` | `2` | Worker, Claude runs: stop background work after this long of waiting in one attempt and ask for a final answer. `0` turns it off. |
 | `SLCLOUD_OUTBOX` | `~/.superlite/learning/outbox.jsonl` | Client only: the learning outbox that `sync` reads. |
 
 <Aside type="caution">

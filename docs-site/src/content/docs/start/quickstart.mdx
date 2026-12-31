@@ -24,7 +24,7 @@ flowchart LR
 
 ## How it works
 
-The server needs three things before it can run a task: a provider key for the agent, a member the task belongs to, and a client that can reach it. You set up the first two with `slcloud` commands. Your Claude session is the client, and it reaches the server through MCP.
+The server needs these before it can run a task: a provider key for the agent, a member with an email, that member's GitHub or Bitbucket token, and a client that can reach it. You set up the first two with `slcloud` commands. Your Claude session is the client, and it reaches the server through MCP.
 
 This page assumes you finished [Install](/superlite-cloud/start/install/) and still have the admin token.
 
@@ -45,13 +45,19 @@ This page assumes you finished [Install](/superlite-cloud/start/install/) and st
    slcloud key set anthropic
    ```
 
-3. Print the command that connects your agent, and run it in your agent.
+3. Store your git host token, one that can push and open pull requests. See [the sandbox](/superlite-cloud/run/sandbox-and-keys/).
+
+   ```sh
+   slcloud git-token set github
+   ```
+
+4. Print the command that connects your agent, and run it in your agent.
 
    ```sh
    slcloud connect claude
    ```
 
-4. On your machine, log in from superlite.
+5. On your machine, log in from superlite.
 
    ```sh
    superlite-cli cloud login
@@ -77,7 +83,7 @@ agent      builds in its sandbox and the server pushes the branch
 
 *Claude submits the task. The server answers with the run and its status.*
 
-The agent may stop with a plan that ends with the line `Reply approve to start`. Then the run waits until you answer `approve`. A small task can go straight from running to done with no plan step. When the run ends, its branch is pushed to origin. If the push fails, you get a bundle and the command to fetch it.
+The agent may stop with a plan that ends with the line `Reply approve to start`. Then the run waits until you answer `approve`. A small task can go straight from running to done with no plan step. When the build ends, its branch is pushed to origin and a pull request opens. If the push fails, the run ends `failed` and keeps a bundle of the work.
 
 ## Good to know
 

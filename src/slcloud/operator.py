@@ -213,6 +213,7 @@ def _purge_rows(store, w: str, cleaned: set) -> tuple[str | None, bool]:
                 col = "task_id" if t == "task_files" else "task"
                 db.execute(f"DELETE FROM {t} WHERE {col} IN {tsk}", (w,))
             db.execute(f"DELETE FROM run_usage WHERE task IN {tsk}", (w,))
+            db.execute(f"DELETE FROM pull_requests WHERE task IN {tsk}", (w,))
             db.execute(f"DELETE FROM notices WHERE member IN {mem}", (w,))
             db.execute(f"DELETE FROM run_shares WHERE member IN {mem}", (w,))
             db.execute(f"DELETE FROM web_sessions WHERE member IN {mem}", (w,))

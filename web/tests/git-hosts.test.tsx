@@ -164,3 +164,11 @@ describe("git hosts tab", () => {
     expect(screen.getByLabelText("GitHub token")).toBeTruthy();
   });
 });
+
+describe("refused GitHub connect", () => {
+  it("shows the server's reason", async () => {
+    w.gitHosts.mockResolvedValue([{ ...off(true)[0], error: "cannot reach api.github.com" }]);
+    wrap(<GitHosts error="rejected" />);
+    expect(await screen.findByText("cannot reach api.github.com")).toBeTruthy();
+  });
+});

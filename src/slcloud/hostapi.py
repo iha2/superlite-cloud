@@ -26,6 +26,16 @@ def host_for_repo(url: str) -> str | None:
     return HOST_NAMES.get(parsed[1].lower()) if parsed else None
 
 
+class Direct(dict):
+    """Headers of a question about a credential: a redirect is the answer and is not followed.
+    Its data is then {"location": where it pointed}."""
+
+
+class _Stay(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
 def urllib_http(method: str, url: str, headers: dict, body: dict | None) -> tuple[int, dict | list]:
     data = json.dumps(body).encode() if body is not None else None
     hdrs = dict(headers)
@@ -37,11 +47,14 @@ def urllib_http(method: str, url: str, headers: dict, body: dict | None) -> tupl
     for k, v in auth.items():  # unredirected: a redirect never carries the credential to another host
         req.add_unredirected_header(k, v)
     host = urllib.parse.urlparse(url).hostname
+    send = urllib.request.build_opener(_Stay).open if isinstance(headers, Direct) else urllib.request.urlopen
     try:
-        with urllib.request.urlopen(req, timeout=15) as r:
+        with send(req, timeout=15) as r:
             code, raw = r.status, r.read()
     except urllib.error.HTTPError as e:
         code, raw = e.code, e.read()
+        if isinstance(headers, Direct) and 300 <= code < 400 and e.headers.get("Location"):
+            return code, {"location": e.headers["Location"]}
     except (urllib.error.URLError, OSError, ValueError):
         raise Rejected(f"cannot reach {host}") from None
     try:

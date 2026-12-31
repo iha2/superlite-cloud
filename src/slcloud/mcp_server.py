@@ -5,7 +5,10 @@ from __future__ import annotations
 import functools
 import json
 
+from starlette.concurrency import run_in_threadpool
+
 from slcloud import auth, files, filestore, learning, members, repocache, runs
+from slcloud.engine import check_request
 from slcloud.errors import BadTransition, NotFound, Rejected
 
 try:  # mcp 1.x
@@ -32,7 +35,8 @@ def tools(engine, store, settings, whoami) -> dict:
             except runs.NoSuchMember:
                 return {"error": "no such member"}
             except (BadTransition, Rejected, files.NotFastForward, ValueError) as e:
-                return {"error": str(e)}
+                from slcloud.webapi.common import problems_of
+                return {"error": str(e), **problems_of(e)}
 
         return run
 
@@ -46,7 +50,11 @@ def tools(engine, store, settings, whoami) -> dict:
 
         orchestrator "human" makes the run stop on questions and the plan until you reply."""
         p = whoami()
-        members.require_email(store, p.workspace, p.member)
+        from slcloud.webapi.common import resolve_base
+        if not getattr(settings, "require_pr", False):  # with it on, no email is one of the listed problems
+            members.require_email(store, p.workspace, p.member)
+        check_request(prompt, agent, orchestrator, None)
+        base = resolve_base(store, None, settings, None, p.workspace, p.member, repo, agent, base)
         t = engine.submit(p.workspace, repo, prompt, agent, base, owner=p.member,
                           orchestrator=orchestrator).public()
         return {"task_id": t["id"], "status": t["status"]}
@@ -93,11 +101,11 @@ def tools(engine, store, settings, whoami) -> dict:
         """Return the git command that fetches a finished task's branch."""
         p = whoami()
         t = runs.get_run(store, p, task_id, need="view").public()
-        if t["status"] != "done":
-            return {"error": "task is not done"}
         res = t.get("result") or {}
         if isinstance(res, str):
             res = json.loads(res)
+        if t["status"] != "done" and not (t["status"] == "failed" and res.get("fetch")):
+            return {"error": "task is not done"}
         fetch = res.get("fetch", "")
         if res.get("bundle"):
             url = f"{settings.public_url.rstrip('/')}/api/tasks/{task_id}/bundle"
@@ -177,8 +185,17 @@ def tools(engine, store, settings, whoami) -> dict:
     return {f.__name__: f for f in fns}
 
 
+def _threaded(fn):
+    """A tool that waits on a git host runs in a worker thread, so the server keeps answering meanwhile."""
+    @functools.wraps(fn)
+    async def run(*a, **kw):
+        return await run_in_threadpool(fn, *a, **kw)
+
+    return run
+
+
 def build_mcp(engine, store, settings) -> FastMCP:
     mcp = _new()
-    for fn in tools(engine, store, settings, auth.current_principal).values():
-        mcp.tool()(fn)
+    for name, fn in tools(engine, store, settings, auth.current_principal).items():
+        mcp.tool()(_threaded(fn) if name == "submit_task" else fn)
     return mcp

@@ -24,7 +24,7 @@ const HINTS: Record<string, string> = {
 const ERRORS: Record<string, string> = {
   access_denied: "GitHub access was denied",
   exchange_failed: "GitHub sign-in failed, try again",
-  rejected: "GitHub rejected the new credential",
+  rejected: "GitHub connection not saved, connect again",
 };
 
 export function GitHosts({ connected = null, error: urlError = null }: { connected?: string | null; error?: string | null }) {
@@ -35,7 +35,12 @@ export function GitHosts({ connected = null, error: urlError = null }: { connect
   const [notice, setNotice] = useState<string | null>(connected ? `Connected to ${label(connected)}` : null);
   const [removing, setRemoving] = useState<GitHost | null>(null);
 
-  const load = useCallback(() => wsApi.gitHosts().then(setHosts), []);
+  // The server keeps why a connect was refused; the URL only says that it was.
+  const load = useCallback(() => wsApi.gitHosts().then((list) => {
+    setHosts(list);
+    const why = urlError === "rejected" ? list.find((h) => h.error)?.error : undefined;
+    if (why) setError(why);
+  }), [urlError]);
   useEffect(() => {
     load();
   }, [load]);

@@ -16,7 +16,8 @@ import { Link } from "@astryxdesign/core/Link";
 import { Markdown } from "@astryxdesign/core/Markdown";
 import { Tab, TabList } from "@astryxdesign/core/TabList";
 import { AppShell } from "@/components/AppShell";
-import { RunFeed } from "@/components/RunFeed";
+import { RunFeed, safePrUrl } from "@/components/RunFeed";
+import { runHint, runLabel } from "@/components/RunsTable";
 import { SharingPanel } from "@/components/SharingPanel";
 import { FilesPanel } from "@/components/FilesPanel";
 import { GiveDialog } from "@/components/GiveDialog";
@@ -36,6 +37,7 @@ const TAB_LABEL: Record<TabId, string> = {
 };
 
 const FINAL = ["done", "failed", "cancelled"];
+const POLL_MS = 10_000;
 
 function decodeRef(parts: string | string[] | undefined): string {
   const list = Array.isArray(parts) ? parts : parts ? [parts] : [];
@@ -187,9 +189,10 @@ export function RunView({ ws }: { ws?: string }) {
     },
     [ref, client],
   );
-  const load = useCallback(async () => {
+  // `row`: the run as just fetched, so it is not asked for twice.
+  const load = useCallback(async (row?: RunDetail) => {
     const mine = ++generation.current;
-    const r = await client.run(ref);
+    const r = row ?? (await client.run(ref));
     if (mine !== generation.current) return;
     const p = r && r.access !== "none" ? await client.plans(ref) : [];
     if (mine !== generation.current) return;
@@ -205,14 +208,41 @@ export function RunView({ ws }: { ws?: string }) {
   }, [load, allowed]);
 
   const canSee = !!run && run.access !== "none";
-  const { events, open } = useRunFeed(ref, canSee, ws);
+  const { events, open } = useRunFeed(ref, canSee, ws, canSee ? run : undefined);
 
   // A status change or a preview announce (new or relabelled) changes the header, so either refetches the run.
-  const last = events[events.length - 1];
-  const lastId = last?.kind === "status" || last?.kind === "preview" ? last.id : null;
+  // Others may follow it in the same batch, so it is looked for from the end.
+  const lastId = events.findLast((e) => e.kind === "status" || e.kind === "preview")?.id ?? null;
   useEffect(() => {
     if (lastId !== null) void load();
   }, [lastId, load]);
+
+  // A finished run can be reopened, or get a notice, after its stream has ended, so its row is polled while the page is
+  // visible. A changed row is loaded like any other, so an older load or poll still in flight is dropped and the plans
+  // are refreshed too; an unchanged row or a failed poll leaves the page and any load in flight alone. One poll at a
+  // time, and none loads once the effect is cleaned up.
+  const finished = canSee && FINAL.includes(run.status);
+  useEffect(() => {
+    if (!finished) return;
+    let busy = false;
+    let gone = false;
+    const poll = setInterval(async () => {
+      if (busy || document.visibilityState === "hidden") return;
+      busy = true;
+      try {
+        const mine = generation.current;
+        const r = await client.run(ref);
+        if (gone || mine !== generation.current || !r) return;
+        if (r.status !== run?.status || r.updated !== run?.updated || r.last_event !== run?.last_event) await load(r);
+      } finally {
+        busy = false;
+      }
+    }, POLL_MS);
+    return () => {
+      gone = true;
+      clearInterval(poll);
+    };
+  }, [finished, run?.status, run?.updated, run?.last_event, client, ref, load]);
 
   const given = useCallback(
     async () => {
@@ -265,7 +295,9 @@ export function RunView({ ws }: { ws?: string }) {
         <Stack direction="horizontal" gap={2} align="center" justify="between" data-testid="run-header">
           <Stack direction="horizontal" gap={2} align="center">
             <Heading level={1}>{run.name}</Heading>
-            <Badge label={run.status} className={styles.square} />
+            <span title={runHint(run)}>
+              <Badge label={runLabel(run)} className={styles.square} />
+            </span>
           </Stack>
           {canManage ? (
             <Stack direction="horizontal" gap={2} align="center" data-testid="run-header-actions">
@@ -301,7 +333,10 @@ export function RunView({ ws }: { ws?: string }) {
             <Stack gap={4}>
               {run.doing ? <Text>{run.doing}</Text> : null}
               {run.error ? <Banner status="error" title={run.error} /> : null}
-              {run.status === "done" && run.result?.fetch ? (
+              {safePrUrl(run.result?.pr_url) ? (
+                <Link href={run.result?.pr_url} target="_blank" rel="noopener noreferrer">Pull request</Link>
+              ) : null}
+              {(run.status === "done" || run.status === "failed") && run.result?.fetch ? (
                 <Stack gap={1}>
                   <Text type="label">Result</Text>
                   <Text type="code">{run.result.fetch}</Text>

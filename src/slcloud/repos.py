@@ -106,6 +106,22 @@ def _key(url: str) -> str:
     return u
 
 
+def repo_id(url: str) -> str:
+    """Which repo a URL names: every form of a GitHub or Bitbucket address is one repo, in any letter
+    case; other hosts keep _key."""
+    from . import hostapi  # late: hostapi imports this module
+    pushed = hostapi.push_url(url)
+    return pushed.lower() if pushed else _key(expand_shorthand(url))
+
+
+def start_branch(store, workspace: str, url: str) -> str | None:
+    """The repo's starting branch, from whichever of its rows has one (the row in this form first)."""
+    want, exact = repo_id(url), _key(expand_shorthand(url))
+    found = [r for r in store.query("SELECT * FROM repos WHERE workspace=? ORDER BY url", (workspace,))
+             if dict(r).get("start_branch") and repo_id(r["url"]) == want]
+    return next((r for r in found if _key(r["url"]) == exact), found[0])["start_branch"] if found else None
+
+
 _USERINFO = re.compile(r"^(?P<scheme>https?://)[^/@]*@", re.I)
 
 
@@ -124,6 +140,28 @@ def _handle(store, member: str | None) -> str | None:
     return rows[0]["handle"] if rows else member
 
 
+_BAD_BRANCH = re.compile(r"^-|[\x00-\x20\x7f]|\.\.")
+
+
+def valid_branch(name) -> bool:
+    """A name safe to put in a git command or a host URL ("HEAD" is not a branch)."""
+    return isinstance(name, str) and bool(name) and name != "HEAD" and not _BAD_BRANCH.search(name)
+
+
+def set_start_branch(store, workspace: str, url: str, branch: str | None) -> None:
+    """The branch runs on this repo start from when none is named; None or "" clears it."""
+    if branch and not valid_branch(branch):
+        raise Rejected("that is not a valid branch name: no leading '-', spaces or control characters")
+    k = repo_id(url) if isinstance(url, str) else ""
+    with store._lock:
+        same = [r["url"] for r in store.query("SELECT url FROM repos WHERE workspace=?", (workspace,))
+                if repo_id(r["url"]) == k]
+        for u in same:  # an old second row for the repo must not keep the old branch
+            store.exec("UPDATE repos SET start_branch=? WHERE workspace=? AND url=?", (branch or None, workspace, u))
+    if not same:
+        raise NotFound("repo not found")
+
+
 def list_repos(store, workspace: str) -> list[dict]:
     stats: dict[str, dict] = {}
     for r in store.query("SELECT repo, COUNT(*) n, MAX(created) last FROM tasks "
@@ -136,15 +174,21 @@ def list_repos(store, workspace: str) -> list[dict]:
                          "AND status NOT IN ('done','failed','cancelled') GROUP BY repo", (workspace,)):
         live[_key(r["repo"])] = live.get(_key(r["repo"]), 0) + r["n"]
     out, seen = [], set()
-    for r in store.query("SELECT url, added_by, default_branch, read_ok, push_ok, error FROM repos "
-                         "WHERE workspace=? ORDER BY url", (workspace,)):
+    rows = store.query("SELECT * FROM repos WHERE workspace=? ORDER BY url", (workspace,))
+    starts: dict[str, str] = {}
+    for r in rows:
+        if dict(r).get("start_branch"):
+            starts.setdefault(repo_id(r["url"]), r["start_branch"])
+    for r in rows:
         k = _key(r["url"])
+        start = dict(r).get("start_branch") or starts.get(repo_id(r["url"]))
         seen.add(k)
         s = stats.get(k, {})
         out.append({"url": display_url(r["url"]), "added_by": _handle(store, r["added_by"]), "runs": s.get("runs", 0),
                     "last_run": s.get("last"), "source": "added", "default_branch": r["default_branch"],
                     "read_ok": r["read_ok"], "push_ok": r["push_ok"], "error": r["error"],
-                    "live_runs": live.get(k, 0)})
+                    "live_runs": live.get(k, 0),
+                    **({"start_branch": start} if start else {})})
     for k, s in sorted(stats.items()):
         if k not in seen:
             out.append({"url": display_url(s["url"]), "added_by": None, "runs": s["runs"], "last_run": s["last"],

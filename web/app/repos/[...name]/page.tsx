@@ -1,11 +1,13 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useParams } from "next/navigation";
+import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { Heading } from "@astryxdesign/core/Heading";
 import { HStack } from "@astryxdesign/core/HStack";
 import { Text } from "@astryxdesign/core/Text";
+import { TextInput } from "@astryxdesign/core/TextInput";
 import { VStack } from "@astryxdesign/core/VStack";
 import { AppShell } from "@/components/AppShell";
 import { RunsTable } from "@/components/RunsTable";
@@ -21,15 +23,28 @@ export default function RepoDetailPage() {
   const name = parts.join("/");
   const me = useMe();
   const [repo, setRepo] = useState<Repo | null>(null);
+  const [branch, setBranch] = useState("");
+  const [error, setError] = useState<string | null>(null);
   const team = useRuns("team");
 
-  useEffect(() => {
+  const load = useCallback(() => {
     const url = new URLSearchParams(window.location.search).get("url");
-    wsApi.repos().then((l) => {
+    return wsApi.repos().then((l) => {
       const named = l.filter((r) => r.name === name);
-      setRepo((url ? named.find((r) => r.url === url) : undefined) ?? named[0] ?? null);
+      const found = (url ? named.find((r) => r.url === url) : undefined) ?? named[0] ?? null;
+      setRepo(found);
+      setBranch(found?.start_branch ?? "");
     });
   }, [name]);
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  async function saveBranch(url: string) {
+    const r = await wsApi.setStartBranch(url, branch.trim() || null);
+    setError(r.error ?? null);
+    if (!r.error) await load();
+  }
 
   if (!me) return null;
   const runs = team.runs.filter((r) => sameRepo(r.repo, repo, name));
@@ -45,6 +60,22 @@ export default function RepoDetailPage() {
           />
         </HStack>
         {repo && <Text color="secondary">Default branch {repo.default_branch ?? "unknown"}</Text>}
+        {error && <Banner status="error" title={error} />}
+        {repo && repo.source !== "history" && me.role === "admin" && (
+          <HStack gap={3} align="end">
+            <TextInput
+              width="28rem"
+              label="Starting branch"
+              description={`Runs start here and their PR goes here. Empty: the default branch (${repo.default_branch ?? "unknown"})`}
+              value={branch}
+              onChange={setBranch}
+            />
+            <Button label="Save" clickAction={() => saveBranch(repo.url)} />
+          </HStack>
+        )}
+        {repo?.start_branch && me.role !== "admin" && (
+          <Text color="secondary">Starting branch {repo.start_branch}</Text>
+        )}
         <RunsTable runs={runs} />
       </VStack>
     </AppShell>

@@ -64,8 +64,9 @@ def git_env(cred: RunCred | None, name: str, email: str, token_path: str | None,
         if cred.host == "bitbucket":
             env["BKT_HOST"] = _BKT_HOST
             env["BKT_TOKEN"] = cred.token
+            env["BITBUCKET_TOKEN"] = cred.token  # what superlite's adversary reads
             if cred.email:
-                env["BKT_USERNAME"] = cred.email
+                env["BKT_USERNAME"] = env["BITBUCKET_EMAIL"] = cred.email
     pairs.append(("user.email", email))
     if push_url:
         pairs.append(("remote.origin.pushurl", push_url))

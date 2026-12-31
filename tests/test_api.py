@@ -311,7 +311,7 @@ def test_status_has_runs_and_keeps_notices(fake_runs):
     eng.claim()
     eng.add_event(t.id, "tool", {"step": 14, "tool": "Edit", "target": "api.py"})
     body = c.get("/api/status").json()
-    assert body["runs"] == [{"name": "login_fix", "status": "running", "step": 14,
+    assert body["runs"] == [{"name": "login_fix", "status": "running", "phase": "building", "needs_you": 0, "step": 14,
                              "doing": "Edit api.py", "agent": "claude"}]
     assert body["notices"][0]["task"] == "t_1"
     assert fake_runs.seen == []  # status never marks notices seen

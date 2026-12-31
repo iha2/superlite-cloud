@@ -108,12 +108,17 @@ class _Front:
         await self.api(scope, receive, send)
 
 
+def _http(method: str, url: str, headers: dict, body: dict | None):
+    from . import hostapi
+    return hostapi.urllib_http(method, url, headers, body)  # looked up per call
+
+
 def _git_host_router(store, vault):
     from . import githost_routes, hostapi
-    from .githosts import GitCreds
+    from .githosts import GitCreds, repo_access
 
     creds = GitCreds(store, vault, lambda host, token, email: hostapi.validate(
-        host, token, email, hostapi.urllib_http))
+        host, token, email, hostapi.urllib_http), access=repo_access(store, _http))
 
     def whoami() -> dict:
         p = auth.current_principal()
@@ -172,7 +177,7 @@ def build(settings: Settings, runner=None) -> _Front:
 
     web = FastAPI(title="slcloud web")
     web.include_router(webapi.make_router(
-        {"store": store, "settings": settings, "engine": engine, "vault": vault}))
+        {"store": store, "settings": settings, "engine": engine, "vault": vault, "http": _http}))
     # First in the list so /web/api/preview-auth is matched before anything broader under /web/api.
     web.router.routes[:0] = preview_auth.routes(store, settings)
     return _Front(app, web, proxy, preview_app, domain, settings.sandbox_subnet)

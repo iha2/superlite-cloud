@@ -89,12 +89,16 @@ def _summary(store: Store, who: Principal, row: dict, handles: dict[str, str], s
     owner = handles.get(row["owner"], "")
     live = row["status"] not in DEAD
     step, doing = _progress(store, row["id"]) if live else ("", "")
+    phase = runs.phase_of(row)
+    if row["status"] == "running" and phase == "complete":
+        doing = runs.ADVERSARY_DOING
     access = runs._level(store, who, row) if shares is None else runs._level_of(who, row, shares)
     # the PR link is detail: like view_run, it needs view or more
     pr = _pr_result(row.get("result")) if access != "none" else None
     return {"id": row["id"], "name": row["name"], "ref": f"{owner}/{row['name']}", "owner_handle": owner,
             "started_by": handles.get(row.get("started_by") or row["owner"], ""),
             "repo": repos.display_url(row["repo"] or ""), "agent": row["agent"] or "", "status": row["status"],
+            "phase": phase, "needs_you": row.get("needs_you") or 0,
             "step": step, "doing": doing, "created": row["created"] or "", "updated": row["updated"] or "",
             "access": access, **({"result": pr} if pr else {})}
 
@@ -189,7 +193,9 @@ def view_run(store: Store, who: Principal, ref: str, settings=None) -> dict:
     out.update(prompt=redact(row["prompt"] or ""), plan=redact(row["plan"]) if row["plan"] else None,
                result=_clean_result(task.result), error=redact(row["error"]) if row["error"] else None,
                orchestrator=row.get("orchestrator") or "ai", waiting_on=row.get("waiting_on"),
-               question=_question(store, row))
+               question=_question(store, row),
+               # the run page's sign of news on a finished run; `updated` is left alone, it orders the lists
+               last_event=store.query("SELECT MAX(id) AS id FROM events WHERE task=?", (row["id"],))[0]["id"] or 0)
     if out["access"] == "owner":
         out["shares"] = runs.shares_of(store, row["id"])
     if settings is not None:
@@ -347,7 +353,8 @@ def delete_run(store: Store, who: Principal, ref: str, data_dir: str | None = No
                     raise Conflict("run is still live")
                 for sql in ("DELETE FROM events WHERE task=?", f"DELETE FROM run_shares WHERE {share_col}=?",
                             "DELETE FROM task_files WHERE task_id=?", "DELETE FROM nudges WHERE task=?",
-                            "DELETE FROM notices WHERE task=?", "DELETE FROM run_usage WHERE task=?"):
+                            "DELETE FROM notices WHERE task=?", "DELETE FROM run_usage WHERE task=?",
+                            "DELETE FROM pull_requests WHERE task=?"):
                     db.execute(sql, (task.id,))
                 db.execute("INSERT INTO audit(at,actor,workspace,action,target,detail) VALUES(?,?,?,?,?,?)",
                            (datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), who.member, current.ws,

@@ -11,9 +11,10 @@ from starlette.concurrency import run_in_threadpool
 
 from slcloud import bundles, files, filestore, members, repocache, runs, runviews, stream
 from slcloud.bundles import make_bundle as _make_bundle
+from slcloud.engine import check_request
 from slcloud.errors import BadTransition, Forbidden, NotFound, Rejected
 
-from .common import ApiError, deps_of, need_session, session_check
+from .common import ApiError, check_base, deps_of, need_session, problems_of, resolve_base, session_check
 
 router = APIRouter()
 _ENDED = ("done", "failed", "cancelled")
@@ -32,7 +33,7 @@ def mapped(fn):
         except Forbidden as e:
             raise ApiError(403, str(e) or "forbidden") from None
         except (ValueError, Rejected) as e:
-            raise ApiError(400, str(e) or "bad request") from None
+            raise ApiError(400, str(e) or "bad request", problems_of(e)) from None
     return inner
 
 
@@ -75,14 +76,35 @@ async def run_create(request: Request):
         raise ApiError(400, "prompt required")
     if not repo:
         raise ApiError(400, "repo required")
-    row = store.query("SELECT email FROM members WHERE id=?", (who.member,))
-    if not (row and row[0]["email"]):
-        raise ApiError(400, members.NO_EMAIL_MSG)
+    if not getattr(d.get("settings"), "require_pr", False):  # with it on, no email is one of the listed problems
+        row = store.query("SELECT email FROM members WHERE id=?", (who.member,))
+        if not (row and row[0]["email"]):
+            raise ApiError(400, members.NO_EMAIL_MSG)
+    agent, name = _s(b, "agent") or "claude", _s(b, "name") or None
+    orchestrator = "ai" if b.get("orchestrator") == "ai" else "human"
+    check_request(prompt, agent, orchestrator, name)
+    base = await run_in_threadpool(resolve_base, store, d.get("vault"), d.get("settings"), d.get("http"),
+                                   who.workspace, who.member, repo, agent, _s(b, "base") or "HEAD")
     t = await run_in_threadpool(
-        d["engine"].submit, who.workspace, repo, prompt, _s(b, "agent") or "claude", _s(b, "base") or "HEAD",
-        owner=who.member, name=_s(b, "name") or None,
-        orchestrator="ai" if b.get("orchestrator") == "ai" else "human")
+        d["engine"].submit, who.workspace, repo, prompt, agent, base,
+        owner=who.member, name=name, orchestrator=orchestrator)
     return {"ref": t.id}
+
+
+@router.post("/runs/check")
+@mapped
+async def run_check(request: Request):
+    who = need_session(request)
+    d = deps_of(request)
+    b = await _body(request)
+    repo = _s(b, "repo")
+    if not repo:
+        raise ApiError(400, "repo required")
+    base, problems = await run_in_threadpool(
+        check_base, d["store"], d.get("vault"), d.get("settings"), d.get("http"), who.workspace, who.member,
+        repo, _s(b, "agent") or "claude", _s(b, "base") or "HEAD")
+    return {"base": base, "problems": [{"code": p.code, "what": p.what, "fix": p.fix, "blocks": p.blocks}
+                                       for p in problems]}
 
 
 def _session_check(request: Request, who):

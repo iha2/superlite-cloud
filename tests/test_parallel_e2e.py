@@ -96,7 +96,7 @@ FAKE_CLI = textwrap.dedent("""\
 
 # The worker process: app.run_worker with the fake CLI, a short poll and the local remote.
 CHILD = textwrap.dedent("""\
-    import os, sys
+    import dataclasses, os, sys
     import pytest
     from repo_helpers import serve_remote
     from slcloud import app
@@ -115,7 +115,9 @@ CHILD = textwrap.dedent("""\
         return out
 
     app._parts = parts
-    app.run_worker(load_settings(dict(os.environ)), runner=ProcessRunner(), poll=0.05)
+    # No git credential on a local remote, and these scenarios are not about pull requests.
+    settings = dataclasses.replace(load_settings(dict(os.environ)), require_pr=False)
+    app.run_worker(settings, runner=ProcessRunner(), poll=0.05)
 """)
 
 

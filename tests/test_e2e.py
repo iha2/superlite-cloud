@@ -1,3 +1,4 @@
+import dataclasses
 import json
 import os
 import shutil
@@ -94,6 +95,9 @@ def _setup(tmp_path, monkeypatch):
     git("clone", "-q", "--bare", str(seed), str(remote))
     st = load_settings({"SLCLOUD_DATA": str(tmp_path / "d"), "SLCLOUD_MASTER_KEY": "k",
                         "SLCLOUD_SANDBOX": "process"})
+    # These flows are about other mechanics, with no git credential on a local remote: the PR gates are
+    # exercised in test_done_means_done_e2e.py.
+    st = dataclasses.replace(st, require_pr=False)
     app = slapp.build(st, runner=ProcessRunner())
     app.state.worker_deps.cli = [sys.executable, str(cli)]
     app.state.worker_deps.poll = 0.1
