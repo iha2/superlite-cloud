@@ -12,6 +12,12 @@
 </p>
 
 <p align="center">
+  <img alt="license" src="https://img.shields.io/badge/license-MIT-6366f1">
+  <img alt="self-hosted" src="https://img.shields.io/badge/self--hosted-Docker%20Compose-2dd4bf">
+  <img alt="agents" src="https://img.shields.io/badge/agents-Claude%20%C2%B7%20Codex%20%C2%B7%20Gemini%20%C2%B7%20Cursor-c084fc">
+  <a href="https://github.com/iha2/superlite-cloud/actions/workflows/tests.yml"><img alt="Tests" src="https://github.com/iha2/superlite-cloud/actions/workflows/tests.yml/badge.svg"></a>
+  <a href="https://www.tensorblock.co/mcp/servers/github-iha2-superlite-cloud-763bc14a"><img src="https://mcp-index.tensorblock.co/v1/servers/github-iha2-superlite-cloud-763bc14a/badge.svg" alt="Indexed on TensorBlock MCP Index" /></a>
+  <a href="https://github.com/iha2/superlite-cloud/actions/workflows/plugin-scanner.yml"><img alt="HOL Guard Scanner" src="https://github.com/iha2/superlite-cloud/actions/workflows/plugin-scanner.yml/badge.svg"></a>
   <b>Your team's superlite runs on one server. Send a task, watch it live, get a branch back.</b>
 </p>
 
