@@ -17,6 +17,7 @@ vi.mock("next/navigation", () => ({
   useRouter: () => ({ push, replace: push }),
   useParams: () => params,
   usePathname: () => "/repos",
+  useSearchParams: () => new URLSearchParams(window.location.search),
 }));
 const me = vi.fn();
 vi.mock("@/lib/api", () => ({ api: { me: () => me() } }));
@@ -325,6 +326,41 @@ describe("G20 your own push access", () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(screen.queryByRole("button", { name: "Recheck" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Remove" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "New run here" })).toBeNull();
+  });
+
+  it("another URL under the same name drops the last repo's actions at once", async () => {
+    const gitlab = "https://gitlab.example.com/acme/web";
+    const at = (u: string) => window.history.replaceState(null, "", "/repos/acme/web?url=" + encodeURIComponent(u));
+    let late: (v: unknown) => void = () => {};
+    w.repos.mockResolvedValueOnce([repo()]);
+    at(URL_WEB);
+    const view = wrap(<RepoDetail />);
+    await screen.findByRole("button", { name: "Recheck" });
+    w.repos.mockImplementationOnce(() => new Promise((r) => (late = r)));
+    at(gitlab);
+    view.rerender(ui(<RepoDetail />));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Recheck" })).toBeNull());
+    late([repo(), repo({ url: gitlab })]);
+    fireEvent.click(await screen.findByRole("button", { name: "Recheck" }));
+    await waitFor(() => expect(w.recheckRepo).toHaveBeenCalledWith(gitlab));
+  });
+
+  it.each([["newer", "release"], ["the old name again", "main2"]])("a branch typed during a save stays: %s", async (_, typed) => {
+    let done: (v: unknown) => void = () => {};
+    w.setStartBranch.mockImplementationOnce(() => new Promise((r) => (done = r)));
+    w.repos.mockResolvedValueOnce([repo({ start_branch: "main2" })]).mockResolvedValue([repo({ start_branch: "develop" })]);
+    wrap(<RepoDetail />);
+    const box = (await screen.findByLabelText("Starting branch")) as HTMLInputElement;
+    await waitFor(() => expect(box.value).toBe("main2"));
+    fireEvent.change(box, { target: { value: "develop " } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(w.setStartBranch).toHaveBeenCalledWith(URL_WEB, "develop"));
+    fireEvent.change(box, { target: { value: typed } });
+    done({});
+    await waitFor(() => expect(w.repos).toHaveBeenCalledTimes(2));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(box.value).toBe(typed);
   });
 
   it("a push without a recorded time says unknown", async () => {

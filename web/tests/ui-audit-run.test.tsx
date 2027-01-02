@@ -508,4 +508,19 @@ describe("sharing across tabs", () => {
     await act(async () => saved({}));
     await waitFor(() => expect(api.unshare).toHaveBeenCalled());
   });
+
+  it("a change that ends after another run was opened leaves that run alone", async () => {
+    let saved: (v: unknown) => void = () => {};
+    m(api.share).mockImplementationOnce(() => new Promise((r) => (saved = r)));
+    const view = setup({ shares: [{ handle: "sam", level: "view" }] });
+    await tab("Sharing");
+    fireEvent.click(await screen.findByRole("combobox", { name: "Level for sam" }));
+    fireEvent.click(await screen.findByRole("option", { name: "edit" }));
+    await waitFor(() => expect(api.share).toHaveBeenCalled());
+    params = { ref: ["chris", "other"] };
+    view.rerender(ui());
+    await waitFor(() => expect(api.run).toHaveBeenLastCalledWith("chris/other"));
+    await act(async () => saved({}));
+    expect(api.run).toHaveBeenLastCalledWith("chris/other");
+  });
 });

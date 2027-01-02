@@ -11,6 +11,7 @@ vi.mock("next/navigation", () => ({
   useParams: () => params,
   useRouter: () => ({ push: (...a: unknown[]) => push(...a), replace: (...a: unknown[]) => push(...a) }),
   usePathname: () => "/runs",
+  useSearchParams: () => new URLSearchParams(window.location.search),
 }));
 vi.mock("@/components/AppShell", () => ({
   AppShell: ({ children }: { children: React.ReactNode }) => <main>{children}</main>,

@@ -8,6 +8,7 @@ vi.mock("next/navigation", () => ({
   useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
   useParams: () => ({ name: ["acme", "web"] }),
   usePathname: () => "/repos",
+  useSearchParams: () => new URLSearchParams(window.location.search),
 }));
 const me = vi.fn();
 vi.mock("@/lib/api", () => ({ api: { me: () => me() } }));

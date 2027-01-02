@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState, useRef } from "react";
-import { useParams, useRouter } from "next/navigation";
+import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { Badge } from "@astryxdesign/core/Badge";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
@@ -50,9 +50,12 @@ export default function RepoDetailPage() {
   const team = useRuns("team");
 
   const saved = useRef<{ url?: string; start: string }>({ start: "" });
+  const url = useSearchParams().get("url");
+  const wanted = useRef(0); // bumped by another address: a list asked for the last one is not this one's
   const load = useCallback(() => {
-    const url = new URLSearchParams(window.location.search).get("url");
+    const mine = wanted.current;
     return wsApi.repos().then((l) => {
+      if (mine !== wanted.current) return;
       const named = l.filter((r) => r.name === name);
       // An address that names a URL means that repo only, never one of the same name on another host.
       const found = (url ? named.find((r) => r.url === url) : named[0]) ?? null;
@@ -63,9 +66,14 @@ export default function RepoDetailPage() {
       // A branch typed but not saved yet outlives a recheck.
       setBranch((cur) => (cur === was.start || was.url !== now.url ? now.start : cur));
     });
-  }, [name]);
+  }, [name, url]);
   useEffect(() => {
     load();
+    return () => {
+      wanted.current += 1;
+      setRepo(null); // no Recheck or Remove of the last repo under the new address
+      setRemoving(false);
+    };
   }, [load]);
 
   const repoUrl = repo?.url;
@@ -118,10 +126,14 @@ export default function RepoDetailPage() {
   }
 
   async function saveBranch(url: string) {
-    const r = await wsApi.setStartBranch(url, branch.trim() || null);
+    const sent = branch;
+    const start = sent.trim();
+    const r = await wsApi.setStartBranch(url, start || null);
     setError(r.error ?? null);
     if (r.error) return;
-    setBranch(branch.trim());
+    // What was typed during the save stays, also when it is the old name again.
+    saved.current = { url, start };
+    setBranch((cur) => (cur === sent ? start : cur));
     await load();
   }
 
@@ -142,11 +154,10 @@ export default function RepoDetailPage() {
                 <Button label="Remove" variant="destructive" onClick={() => setRemoving(true)} />
               </>
             )}
-            <Button
-              label="New run here"
-              variant="primary"
-              href={`/runs/new?repo=${encodeURIComponent(repo?.url ?? name)}`}
-            />
+            {/* only for a known repo: the New run page takes a bare name for the first repo that has it */}
+            {repo && (
+              <Button label="New run here" variant="primary" href={`/runs/new?repo=${encodeURIComponent(repo.url)}`} />
+            )}
           </HStack>
         </HStack>
         {repo && <Access repo={{ ...repo, push }} />}

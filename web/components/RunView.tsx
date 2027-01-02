@@ -255,6 +255,8 @@ export function RunView({ ws }: { ws?: string }) {
   // Bumped by a ref or client change: an action answered after it is not this page's any more.
   const sentFor = useRef(0);
   const sentKey = useRef(0);
+  const openRef = useRef(ref);
+  openRef.current = ref;
   useEffect(
     () => () => {
       sentFor.current += 1;
@@ -583,7 +585,17 @@ export function RunView({ ws }: { ws?: string }) {
             </Stack>
           ) : null}
           {cur === "sharing" ? (
-            <SharingPanel runRef={ref} owner={run.owner_handle} shares={run.shares ?? []} onChange={load} serial={serial} />
+            <SharingPanel
+              key={ref}
+              runRef={ref}
+              owner={run.owner_handle}
+              shares={run.shares ?? []}
+              onChange={() => {
+                // A change that ends after another run was opened must not load this one over it.
+                if (openRef.current === ref) void load();
+              }}
+              serial={serial}
+            />
           ) : null}
         </div>
       </Stack>
