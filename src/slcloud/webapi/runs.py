@@ -127,7 +127,7 @@ async def run_events(request: Request, ref: str = "", after: int = 0):
     d = deps_of(request)
     hdr = request.headers.get("last-event-id", "")
     return stream.run_stream(d["engine"], d["store"], who, ref, int(hdr) if hdr.isdigit() else after,
-                             session_ok=_session_check(request, who))
+                             session_ok=_session_check(request, who), stamp=True)
 
 
 @router.get("/runs/{ref:path}/plan")

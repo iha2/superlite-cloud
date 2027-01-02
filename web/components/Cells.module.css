@@ -5,5 +5,20 @@
 .actions { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
 .actions > * { flex: 0 0 auto; }
 .actions button { white-space: nowrap; overflow: visible; text-overflow: clip; max-width: none; }
-.scrollX { overflow-x: auto; max-width: 100%; }
+/* No bleed into the page padding, as in .wide: the runs table would scroll sideways by it. */
+.scrollX { overflow-x: auto; max-width: 100%; --container-padding-inline-start: 0px; --container-padding-inline-end: 0px; }
 .name { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; word-break: keep-all; overflow-wrap: normal; }
+/* The link must be inline, or a long run name is cut mid-letter instead of ending in an ellipsis. */
+.name a { display: inline; }
+/* Wrapper for a wide table: it scrolls sideways instead of squashing its words and buttons. */
+/* No bleed into the page padding: this wrapper would cut off the table's start and scroll by the end. */
+.wide { overflow-x: auto; max-width: 100%; --container-padding-inline-start: 0px; --container-padding-inline-end: 0px; }
+.wide :is(th, td), .wide :is(th, td) * { word-break: keep-all; overflow-wrap: normal; }
+.wide button, .wide button * { white-space: nowrap; overflow: visible; text-overflow: clip; max-width: none; }
+/* Phone: !important beats the inline min-width Astryx puts on the table; auto layout keeps columns as wide as their words and buttons. */
+@media (max-width: 639px) {
+  .wide table { min-width: 44rem !important; table-layout: auto !important; }
+  /* The runs table: short run names stay whole and the wrapper scrolls; long text ends in an ellipsis. */
+  .scrollX table { table-layout: auto !important; }
+  .scrollX .name { max-width: 9rem; }
+}

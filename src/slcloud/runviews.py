@@ -27,6 +27,7 @@ BASE_PLANS_MAX = 3  # newest base plan docs shown when the plan text names none
 _DATED = re.compile(r"(\d{4}-\d{2}-\d{2})")
 DEAD = ("done", "failed", "cancelled")
 SCOPES = ("mine", "shared", "team")
+QUESTION_MAX = 120  # a waiting run's Doing shows this much of the question's first line
 
 
 class Conflict(BadTransition):
@@ -84,8 +85,26 @@ def _pr_result(raw: object) -> dict | None:
     return {"pr_url": url} if isinstance(url, str) and _pr_origin(url) else None
 
 
-def _summary(store: Store, who: Principal, row: dict, handles: dict[str, str], shares: dict[str, str] | None = None) -> dict:
-    """`shares` maps task id to the caller's explicit share level; given, access needs no extra query."""
+def _waiting_doing(store: Store, row: dict, access: str, questions: dict[str, str | None] | None) -> str | None:
+    """What a waiting run's Doing says, or None for any other run. The question is detail: it needs view."""
+    if row["status"] != "waiting":
+        return None
+    if access != "none":
+        if row.get("waiting_on") == "plan":
+            return "plan ready"
+        if row.get("waiting_on") != "question":
+            return None
+        text = _question(store, row) if questions is None else questions.get(row["id"])
+        lines = (text or "").strip().splitlines()
+        if lines:
+            return lines[0][:QUESTION_MAX]
+    return "waiting"
+
+
+def _summary(store: Store, who: Principal, row: dict, handles: dict[str, str], shares: dict[str, str] | None = None,
+             questions: dict[str, str | None] | None = None) -> dict:
+    """`shares` maps task id to the caller's explicit share level; given, access needs no extra query.
+    `questions` (from open_questions) likewise spares a query per waiting run."""
     owner = handles.get(row["owner"], "")
     live = row["status"] not in DEAD
     step, doing = _progress(store, row["id"]) if live else ("", "")
@@ -93,6 +112,7 @@ def _summary(store: Store, who: Principal, row: dict, handles: dict[str, str], s
     if row["status"] == "running" and phase == "complete":
         doing = runs.ADVERSARY_DOING
     access = runs._level(store, who, row) if shares is None else runs._level_of(who, row, shares)
+    doing = _waiting_doing(store, row, access, questions) or doing
     # the PR link is detail: like view_run, it needs view or more
     pr = _pr_result(row.get("result")) if access != "none" else None
     return {"id": row["id"], "name": row["name"], "ref": f"{owner}/{row['name']}", "owner_handle": owner,
@@ -111,12 +131,13 @@ def team_runs(store: Store, who: Principal, scope: str) -> list[dict]:
     handles = _handles(store, who.workspace)
     # the caller's explicit share rows, read once: an admin's access is "owner" everywhere, so access can't tell
     mine = {r["task"]: r["level"] for r in store.query("SELECT task, level FROM run_shares WHERE member=?", (who.member,))}
+    questions = open_questions(store, who.workspace)
     if scope == "mine":
         rows = [r for r in rows if r["owner"] == who.member]
     elif scope == "shared":
         me = handles.get(who.member)
         rows = [r for r in rows if me is not None and r["owner"] != who.member and r["id"] in mine]
-    return [{**_summary(store, who, r, handles, mine), "shared_with_me": r["id"] in mine} for r in rows]
+    return [{**_summary(store, who, r, handles, mine, questions), "shared_with_me": r["id"] in mine} for r in rows]
 
 
 def visible_runs(store: Store, who: Principal) -> list[dict]:
@@ -150,9 +171,25 @@ def _question(store: Store, row: dict) -> str | None:
     if row["status"] != "waiting" or row.get("waiting_on") != "question":
         return None
     ev = store.query("SELECT data FROM events WHERE task=? AND kind='question' ORDER BY id DESC LIMIT 1", (row["id"],))
+    return _question_text(ev[0]["data"]) if ev else None
+
+
+def open_questions(store: Store, ws: str) -> dict[str, str | None]:
+    """The newest question of each run in `ws` that waits on one, redacted, in one query."""
+    if not store.query("SELECT 1 FROM tasks WHERE workspace=? AND status='waiting' AND waiting_on='question' LIMIT 1",
+                       (ws,)):
+        return {}  # the question query scans `events`: not worth it on every list
+    rows = store.query(
+        "SELECT task, data FROM events WHERE id IN (SELECT MAX(e.id) FROM events e JOIN tasks t ON t.id=e.task "
+        "WHERE t.workspace=? AND t.status='waiting' AND t.waiting_on='question' AND e.kind='question' "
+        "GROUP BY e.task)", (ws,))
+    return {r["task"]: _question_text(r["data"]) for r in rows}
+
+
+def _question_text(data: str) -> str | None:
     try:
-        text = json.loads(ev[0]["data"]).get("text") if ev else None
-    except (ValueError, AttributeError):
+        text = json.loads(data).get("text")
+    except (TypeError, ValueError, AttributeError):
         text = None
     return redact(text) if isinstance(text, str) else None
 

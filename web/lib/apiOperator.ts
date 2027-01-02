@@ -6,7 +6,9 @@ const enc = encodeURIComponent;
 // Local extension: lib/types.ts Workspace has no id or delete fields.
 // Every operator call addresses a workspace by `id` (names repeat and may hold "/"); `name` is for display only.
 export type OpWorkspace = Workspace & { id: string; deleted_at?: string; purge_at?: string };
-export type OpDetail = { id?: string; name?: string; members: Member[]; runs: RunSummary[]; audit: AuditEntry[]; deleted_at?: string; purge_at?: string };
+// Local extension: the operator's audit also names the ids.
+export type OpAuditEntry = AuditEntry & { actor_name?: string; target_name?: string };
+export type OpDetail = { id?: string; name?: string; members: Member[]; runs: RunSummary[]; audit: OpAuditEntry[]; deleted_at?: string; purge_at?: string };
 
 const call = (method: string, path: string, body?: unknown) => send(BASE + path, method, body);
 

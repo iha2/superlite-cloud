@@ -10,10 +10,12 @@ import { Table } from "@astryxdesign/core/Table";
 import { Empty } from "@/components/Empty";
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
+import { Timestamp } from "@astryxdesign/core/Timestamp";
 import { VStack } from "@astryxdesign/core/VStack";
 import { api } from "@/lib/api";
 import { CopyBlock, WithMe } from "@/components/AppShell";
 import { Confirm } from "@/components/Confirm";
+import cells from "@/components/Cells.module.css";
 import type { Invite, Me, Member } from "@/lib/types";
 
 function MembersBody({ me }: { me: Me }) {
@@ -21,7 +23,8 @@ function MembersBody({ me }: { me: Me }) {
   const [handle, setHandle] = useState("");
   const [email, setEmail] = useState("");
   const [editing, setEditing] = useState<{ member: Member; value: string } | null>(null);
-  const [link, setLink] = useState<string | null>(null);
+  const [link, setLink] = useState<{ handle: string; url: string } | null>(null);
+  const [cancelling, setCancelling] = useState<Invite | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [invites, setInvites] = useState<Invite[]>([]);
   const [removing, setRemoving] = useState<Member | null>(null);
@@ -52,13 +55,20 @@ function MembersBody({ me }: { me: Me }) {
     if (!target) return;
     const r = await api.removeMember(target.id);
     setError(r.error ?? null);
-    if (!r.error) await load();
+    if (r.error) return;
+    setLink((l) => (l?.handle === target.handle ? null : l));
+    await load();
   }
 
-  async function cancelInvite(code: string) {
-    const r = await api.cancelInvite(code);
+  async function cancelInvite() {
+    const target = cancelling;
+    setCancelling(null);
+    if (!target) return;
+    const r = await api.cancelInvite(target.code);
     setError(r.error ?? null);
-    if (!r.error) await load();
+    if (r.error) return;
+    setLink((l) => (l?.handle === target.handle ? null : l));
+    await load();
   }
 
   async function invite() {
@@ -76,7 +86,8 @@ function MembersBody({ me }: { me: Me }) {
       return;
     }
     setError(null);
-    setLink(`${window.location.origin}${r.url}`);
+    // The server stores handles lower-cased, and the pending invites come back that way.
+    setLink({ handle: h.toLowerCase(), url: `${window.location.origin}${r.url}` });
     setHandle("");
     setEmail("");
     await load();
@@ -96,59 +107,61 @@ function MembersBody({ me }: { me: Me }) {
     <VStack gap={4}>
       <Heading level={1}>Members</Heading>
       {error && <Banner status="error" title={error} />}
-      <Table
-        data={members}
-        idKey="id"
-        columns={[
-          {
-            key: "handle",
-            header: "Handle",
-            renderCell: (x: Member) =>
-              x.removed ? (
-                <HStack gap={2}>
-                  <Text color="secondary">{x.handle}</Text>
-                  <Badge label="removed" />
-                </HStack>
-              ) : x.handle === me.handle ? (
-                <HStack gap={2} align="center">
+      <div className={cells.wide}>
+        <Table
+          data={members}
+          idKey="id"
+          columns={[
+            {
+              key: "handle",
+              header: "Handle",
+              renderCell: (x: Member) =>
+                x.removed ? (
+                  <HStack gap={2}>
+                    <Text color="secondary">{x.handle}</Text>
+                    <Badge label="removed" />
+                  </HStack>
+                ) : x.handle === me.handle ? (
+                  <HStack gap={2} align="center">
+                    <Text>{x.handle}</Text>
+                    <Badge label="you" />
+                  </HStack>
+                ) : (
                   <Text>{x.handle}</Text>
-                  <Badge label="you" />
-                </HStack>
-              ) : (
-                <Text>{x.handle}</Text>
-              ),
-          },
-          { key: "email", header: "Email" },
-          { key: "role", header: "Role" },
-          {
-            key: "id",
-            header: "",
-            renderCell: (x: Member) =>
-              x.removed || x.handle === me.handle ? null : (
-                <HStack gap={2}>
-                  {x.locked ? (
-                    <>
-                      <Text>Locked</Text>
-                      <Button label="Unlock" size="sm" clickAction={() => unlock(x.id)} />
-                    </>
-                  ) : (
-                    <Button label="Lock" variant="destructive" size="sm" clickAction={() => lock(x.id)} />
-                  )}
-                  <Button
-                    label="Email"
-                    size="sm"
-                    aria-label={`Edit email of ${x.handle}`}
-                    clickAction={() => setEditing({ member: x, value: x.email })}
-                  />
-                  <Button label="Remove" variant="destructive" size="sm" clickAction={() => setRemoving(x)} />
-                </HStack>
-              ),
-          },
-        ]}
-        emptyState={<Empty>No members yet</Empty>}
-      />
+                ),
+            },
+            { key: "email", header: "Email" },
+            { key: "role", header: "Role" },
+            {
+              key: "id",
+              header: "",
+              renderCell: (x: Member) =>
+                x.removed || x.handle === me.handle ? null : (
+                  <HStack gap={2}>
+                    {x.locked ? (
+                      <>
+                        <Text>Locked</Text>
+                        <Button label="Unlock" size="sm" clickAction={() => unlock(x.id)} />
+                      </>
+                    ) : (
+                      <Button label="Lock" variant="destructive" size="sm" clickAction={() => lock(x.id)} />
+                    )}
+                    <Button
+                      label="Email"
+                      size="sm"
+                      aria-label={`Edit email of ${x.handle}`}
+                      clickAction={() => setEditing({ member: x, value: x.email })}
+                    />
+                    <Button label="Remove" variant="destructive" size="sm" onClick={() => setRemoving(x)} />
+                  </HStack>
+                ),
+            },
+          ]}
+          emptyState={<Empty>No members yet</Empty>}
+        />
+      </div>
       {editing && (
-        <HStack gap={2} align="end">
+        <HStack gap={2} align="end" wrap="wrap">
           <TextInput
             width="20rem"
             type="email"
@@ -161,28 +174,42 @@ function MembersBody({ me }: { me: Me }) {
           <Button label="Cancel" clickAction={() => setEditing(null)} />
         </HStack>
       )}
-      <HStack gap={2} align="end">
+      <HStack gap={2} align="end" wrap="wrap">
         <TextInput width="20rem" label="Invite handle" value={handle} onChange={setHandle} onEnter={invite} />
         <TextInput width="20rem" type="email" label="Invite email" value={email} onChange={setEmail} onEnter={invite} />
         <Button label="Create invite" variant="primary" clickAction={invite} />
       </HStack>
-      {link && <CopyBlock text={link} />}
+      {link && (
+        <VStack gap={1}>
+          <CopyBlock text={link.url} />
+          <Text color="secondary">Valid for 7 days, works once.</Text>
+        </VStack>
+      )}
       <Heading level={2}>Pending invites</Heading>
-      <Table
-        data={invites}
-        idKey="code"
-        columns={[
-          { key: "handle", header: "Handle" },
-          { key: "created", header: "Created" },
-          {
-            key: "code",
-            header: "",
-            renderCell: (i: Invite) => (
-              <Button label="Cancel" size="sm" clickAction={() => cancelInvite(i.code)} />
-            ),
-          },
-        ]}
-        emptyState={<Empty>No pending invites</Empty>}
+      <div className={cells.wide}>
+        <Table
+          data={invites}
+          idKey="code"
+          columns={[
+            { key: "handle", header: "Handle" },
+            { key: "created", header: "Created", renderCell: (i: Invite) => <Timestamp value={i.created} /> },
+            {
+              key: "code",
+              header: "",
+              renderCell: (i: Invite) => (
+                <Button label="Cancel invite" size="sm" onClick={() => setCancelling(i)} />
+              ),
+            },
+          ]}
+          emptyState={<Empty>No pending invites</Empty>}
+        />
+      </div>
+      <Confirm
+        title={cancelling ? `Cancel invite for ${cancelling.handle}` : null}
+        message="The invite link stops working."
+        confirmLabel="Cancel invite"
+        onConfirm={() => void cancelInvite()}
+        onClose={() => setCancelling(null)}
       />
       <Confirm
         title={removing ? `Remove ${removing.handle}` : null}

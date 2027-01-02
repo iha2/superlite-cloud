@@ -55,11 +55,27 @@ def _under(path: str, tree: str) -> bool:
     return path == tree or path.startswith(tree + "/")
 
 
+def _first_segments(app) -> set[str]:
+    """The first path segment of every route an app serves, through included routers and mounts."""
+    out: set[str] = set()
+    todo = list(getattr(app, "routes", []))
+    while todo:
+        r = todo.pop()
+        path = getattr(r, "path", None)
+        if path:
+            out.add(path.split("/")[1].lower())
+        else:  # an included router, or the mount at "/"
+            inner = getattr(r, "original_router", None) or getattr(r, "app", None)
+            todo.extend(getattr(inner, "routes", []))
+    return out
+
+
 class _Front:
     """Routes /web/api to the cookie JSON app, pages and /_next to the web proxy, the rest to the bearer app.
 
     Before any of that: a request from the sandbox subnet is refused (agent code must not reach the API
     or a preview through the server), and a preview Host goes to the preview app, never to the web proxy.
+    A browser asking for a page neither app knows also goes to the web proxy, for its not-found page.
     """
 
     def __init__(self, api: FastAPI, web: FastAPI, proxy=None, preview_app=None, preview_domain: str = "",
@@ -67,6 +83,22 @@ class _Front:
         self.api, self.web, self.proxy = api, web, proxy
         self.preview_app, self.preview_domain = preview_app, preview_domain
         self.subnet = ipaddress.ip_network(sandbox_subnet, strict=False) if sandbox_subnet else None
+        self.served = _first_segments(api) | _first_segments(web)
+
+    def _is_unknown_page(self, scope) -> bool:
+        """A browser navigation (GET, asks for HTML, no Authorization) to a path no Python app serves."""
+        if scope.get("method") not in ("GET", "HEAD"):
+            return False
+        headers = {k.lower(): v for k, v in scope.get("headers", [])}
+        if b"authorization" in headers or b"text/html" not in headers.get(b"accept", b""):
+            return False
+        path = scope["path"]
+        if not path.startswith("/"):
+            return False  # "*" or empty: not a page
+        parts = path.split("/")[1:]
+        if "\\" in path or "." in parts or ".." in parts or (parts[0] == "" and path != "/"):
+            return False  # could resolve to an API path further on
+        return parts[0].lower() not in self.served
 
     def _from_sandbox(self, scope) -> bool:
         if self.subnet is None:
@@ -103,7 +135,8 @@ class _Front:
             path = scope["path"]
             if _under(path, WEB_API) or path == "/internal/preview-ask":
                 return await self.web(scope, receive, send)
-            if self.proxy is not None and (path in PAGE_EXACT or any(_under(path, t) for t in PAGE_TREES)):
+            if self.proxy is not None and (path in PAGE_EXACT or any(_under(path, t) for t in PAGE_TREES)
+                                           or self._is_unknown_page(scope)):
                 return await self.proxy(scope, receive, send)
         await self.api(scope, receive, send)
 

@@ -10,11 +10,13 @@ import { HStack } from "@astryxdesign/core/HStack";
 import { Link } from "@astryxdesign/core/Link";
 import { Table } from "@astryxdesign/core/Table";
 import { Tab, TabList } from "@astryxdesign/core/TabList";
+import { Timestamp } from "@astryxdesign/core/Timestamp";
+import cells from "@/components/Cells.module.css";
 import { Empty } from "@/components/Empty";
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { VStack } from "@astryxdesign/core/VStack";
-import { opApi, type OpDetail } from "@/lib/apiOperator";
+import { opApi, type OpAuditEntry, type OpDetail } from "@/lib/apiOperator";
 import { DeleteWorkspaceDialog, RemoveMemberDialog } from "@/components/ConfirmDialogs";
 import { CopyBlock, WithMe } from "@/components/AppShell";
 import { RunsTable } from "@/components/RunsTable";
@@ -80,7 +82,12 @@ function Drill({ wid }: { wid: string }) {
       <HStack gap={3} align="center">
         <Link href="/operator">Workspaces</Link>
         <Heading level={1}>{data.name ?? wid}</Heading>
-        {data.deleted_at && <Badge variant="error" label={`Deleted · purges ${(data.purge_at ?? "").slice(0, 10)}`} />}
+        {data.deleted_at && <Badge variant="error" label="Deleted" />}
+        {data.deleted_at && data.purge_at && (
+          <Text>
+            purges <Timestamp value={data.purge_at} format="date" type="inherit" color="inherit" />
+          </Text>
+        )}
         {data.deleted_at && (
           <Button label="Undo" size="sm" aria-label={`Undo delete ${data.name ?? wid}`} clickAction={() => run(() => opApi.restoreWorkspace(wid))} />
         )}
@@ -93,83 +100,92 @@ function Drill({ wid }: { wid: string }) {
       </TabList>
       {tab === "members" && (
         <VStack gap={3}>
-          <Table
-            data={data.members}
-            idKey="id"
-            columns={[
-              { key: "handle", header: "Handle" },
-              { key: "email", header: "Email" },
-              { key: "role", header: "Role" },
-              {
-                key: "id",
-                header: "",
-                renderCell: (m: Member) => (
-                  <HStack gap={2}>
-                    <Button
-                      label={m.role === "admin" ? "Make member" : "Make admin"}
-                      size="sm"
-                      aria-label={`${m.role === "admin" ? "Make member" : "Make admin"} ${m.handle}`}
-                      clickAction={() => run(() => opApi.setRole(wid, m.id, m.role === "admin" ? "member" : "admin"))}
-                    />
-                    {m.locked ? (
-                      <>
-                        <Text>Locked</Text>
-                        <Button
-                          label="Unlock"
-                          size="sm"
-                          aria-label={`Unlock ${m.handle}`}
-                          clickAction={() => run(() => opApi.unlock(wid, m.id))}
-                        />
-                      </>
-                    ) : (
+          <div className={cells.wide}>
+            <Table
+              data={data.members}
+              idKey="id"
+              columns={[
+                { key: "handle", header: "Handle" },
+                { key: "email", header: "Email" },
+                { key: "role", header: "Role" },
+                {
+                  key: "id",
+                  header: "",
+                  renderCell: (m: Member) => (
+                    <HStack gap={2}>
                       <Button
-                        label="Lock"
+                        label={m.role === "admin" ? "Make member" : "Make admin"}
+                        size="sm"
+                        aria-label={`${m.role === "admin" ? "Make member" : "Make admin"} ${m.handle}`}
+                        clickAction={() => run(() => opApi.setRole(wid, m.id, m.role === "admin" ? "member" : "admin"))}
+                      />
+                      {m.locked ? (
+                        <>
+                          <Text>Locked</Text>
+                          <Button
+                            label="Unlock"
+                            size="sm"
+                            aria-label={`Unlock ${m.handle}`}
+                            clickAction={() => run(() => opApi.unlock(wid, m.id))}
+                          />
+                        </>
+                      ) : (
+                        <Button
+                          label="Lock"
+                          variant="destructive"
+                          size="sm"
+                          aria-label={`Lock ${m.handle}`}
+                          clickAction={() => run(() => opApi.lock(wid, m.id))}
+                        />
+                      )}
+                      <Button
+                        label="Remove"
                         variant="destructive"
                         size="sm"
-                        aria-label={`Lock ${m.handle}`}
-                        clickAction={() => run(() => opApi.lock(wid, m.id))}
+                        aria-label={`Remove ${m.handle}`}
+                        onClick={() => setRemoving(m)}
                       />
-                    )}
-                    <Button
-                      label="Remove"
-                      variant="destructive"
-                      size="sm"
-                      aria-label={`Remove ${m.handle}`}
-                      clickAction={() => setRemoving(m)}
-                    />
-                  </HStack>
-                ),
-              },
-            ]}
-            emptyState={<Empty>No members yet</Empty>}
-          />
-          <HStack gap={2} align="end">
+                    </HStack>
+                  ),
+                },
+              ]}
+              emptyState={<Empty>No members yet</Empty>}
+            />
+          </div>
+          <HStack gap={2} align="end" wrap="wrap">
             <TextInput width="20rem" label="Invite handle" value={handle} onChange={setHandle} onEnter={invite} />
             <TextInput width="20rem" type="email" label="Invite email" value={email} onChange={setEmail} onEnter={invite} />
             <Button label="Create invite" variant="primary" clickAction={invite} />
           </HStack>
-          {link && <CopyBlock text={link} />}
+          {link && (
+            <>
+              <CopyBlock text={link} />
+              <Text color="secondary">Valid for 7 days, works once.</Text>
+            </>
+          )}
         </VStack>
       )}
       {tab === "runs" && (
         <RunsTable runs={data.runs} hrefFor={(r) => `/operator/${encodeURIComponent(wid)}/runs/${encodeURIComponent(r.id)}`} />
       )}
       {tab === "audit" && (
-        <Table
-          data={data.audit.map((a, i) => ({ ...a, i }))}
-          idKey="i"
-          columns={[
-            { key: "at", header: "When" },
-            { key: "actor", header: "Actor" },
-            { key: "action", header: "Action" },
-            { key: "target", header: "Target" },
-          ]}
-          emptyState={<Empty>No audit entries yet</Empty>}
-        />
+        <div className={cells.wide}>
+          <Table
+            data={data.audit.map((a, i) => ({ ...a, i }))}
+            idKey="i"
+            columns={[
+              { key: "at", header: "When", renderCell: (a: OpAuditEntry) => <Timestamp value={a.at} format="date_time" /> },
+              { key: "actor", header: "Actor", renderCell: (a: OpAuditEntry) => <Text>{a.actor_name ?? a.actor}</Text> },
+              { key: "action", header: "Action" },
+              { key: "target", header: "Target", renderCell: (a: OpAuditEntry) => <Text>{a.target_name ?? a.target}</Text> },
+            ]}
+            emptyState={<Empty>No audit entries yet</Empty>}
+          />
+        </div>
       )}
       {!data.deleted_at && (
         <HStack gap={2}>
-          <Button label="Delete workspace" variant="destructive" clickAction={() => setDeleting(true)} />
+          <Button label="Delete workspace" variant="destructive" onClick={() => setDeleting(true)} />
         </HStack>
       )}
       <RemoveMemberDialog

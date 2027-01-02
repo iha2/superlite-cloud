@@ -12,6 +12,7 @@ import { Empty } from "@/components/Empty";
 import { Text } from "@astryxdesign/core/Text";
 import { VStack } from "@astryxdesign/core/VStack";
 import { CopyBlock, WithMe } from "@/components/AppShell";
+import cells from "@/components/Cells.module.css";
 import { analyticsApi, type Group } from "@/lib/apiAnalytics";
 import { wsApi } from "@/lib/apiWorkspace";
 import type { Lesson, Stats } from "@/lib/types";
@@ -35,6 +36,7 @@ const ymd = (t: number) => new Date(t).toISOString().slice(0, 10);
 const money = (c: number | null) => (c === null ? "\u2014" : `$${c.toFixed(2)}`);
 const sum = (gs: Group[], f: (g: Group) => number) => gs.reduce((n, g) => n + f(g), 0);
 const pct = (n: number) => `${Math.round(n * 100)}%`;
+const minutes = (n: number | undefined) => (n === undefined ? "-" : `${Math.round(n * 10) / 10} min`);
 
 function InsightsBody({ isAdmin, workspace }: { isAdmin: boolean; workspace: string }) {
   const [range, setRange] = useState<Range>("30d");
@@ -91,6 +93,7 @@ function InsightsBody({ isAdmin, workspace }: { isAdmin: boolean; workspace: str
         ["Failed", String(sum(agents, (g) => g.failed))],
         ["Cancelled", String(sum(agents, (g) => g.cancelled))],
         ["Total minutes", String(Math.round(sum(agents, (g) => g.total_min)))],
+        ["Median", minutes(stats?.median_min)],
         ["Cost", costs.length ? money(costs.reduce((n, c) => n + c, 0)) : "\u2014"],
       ]
     : [];
@@ -118,7 +121,7 @@ function InsightsBody({ isAdmin, workspace }: { isAdmin: boolean; workspace: str
       {denied && <Banner status="error" title={denied} />}
       {agents && !denied && (
         <>
-          <HStack gap={6}>
+          <HStack gap={6} wrap="wrap">
             {totals.map(([k, v]) => (
               <VStack key={k}>
                 <Text color="secondary">{k}</Text>
@@ -127,104 +130,120 @@ function InsightsBody({ isAdmin, workspace }: { isAdmin: boolean; workspace: str
             ))}
           </HStack>
           <Heading level={2}>By agent</Heading>
-          <Table
-            data={agents}
-            idKey="key"
-            columns={[
-              { key: "key", header: "Agent" },
-              { key: "runs", header: "Runs" },
-              { key: "done", header: "Done" },
-              { key: "total_min", header: "Minutes" },
-              { key: "cost_usd", header: "Cost", renderCell: (a: Group) => <Text>{money(a.cost_usd)}</Text> },
-            ]}
-            emptyState={<Empty>No agent runs in this range</Empty>}
-          />
+          <div className={cells.wide}>
+            <Table
+              data={agents}
+              idKey="key"
+              columns={[
+                { key: "key", header: "Agent" },
+                { key: "runs", header: "Runs" },
+                { key: "done", header: "Done" },
+                { key: "total_min", header: "Minutes" },
+                {
+                  key: "median",
+                  header: "Median",
+                  renderCell: (a: Group) => <Text>{minutes(stats?.by_agent.find((s) => s.agent === a.key)?.median_min)}</Text>,
+                },
+                { key: "cost_usd", header: "Cost", renderCell: (a: Group) => <Text>{money(a.cost_usd)}</Text> },
+              ]}
+              emptyState={<Empty>No agent runs in this range</Empty>}
+            />
+          </div>
           <Heading level={2}>{`By ${by}`}</Heading>
-          <Table
-            data={rows}
-            idKey="key"
-            columns={[
-              { key: "key", header: BYS.find((x) => x.value === by)!.label },
-              { key: "runs", header: "Runs" },
-              { key: "done", header: "Done" },
-              { key: "done_rate", header: "Done rate", renderCell: (g: Group) => <Text>{pct(g.done_rate)}</Text> },
-              { key: "total_min", header: "Minutes" },
-              { key: "cost_usd", header: "Cost", renderCell: (g: Group) => <Text>{money(g.cost_usd)}</Text> },
-            ]}
-            emptyState={<Empty>No runs in this range</Empty>}
-          />
+          <div className={cells.wide}>
+            <Table
+              data={rows}
+              idKey="key"
+              columns={[
+                { key: "key", header: BYS.find((x) => x.value === by)!.label },
+                { key: "runs", header: "Runs" },
+                { key: "done", header: "Done" },
+                { key: "done_rate", header: "Done rate", renderCell: (g: Group) => <Text>{pct(g.done_rate)}</Text> },
+                { key: "total_min", header: "Minutes" },
+                { key: "cost_usd", header: "Cost", renderCell: (g: Group) => <Text>{money(g.cost_usd)}</Text> },
+              ]}
+              emptyState={<Empty>No runs in this range</Empty>}
+            />
+          </div>
           <HStack gap={3} align="center">
             <Link href={analyticsApi.csvUrl({ ...range_, group_by: by })}>Download CSV</Link>
           </HStack>
           <Heading level={2}>Pull this from a script</Heading>
           <CopyBlock text={analyticsApi.curl({ ...range_, group_by: by }, origin)} />
           <Heading level={2}>By tier</Heading>
-          <Table
-            data={stats?.by_tier ?? []}
-            idKey="tier"
-            columns={[
-              { key: "tier", header: "Tier" },
-              { key: "tasks", header: "Tasks" },
-              {
-                key: "first_pass",
-                header: "First pass",
-                renderCell: (t) => <Text>{Math.round(t.first_pass * 100)}%</Text>,
-              },
-              { key: "avg_min", header: "Avg min" },
-            ]}
-            emptyState={<Empty>No tiered tasks in this range</Empty>}
-          />
+          <Text color="secondary">First pass: finished by the first agent that took the task.</Text>
+          <div className={cells.wide}>
+            <Table
+              data={stats?.by_tier ?? []}
+              idKey="tier"
+              columns={[
+                { key: "tier", header: "Tier" },
+                { key: "tasks", header: "Tasks" },
+                {
+                  key: "first_pass",
+                  header: "First pass",
+                  renderCell: (t) => <Text>{Math.round(t.first_pass * 100)}%</Text>,
+                },
+                { key: "avg_min", header: "Avg min", renderCell: (t) => <Text>{t.avg_min.toFixed(1)}</Text> },
+              ]}
+              emptyState={<Empty>No tiered tasks in this range</Empty>}
+            />
+          </div>
           <Heading level={2}>People</Heading>
-          <Table
-            data={people}
-            idKey="key"
-            columns={[
-              {
-                key: "key",
-                header: "Person",
-                renderCell: (p: Group) => <Text>{p.removed ? `${p.key} (removed)` : p.key}</Text>,
-              },
-              { key: "runs", header: "Started" },
-              { key: "done", header: "Done" },
-              { key: "done_rate", header: "Done rate", renderCell: (p: Group) => <Text>{pct(p.done_rate)}</Text> },
-              { key: "total_min", header: "Time (min)" },
-              { key: "pushed", header: "Pushed" },
-            ]}
-            emptyState={<Empty>No people yet</Empty>}
-          />
+          <div className={cells.wide}>
+            <Table
+              data={people}
+              idKey="key"
+              columns={[
+                {
+                  key: "key",
+                  header: "Person",
+                  renderCell: (p: Group) => <Text>{p.removed ? `${p.key} (removed)` : p.key}</Text>,
+                },
+                { key: "runs", header: "Started" },
+                { key: "done", header: "Done" },
+                { key: "done_rate", header: "Done rate", renderCell: (p: Group) => <Text>{pct(p.done_rate)}</Text> },
+                { key: "total_min", header: "Time (min)" },
+                { key: "pushed", header: "Pushed" },
+              ]}
+              emptyState={<Empty>No people yet</Empty>}
+            />
+          </div>
         </>
       )}
       <Heading level={2}>Lessons</Heading>
-      <Table
-        data={lessons}
-        idKey="id"
-        columns={[
-          { key: "text", header: "Lesson" },
-          { key: "state", header: "State" },
-          { key: "from_run", header: "From run", renderCell: (l: Lesson) => <Text>{l.from_run ?? ""}</Text> },
-          {
-            key: "id",
-            header: "",
-            renderCell: (l: Lesson) =>
-              isAdmin ? (
-                <HStack gap={2}>
-                  {l.state === "pending" && (
-                    <Button label="Approve" size="sm" clickAction={() => act(() => wsApi.approveLesson(l.id))} />
-                  )}
-                  {l.state !== "withdrawn" && (
-                    <Button
-                      label="Withdraw"
-                      size="sm"
-                      variant="destructive"
-                      clickAction={() => act(() => wsApi.withdrawLesson(l.id))}
-                    />
-                  )}
-                </HStack>
-              ) : null,
-          },
-        ]}
-        emptyState={<Empty>No lessons yet</Empty>}
-      />
+      <div className={cells.wide}>
+        <Table
+          data={lessons}
+          idKey="id"
+          columns={[
+            { key: "text", header: "Lesson" },
+            { key: "state", header: "State" },
+            { key: "from_run", header: "From run", renderCell: (l: Lesson) => <Text>{l.from_run ?? ""}</Text> },
+            {
+              key: "id",
+              header: "",
+              renderCell: (l: Lesson) =>
+                isAdmin ? (
+                  <HStack gap={2}>
+                    {l.state === "pending" && (
+                      <Button label="Approve" size="sm" clickAction={() => act(() => wsApi.approveLesson(l.id))} />
+                    )}
+                    {l.state !== "withdrawn" && (
+                      <Button
+                        label="Withdraw"
+                        size="sm"
+                        variant="destructive"
+                        clickAction={() => act(() => wsApi.withdrawLesson(l.id))}
+                      />
+                    )}
+                  </HStack>
+                ) : null,
+            },
+          ]}
+          emptyState={<Empty>No lessons yet</Empty>}
+        />
+      </div>
     </VStack>
   );
 }

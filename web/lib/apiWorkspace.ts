@@ -1,6 +1,9 @@
 import { errOf, send, type Err } from "./http";
 import type { GitHost, GitHostSaved, Lesson, ProviderKey, Repo, RepoCheck, Stats, Webhook, WebhookEvent } from "./types";
 
+/** A branch a run pushed to one repo, newest first. */
+export type RepoBranch = { branch: string; run_id: string; run: string; at: string };
+
 const BASE = "/web/api";
 const call = (method: string, path: string, body?: unknown) => send(BASE + path, method, body);
 const list = async <T>(path: string): Promise<T[]> => {
@@ -11,6 +14,7 @@ const enc = encodeURIComponent;
 
 export const wsApi = {
   repos: () => list<Repo>("/repos"),
+  repoBranches: (url: string) => list<RepoBranch>(`/repo-branches?url=${enc(url)}`),
   async checkRepo(url: string): Promise<RepoCheck> {
     const r = await call("POST", "/repos/check", { url });
     if (r.ok) return r.json as RepoCheck;

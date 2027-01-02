@@ -1,8 +1,12 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
-import { render, screen, waitFor, fireEvent, cleanup } from "@testing-library/react";
+import { render, screen, waitFor, fireEvent, cleanup, within } from "@testing-library/react";
 import { Theme } from "@astryxdesign/core/theme";
 import { themes } from "../astryx-themes";
 import type { Repo, RunSummary } from "@/lib/types";
+
+// jsdom has no dialog methods.
+HTMLDialogElement.prototype.showModal = function (this: HTMLDialogElement) { this.setAttribute("open", ""); };
+HTMLDialogElement.prototype.close = function (this: HTMLDialogElement) { this.removeAttribute("open"); };
 
 const push = vi.fn();
 let params: { name: string[] } = { name: ["iha2", "superlite"] };
@@ -26,6 +30,7 @@ vi.mock("@/lib/apiWorkspace", () => ({
     addRepo: vi.fn(),
     recheckRepo: vi.fn(),
     removeRepo: vi.fn(),
+    repoBranches: vi.fn(async () => []),
   },
 }));
 
@@ -342,6 +347,7 @@ describe("repos", () => {
     w.removeRepo.mockResolvedValue({ error: "repo has live runs" });
     wrap(<Repos />);
     fireEvent.click((await screen.findAllByRole("button", { name: "Remove" }))[0]);
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Remove" }));
     await waitFor(() => expect(w.removeRepo).toHaveBeenCalledWith("https://github.com/iha2/superlite"));
     expect(await screen.findByText("repo has live runs")).toBeTruthy();
   });

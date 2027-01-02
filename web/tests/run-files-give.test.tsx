@@ -11,6 +11,7 @@ vi.mock("next/navigation", () => ({
 }));
 vi.mock("@/components/AppShell", () => ({
   AppShell: ({ children }: { children: React.ReactNode }) => <main>{children}</main>,
+  CopyBlock: ({ text }: { text: string }) => <code>{text}</code>,
 }));
 vi.mock("@/lib/api", () => ({
   api: { me: vi.fn(), run: vi.fn(), plans: vi.fn(), approve: vi.fn(), respond: vi.fn(), cancel: vi.fn(), nudge: vi.fn(), share: vi.fn(), unshare: vi.fn() },
@@ -64,24 +65,26 @@ function setup(run: Partial<RunDetail>, role: "admin" | "member" = "member") {
     </Theme>,
   );
 }
-const tab = async (name: string) => fireEvent.click(await screen.findByRole("tab", { name }));
+// The Files tab carries a count once the list is in.
+const tab = async (name: string) =>
+  fireEvent.click(await screen.findByRole("tab", { name: new RegExp(`^${name}`) }));
 
 beforeEach(() => vi.clearAllMocks());
 afterEach(cleanup);
 
 describe("run files and give", () => {
   it("tabs_by_access", async () => {
-    const names = () => screen.getAllByRole("tab").map(label);
+    const names = () => screen.getAllByRole("tab").map((t) => label(t).replace(/ \(\d+\)$/, ""));
     setup({ access: "owner" });
     await screen.findByRole("tab", { name: "Sharing" });
     expect(names()).toEqual(["Overview", "Plan", "Files", "Feed", "Sharing"]);
     cleanup();
     setup({ access: "edit" });
-    await screen.findByRole("tab", { name: "Files" });
+    await screen.findByRole("tab", { name: /^Files/ });
     expect(names()).toEqual(["Overview", "Plan", "Files", "Feed"]);
     cleanup();
     setup({ access: "view" });
-    await screen.findByRole("tab", { name: "Files" });
+    await screen.findByRole("tab", { name: /^Files/ });
     expect(names()).toEqual(["Overview", "Plan", "Files", "Feed"]);
     cleanup();
     setup({ access: "none" });
@@ -103,7 +106,7 @@ describe("run files and give", () => {
     const view = setup({});
     await tab("Files");
     await screen.findByText("2 changed files");
-    expect(runsApi.files).toHaveBeenCalledTimes(1);
+    expect(runsApi.files).toHaveBeenCalledTimes(1); // the panel's list; a running run is not counted
 
     m(api.run).mockResolvedValue({ ...base, status: "done" });
     m(useRunFeed).mockReturnValue({
@@ -116,7 +119,7 @@ describe("run files and give", () => {
       </Theme>,
     );
 
-    await waitFor(() => expect(runsApi.files).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(runsApi.files).toHaveBeenCalledTimes(3)); // the list again, and now the count
   });
 
   it("diff_stale_response_ignored", async () => {
@@ -182,7 +185,7 @@ describe("run files and give", () => {
 
   it("give_hidden_for_others", async () => {
     setup({ access: "edit" }, "member");
-    await screen.findByRole("tab", { name: "Files" });
+    await screen.findByRole("tab", { name: /^Files/ });
     expect(screen.queryByRole("button", { name: "Give…" })).toBeNull();
     cleanup();
     setup({ access: "edit" }, "admin");
@@ -226,11 +229,11 @@ describe("run files and give", () => {
 
   it("delete_hidden_while_live_or_for_others", async () => {
     setup({ status: "running" });
-    await screen.findByRole("tab", { name: "Files" });
+    await screen.findByRole("tab", { name: /^Files/ });
     expect(screen.queryByRole("button", { name: "Delete run" })).toBeNull();
     cleanup();
     setup({ status: "done", access: "edit" }, "member");
-    await screen.findByRole("tab", { name: "Files" });
+    await screen.findByRole("tab", { name: /^Files/ });
     expect(screen.queryByRole("button", { name: "Delete run" })).toBeNull();
   });
 });

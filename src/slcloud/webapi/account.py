@@ -244,6 +244,16 @@ def _not_operator(store, who, member_id: str) -> None:
         raise ApiError(403, "forbidden")
 
 
+@router.get("/teammates")
+async def teammates(request: Request):
+    """Handles only, for any signed-in member: who a run can be shared with or given to."""
+    who = need_session(request)
+    rows = deps_of(request)["store"].query(
+        "SELECT handle FROM members WHERE workspace=? AND locked=0 AND COALESCE(removed,0)=0 ORDER BY handle",
+        (who.workspace,))
+    return [r["handle"] for r in rows]
+
+
 @router.get("/members")
 async def members_list(request: Request):
     who = need_admin(request)

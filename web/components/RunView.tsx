@@ -14,18 +14,21 @@ import { Card } from "@astryxdesign/core/Card";
 import { Dialog } from "@astryxdesign/core/Dialog";
 import { Link } from "@astryxdesign/core/Link";
 import { Markdown } from "@astryxdesign/core/Markdown";
+import { Timestamp } from "@astryxdesign/core/Timestamp";
 import { Tab, TabList } from "@astryxdesign/core/TabList";
-import { AppShell } from "@/components/AppShell";
+import { AppShell, CopyBlock } from "@/components/AppShell";
+import { Confirm } from "@/components/Confirm";
 import { RunFeed, safePrUrl } from "@/components/RunFeed";
-import { runHint, runLabel } from "@/components/RunsTable";
+import { runHint, runLabel, statusVariant } from "@/components/RunsTable";
 import { SharingPanel } from "@/components/SharingPanel";
 import { FilesPanel } from "@/components/FilesPanel";
 import { GiveDialog } from "@/components/GiveDialog";
 import { api } from "@/lib/api";
+import { runsApi } from "@/lib/apiRuns";
 import { opRunClient, userRunClient, type RunClient } from "@/lib/runClient";
 import { useRunFeed } from "@/lib/sse";
 import { useMe } from "@/lib/useMe";
-import type { PlanDoc, RunDetail } from "@/lib/types";
+import type { PlanDoc, RunDetail, RunEvent } from "@/lib/types";
 
 type TabId = "overview" | "plan" | "files" | "feed" | "sharing";
 const TAB_LABEL: Record<TabId, string> = {
@@ -164,6 +167,59 @@ function DeleteRun({ runRef, remove, onDeleted }: { runRef: string; remove: RunC
   );
 }
 
+function RunTitle({ run }: { run: RunDetail }) {
+  return (
+    <Stack direction="horizontal" gap={2} align="center">
+      <Heading level={1}>{run.name}</Heading>
+      <span title={runHint(run)}>
+        <Badge label={runLabel(run)} variant={statusVariant(run.status)} className={styles.square} />
+      </span>
+    </Stack>
+  );
+}
+
+function RunMeta({ run }: { run: RunDetail }) {
+  return (
+    <>
+      <Text type="supporting">
+        {`Started by ${run.started_by} · owned by ${run.owner_handle} · ${run.repo} · ${run.agent}`}
+      </Text>
+      <Stack direction="horizontal" gap={2} align="center">
+        {run.created ? (
+          <>
+            <Text type="supporting">Started</Text>
+            <Timestamp value={run.created} />
+          </>
+        ) : null}
+        {run.updated ? (
+          <>
+            <Text type="supporting">Updated</Text>
+            <Timestamp value={run.updated} />
+          </>
+        ) : null}
+      </Stack>
+    </>
+  );
+}
+
+// A nudge sent from this page; `after` is the newest event id known when it was sent.
+type SentNudge = { key: number; text: string; after: number };
+
+// The sent nudges that no later nudge event answers; each event answers at most one. The server may change the
+// text (redacted, cut), so your own event, or one naming nobody, that matches no text answers the oldest.
+function unanswered(sent: SentNudge[], events: RunEvent[], handle: string): SentNudge[] {
+  let left = sent;
+  for (const e of events) {
+    // A nudge to a run that had just ended reopens it, and the server then says `reopened` instead.
+    if (e.kind !== "nudge" && e.kind !== "reopened") continue;
+    const newer = left.filter((n) => e.id > n.after);
+    const hit =
+      newer.find((n) => n.text === e.data.text) ?? (!e.data.by || e.data.by === handle ? newer[0] : undefined);
+    if (hit) left = left.filter((n) => n !== hit);
+  }
+  return left;
+}
+
 /** The run detail view. With `ws` (a workspace id) it is an operator's view of a run in that workspace: no files, sharing or give. */
 export function RunView({ ws }: { ws?: string }) {
   const router = useRouter();
@@ -177,6 +233,9 @@ export function RunView({ ws }: { ws?: string }) {
   const [error, setError] = useState<string | null>(null);
   const [nudge, setNudge] = useState("");
   const [answer, setAnswer] = useState("");
+  const [sent, setSent] = useState<SentNudge[]>([]);
+  const [asking, setAsking] = useState(false);
+  const [fileCount, setFileCount] = useState<{ ref: string; n: number } | null>(null);
   const [tab, setTab] = useState<TabId>("overview");
   const tabsId = useId();
 
@@ -189,6 +248,29 @@ export function RunView({ ws }: { ws?: string }) {
     },
     [ref, client],
   );
+  // Bumped by a ref or client change: an action answered after it is not this page's any more.
+  const sentFor = useRef(0);
+  const sentKey = useRef(0);
+  useEffect(
+    () => () => {
+      sentFor.current += 1;
+    },
+    [ref, client],
+  );
+  // Another run in the same page: nothing of the previous one is shown, typed into it or asked about it. Done
+  // while rendering, so no effect sees the old run's access under the new ref.
+  const [shownRef, setShownRef] = useState(ref);
+  if (shownRef !== ref) {
+    setShownRef(ref);
+    setRun(null);
+    setPlans([]);
+    setLoaded(false);
+    setError(null);
+    setNudge("");
+    setAnswer("");
+    setSent([]);
+    setAsking(false);
+  }
   // `row`: the run as just fetched, so it is not asked for twice.
   const load = useCallback(async (row?: RunDetail) => {
     const mine = ++generation.current;
@@ -244,6 +326,35 @@ export function RunView({ ws }: { ws?: string }) {
     };
   }, [finished, run?.status, run?.updated, run?.last_event, client, ref, load]);
 
+  // The Files tab's count; an operator view has no Files tab. Asked only when the run has files to show (done, or
+  // waiting on its plan): for one without any the server answers 404, which the browser logs as an error.
+  const countable = run?.status === "done" || (run?.status === "waiting" && run.waiting_on === "plan");
+  useEffect(() => {
+    if (ws || !canSee || !countable) return;
+    let live = true;
+    let failed = false;
+    void Promise.resolve(runsApi.files?.(ref, () => (failed = true))).then((f) => {
+      if (live && Array.isArray(f)) setFileCount(failed ? null : { ref, n: f.length });
+    });
+    return () => {
+      live = false;
+    };
+  }, [ref, ws, canSee, countable, run?.status]);
+
+  const ended = !!run && FINAL.includes(run.status);
+  useEffect(() => {
+    if (ended && sent.length > 0) setSent([]);
+  }, [ended, sent]);
+
+  // A run that ends takes its open question with it, so a reopen does not ask it again.
+  useEffect(() => {
+    if (ended) setAsking(false);
+  }, [ended]);
+
+  useEffect(() => {
+    if (run?.name) document.title = `${run.name} · Superlite Cloud`;
+  }, [run?.name]);
+
   const given = useCallback(
     async () => {
       const id = run?.id;
@@ -259,10 +370,28 @@ export function RunView({ ws }: { ws?: string }) {
   );
 
   const act = async (p: Promise<{ error?: string }>) => {
+    const mine = sentFor.current;
     const r = await p;
+    // `stale`: the page shows another run now, which this answer says nothing about.
+    if (mine !== sentFor.current) return { ...r, stale: true };
     setError(r.error ?? null);
     await load();
-    return r;
+    return { ...r, stale: false };
+  };
+
+  const sendNudge = async () => {
+    const mine = sentFor.current;
+    const text = nudge.trim(); // the server strips it, so the event carries it this way
+    const after = events.reduce((top, e) => Math.max(top, e.id), run?.last_event ?? 0);
+    const r = await act(
+      client.nudge(ref, nudge).then((res) => {
+        if (!res.error && mine === sentFor.current) {
+          setSent((cur) => [...cur, { key: ++sentKey.current, text, after }]);
+        }
+        return res;
+      }),
+    );
+    if (!r.error && !r.stale) setNudge("");
   };
 
   const body = () => {
@@ -271,14 +400,17 @@ export function RunView({ ws }: { ws?: string }) {
     if (run.access === "none") {
       return (
         <Stack gap={2}>
-          <Heading level={1}>{run.name}</Heading>
+          <RunTitle run={run} />
+          <RunMeta run={run} />
           <TabList value="overview" onChange={() => {}} hasDivider role="tablist">
             <Tab value="overview" label={TAB_LABEL.overview} panelId={`${tabsId}-overview`} />
           </TabList>
           <div id={`${tabsId}-overview`} role="tabpanel">
             <Stack gap={3}>
+              {run.step ? <Text>{`Step: ${run.step}`}</Text> : null}
+              {run.doing ? <Text>{run.doing}</Text> : null}
               <Text>{`Only ${run.owner_handle} and the people they share this run with can see its details.`}</Text>
-              {me?.role === "admin" && !ws ? <GiveDialog runRef={ref} onDone={given} /> : null}
+              {me?.role === "admin" && !ws ? <GiveDialog runRef={ref} owner={run.owner_handle} onDone={given} /> : null}
             </Stack>
           </div>
         </Stack>
@@ -290,25 +422,25 @@ export function RunView({ ws }: { ws?: string }) {
     const tabs: TabId[] = ws ? ["overview", "plan", "feed"] : ["overview", "plan", "files", "feed"];
     if (run.access === "owner" && !ws) tabs.push("sharing");
     const cur: TabId = tabs.includes(tab) ? tab : "overview";
+    const fetchCommand =
+      (run.status === "done" || run.status === "failed") && run.result?.fetch ? (
+        <Stack gap={1}>
+          <Text type="label">Result</Text>
+          <CopyBlock text={run.result.fetch} />
+        </Stack>
+      ) : null;
     return (
       <Stack gap={4}>
         <Stack direction="horizontal" gap={2} align="center" justify="between" data-testid="run-header">
-          <Stack direction="horizontal" gap={2} align="center">
-            <Heading level={1}>{run.name}</Heading>
-            <span title={runHint(run)}>
-              <Badge label={runLabel(run)} className={styles.square} />
-            </span>
-          </Stack>
+          <RunTitle run={run} />
           {canManage ? (
             <Stack direction="horizontal" gap={2} align="center" data-testid="run-header-actions">
-              {ws ? null : <GiveDialog runRef={ref} onDone={given} />}
+              {ws ? null : <GiveDialog runRef={ref} owner={run.owner_handle} onDone={given} />}
               {!active ? <DeleteRun runRef={ref} remove={client.remove} onDeleted={() => router.push(ws ? `/operator/${encodeURIComponent(ws)}` : "/runs")} /> : null}
             </Stack>
           ) : null}
         </Stack>
-        <Text type="supporting">
-          {`Started by ${run.started_by} · owned by ${run.owner_handle} · ${run.repo} · ${run.agent}`}
-        </Text>
+        <RunMeta run={run} />
         {(run.previews ?? []).length > 0 ? (
           <Stack gap={1} data-testid="run-previews">
             {(run.previews ?? []).map((pv) => (
@@ -324,7 +456,12 @@ export function RunView({ ws }: { ws?: string }) {
         ) : null}
         <TabList value={cur} onChange={(v: string) => setTab(v as TabId)} hasDivider role="tablist">
           {tabs.map((t) => (
-            <Tab key={t} value={t} label={TAB_LABEL[t]} panelId={`${tabsId}-${t}`} />
+            <Tab
+              key={t}
+              value={t}
+              label={t === "files" && fileCount?.ref === ref ? `${TAB_LABEL[t]} (${fileCount.n})` : TAB_LABEL[t]}
+              panelId={`${tabsId}-${t}`}
+            />
           ))}
         </TabList>
         <div id={`${tabsId}-${cur}`} role="tabpanel">
@@ -336,12 +473,7 @@ export function RunView({ ws }: { ws?: string }) {
               {safePrUrl(run.result?.pr_url) ? (
                 <Link href={run.result?.pr_url} target="_blank" rel="noopener noreferrer">Pull request</Link>
               ) : null}
-              {(run.status === "done" || run.status === "failed") && run.result?.fetch ? (
-                <Stack gap={1}>
-                  <Text type="label">Result</Text>
-                  <Text type="code">{run.result.fetch}</Text>
-                </Stack>
-              ) : null}
+              {fetchCommand}
               {run.status === "done" && run.result?.author ? (
                 <Stack gap={1}>
                   <Text type="label">Credit</Text>
@@ -356,9 +488,10 @@ export function RunView({ ws }: { ws?: string }) {
                   <Button
                     label="Send answer"
                     variant="primary"
+                    isDisabled={!answer.trim()}
                     onClick={async () => {
                       const r = await act(client.respond(ref, answer));
-                      if (!r.error) setAnswer("");
+                      if (!r.error && !r.stale) setAnswer("");
                     }}
                   />
                 </Stack>
@@ -368,7 +501,19 @@ export function RunView({ ws }: { ws?: string }) {
               ) : null}
               {canAct && active ? (
                 <Stack direction="horizontal" gap={2}>
-                  <Button label="Cancel run" variant="destructive" onClick={() => act(client.cancel(ref))} />
+                  <Button label="Cancel run" variant="destructive" onClick={() => setAsking(true)} />
+                  {asking ? (
+                    <Confirm
+                      title={`Cancel run ${run.name}?`}
+                      message="The agent stops, and a cancelled run cannot be reopened."
+                      confirmLabel="Stop run"
+                      onConfirm={() => {
+                        setAsking(false);
+                        void act(client.cancel(ref));
+                      }}
+                      onClose={() => setAsking(false)}
+                    />
+                  ) : null}
                 </Stack>
               ) : null}
             </Stack>
@@ -387,33 +532,39 @@ export function RunView({ ws }: { ws?: string }) {
                       ? "Review the plan above, then Approve"
                       : `Plan awaiting approval${run.plan ? `: ${run.plan}` : ""}`}
                   </Text>
-                  <Button label="Approve" variant="primary" onClick={() => act(client.approve(ref))} />
+                  <Stack direction="horizontal" gap={2}>
+                    <Button label="Approve" variant="primary" onClick={() => act(client.approve(ref))} />
+                  </Stack>
                 </Stack>
               ) : null}
             </Stack>
           ) : null}
-          {cur === "files" ? <FilesPanel runRef={ref} status={run.status} /> : null}
+          {cur === "files" ? (
+            <Stack gap={4}>
+              {fetchCommand}
+              <FilesPanel runRef={ref} status={run.status} />
+            </Stack>
+          ) : null}
           {cur === "feed" ? (
             <Stack gap={4}>
               <RunFeed events={events} open={open} />
+              {active
+                ? unanswered(sent, events, me?.handle ?? "").map((n) => (
+                    <Text key={n.key} type="supporting">{`Sent, waiting for the agent: ${n.text}`}</Text>
+                  ))
+                : null}
               {canAct && active ? (
                 <Stack gap={2}>
                   <TextArea label="Nudge text" value={nudge} onChange={setNudge} rows={2} />
                   <Stack direction="horizontal" gap={2}>
-                    <Button
-                      label="Send nudge"
-                      onClick={async () => {
-                        const r = await act(client.nudge(ref, nudge));
-                        if (!r.error) setNudge("");
-                      }}
-                    />
+                    <Button label="Send nudge" isDisabled={!nudge.trim()} onClick={() => void sendNudge()} />
                   </Stack>
                 </Stack>
               ) : null}
             </Stack>
           ) : null}
           {cur === "sharing" ? (
-            <SharingPanel runRef={ref} shares={run.shares ?? []} onChange={load} />
+            <SharingPanel runRef={ref} owner={run.owner_handle} shares={run.shares ?? []} onChange={load} />
           ) : null}
         </div>
       </Stack>
@@ -430,14 +581,14 @@ export function RunView({ ws }: { ws?: string }) {
   }
   return (
     <AppShell me={me}>
-      {ws ? (
-        <Stack gap={3}>
+      <Stack gap={3}>
+        {ws ? (
           <Link href={`/operator/${encodeURIComponent(ws)}`}>← Workspace</Link>
-          {body()}
-        </Stack>
-      ) : (
-        body()
-      )}
+        ) : (
+          <Link href="/runs">‹ Runs</Link>
+        )}
+        {body()}
+      </Stack>
     </AppShell>
   );
 }

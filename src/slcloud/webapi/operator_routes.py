@@ -10,6 +10,7 @@ import importlib
 import re
 import time
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -17,6 +18,7 @@ from starlette.concurrency import run_in_threadpool
 
 from slcloud import accounts, adapters, errors, members, runs as runsmod, runviews, setup, stream
 from slcloud.auth import Principal
+from slcloud.repos import display_url
 from slcloud.errors import BadRequest, BadTransition, Conflict, Forbidden, NotFound, Rejected
 
 from .account import invite_email
@@ -163,14 +165,40 @@ async def workspace_detail(request: Request, wid: str):
     ops = [r for r in store.query("SELECT * FROM tasks WHERE workspace=? ORDER BY created DESC LIMIT 50", (ws["id"],))]
     handles = {m["id"]: m["handle"] for m in ppl}
     as_op = _as_operator(who, ws)
-    runs = [runviews._summary(store, as_op, r, handles) for r in ops]
+    questions = runviews.open_questions(store, ws["id"])
+    runs = [runviews._summary(store, as_op, r, handles, questions=questions) for r in ops]
     audit = store.query("SELECT at, actor, action, target FROM audit WHERE workspace=? ORDER BY id DESC LIMIT 50",
                         (ws["id"],))
+    _name_audit(store, audit)
     return {"id": ws["id"], "name": ws["name"],
             "members": [{k: m[k] for k in ("id", "handle", "email", "role")}
                         | {"locked": bool(m["locked"]), "removed": bool(m["removed"])} for m in ppl],
             "runs": runs, "audit": audit,
             "deleted_at": ws.get("deleted_at"), "purge_at": ws.get("purge_at")}
+
+
+def _name_audit(store, rows: list[dict]) -> None:
+    """Add actor_name and target_name: a member's handle, a run's name or a webhook's host, else the id
+    (a repo URL target loses its credentials).
+
+    Members of any workspace: an actor may be the operator. A webhook shows its host only, never the URL."""
+    ids = list({r[k] for r in rows for k in ("actor", "target") if r[k]})
+    marks = ",".join("?" * len(ids))
+
+    def pairs(table: str, col: str) -> dict:
+        if not ids:
+            return {}
+        return {r["id"]: r[col] for r in store.query(f"SELECT id, {col} FROM {table} WHERE id IN ({marks})", ids)}
+
+    names = {**pairs("members", "handle"), **pairs("tasks", "name")}
+    for hook, url in pairs("webhooks", "url").items():
+        try:
+            names[hook] = urlsplit(url).hostname or hook
+        except ValueError:
+            pass
+    for r in rows:
+        r["actor_name"] = names.get(r["actor"], r["actor"])
+        r["target_name"] = names.get(r["target"], display_url(r["target"]))
 
 
 def _as_operator(who: Principal, ws: dict) -> Principal:
@@ -210,7 +238,7 @@ async def op_run_events(request: Request, wid: str, ref: str = "", after: int = 
         rows = store.query("SELECT status FROM tasks WHERE id=?", (tid,))
         return not rows or rows[0]["status"] in stream.TERMINAL
 
-    gen = stream.async_sse_lines(engine, tid, after, alive, run=task.name, finished=finished)
+    gen = stream.async_sse_lines(engine, tid, after, alive, run=task.name, finished=finished, stamp=True)
     return StreamingResponse(gen, media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
 
 
@@ -476,6 +504,12 @@ async def tokens(request: Request):
     if versions is None:
         from slcloud import inventory
         await run_in_threadpool(inventory.request, data_dir)
+    setters = list({r["set_by"] for r in rows.values() if r.get("set_by")}) if is_op else []
+    handles = {}
+    if setters:  # members of any workspace
+        marks = ",".join("?" * len(setters))
+        handles = {m["id"]: m["handle"] for m in
+                   d["store"].query(f"SELECT id, handle FROM members WHERE id IN ({marks})", setters)}
     for agent in setup.AGENTS:
         version = versions.get(agent) if versions is not None else None
         row = rows.get(_provider_of(agent))
@@ -486,6 +520,7 @@ async def tokens(request: Request):
         out.append({"agent": agent, "version": version or None, "installed": installed,
                     "masked": f"••••{row['tail']}" if row and is_op else None,
                     "set_by": row.get("set_by") if row and is_op else None,
+                    "set_by_name": handles.get(row.get("set_by"), row.get("set_by")) if row and is_op else None,
                     "tested_at": (row.get("tested_at") or row.get("set_at")) if row and is_op else None,
                     "ready": bool(row) and installed, "hint": hint})
     return out

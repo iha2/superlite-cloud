@@ -192,6 +192,12 @@ describe("settings", () => {
   });
 
   it("webhook_add_test_remove", async () => {
+    HTMLDialogElement.prototype.showModal = function (this: HTMLDialogElement) {
+      this.setAttribute("open", "");
+    };
+    HTMLDialogElement.prototype.close = function (this: HTMLDialogElement) {
+      this.removeAttribute("open");
+    };
     w.addWebhook.mockResolvedValue({});
     w.testWebhook.mockResolvedValue({ status: 200 });
     w.removeWebhook.mockResolvedValue({});
@@ -207,6 +213,7 @@ describe("settings", () => {
     await waitFor(() => expect(w.testWebhook).toHaveBeenCalledWith("wh_1"));
     expect(await screen.findByText("test 200")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Remove" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm remove" }));
     await waitFor(() => expect(w.removeWebhook).toHaveBeenCalledWith("wh_1"));
   });
 

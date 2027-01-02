@@ -6,15 +6,19 @@ import { Heading } from "@astryxdesign/core/Heading";
 import { Button } from "@astryxdesign/core/Button";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { Banner } from "@astryxdesign/core/Banner";
+import { Selector } from "@astryxdesign/core/Selector";
+import { TeammatePicks } from "@/components/GiveDialog";
 import { api } from "@/lib/api";
 import type { Share } from "@/lib/types";
 
 export function SharingPanel({
   runRef,
+  owner,
   shares,
   onChange,
 }: {
   runRef: string;
+  owner?: string;
   shares: Share[];
   onChange: () => void;
 }) {
@@ -31,6 +35,12 @@ export function SharingPanel({
       onChange();
     }
   };
+  // The shown level comes from props, so a refused change leaves the old one in place.
+  const change = async (h: string, level: "view" | "edit") => {
+    const r = await api.share(runRef, h, level);
+    setError(r.error ?? null);
+    if (!r.error) onChange();
+  };
   const remove = async (h: string) => {
     const r = await api.unshare(runRef, h);
     setError(r.error ?? null);
@@ -44,11 +54,28 @@ export function SharingPanel({
       {shares.length === 0 ? <Text type="supporting">Not shared with anyone.</Text> : null}
       {shares.map((s) => (
         <Stack key={s.handle} direction="horizontal" gap={2} align="center">
-          <Text>{`${s.handle} (${s.level})`}</Text>
+          <Text>{s.handle}</Text>
+          <Selector
+            label={`Level for ${s.handle}`}
+            isLabelHidden
+            size="sm"
+            options={["view", "edit"]}
+            value={s.level}
+            onChange={(v) => {
+              if (v && v !== s.level) void change(s.handle, v as "view" | "edit");
+            }}
+          />
           <Button label={`Remove ${s.handle}`} variant="ghost" size="sm" onClick={() => remove(s.handle)} />
         </Stack>
       ))}
       <TextInput label="Handle" value={handle} onChange={setHandle} />
+      <TeammatePicks
+        runRef={runRef}
+        owner={owner}
+        exclude={shares.map((s) => s.handle)}
+        typed={handle}
+        onPick={setHandle}
+      />
       <Stack direction="horizontal" gap={2}>
         <Button label="Add as viewer" onClick={() => add("view")} />
         <Button label="Add as editor" onClick={() => add("edit")} />

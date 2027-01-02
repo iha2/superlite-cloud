@@ -17,11 +17,12 @@ import { TextInput } from "@astryxdesign/core/TextInput";
 import { VStack } from "@astryxdesign/core/VStack";
 import { AppShell } from "@/components/AppShell";
 import { useMe } from "@/lib/useMe";
+import { factoryApi } from "@/lib/apiFactory";
 import { runsApi } from "@/lib/apiRuns";
 import { wsApi } from "@/lib/apiWorkspace";
 import type { Repo, RunCheck } from "@/lib/types";
 
-const AGENTS = ["claude", "codex"];
+const AGENTS = ["claude", "codex", "gemini", "cursor"];
 const CHECK_DELAY = 400;
 const startOf = (r?: Repo) => r?.start_branch ?? r?.default_branch ?? "";
 const sentence = (s: string) => `${s.replace(/[.\s]+$/, "")}.`;
@@ -44,6 +45,14 @@ export default function NewRunPage() {
   // The last finished check, tagged with the inputs it was for: an answer for other inputs never counts.
   const [checked, setChecked] = useState<{ key: string; result?: RunCheck; failed?: string } | null>(null);
   const [retry, setRetry] = useState(0);
+  const [missing, setMissing] = useState<string[]>([]);
+
+  useEffect(() => {
+    // Only a label: a workspace key may still serve an agent the factory lacks, so nothing is blocked.
+    factoryApi.tokens().then((list) => setMissing(list
+      .filter((t) => !t.installed && t.hint !== "worker inventory unavailable")
+      .map((t) => t.agent)));
+  }, []);
 
   useEffect(() => {
     const wanted = new URLSearchParams(window.location.search).get("repo");
@@ -108,7 +117,7 @@ export default function NewRunPage() {
       ...(branch || resolved ? { base: branch || resolved } : {}),
       agent,
       ...(name.trim() ? { name: name.trim() } : {}),
-      orchestrator: agent === "codex" ? "ai" : orchestrator,
+      orchestrator: agent === "claude" ? orchestrator : "ai",
       prompt,
     });
     setBusy(false);
@@ -141,7 +150,7 @@ export default function NewRunPage() {
           }))}
         />
         <TextInput label="Or paste a git URL" isOptional value={typed} onChange={typeRepo} />
-        <HStack gap={3} align="end">
+        <HStack gap={3} align="end" wrap="wrap">
           <TextInput label="Base branch" value={base} onChange={setEdited}
             placeholder={branch ? undefined : resolved || undefined} />
           <Selector
@@ -150,9 +159,9 @@ export default function NewRunPage() {
             onChange={(v) => {
               const next = v ?? "claude";
               setAgent(next);
-              if (next === "codex") setOrchestrator("ai");
+              if (next !== "claude") setOrchestrator("ai");
             }}
-            options={AGENTS.map((a) => ({ value: a, label: a }))}
+            options={AGENTS.map((a) => ({ value: a, label: missing.includes(a) ? `${a} (not installed)` : a }))}
           />
           <TextInput label="Name" isOptional value={name} onChange={setName} />
         </HStack>
@@ -170,11 +179,13 @@ export default function NewRunPage() {
         <RadioList
           label="Orchestrator"
           value={orchestrator}
-          onChange={(v) => setOrchestrator(agent === "codex" ? "ai" : v as "human" | "ai")}
+          onChange={(v) => setOrchestrator(agent === "claude" ? v as "human" | "ai" : "ai")}
           orientation="horizontal"
         >
-          {agent !== "codex" && <RadioListItem value="human" label="Human" />}
-          <RadioListItem value="ai" label="AI" />
+          {agent === "claude" && (
+            <RadioListItem value="human" label="Human" description="You approve the plan before it builds" />
+          )}
+          <RadioListItem value="ai" label="AI" description="Plans and builds on its own" />
         </RadioList>
         <TabList value={tab} onChange={(v) => setTab(v as "write" | "preview")} hasDivider>
           <Tab value="write" label="Write" />
@@ -194,6 +205,7 @@ export default function NewRunPage() {
             isDisabled={!ready}
             clickAction={start}
           />
+          <Button label="Cancel" href="/runs" />
         </HStack>
       </VStack>
     </AppShell>

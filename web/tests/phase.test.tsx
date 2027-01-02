@@ -10,6 +10,7 @@ vi.mock("next/navigation", () => ({
 }));
 vi.mock("@/components/AppShell", () => ({
   AppShell: ({ children }: { children: React.ReactNode }) => <main>{children}</main>,
+  CopyBlock: ({ text }: { text: string }) => <code>{text}</code>,
 }));
 vi.mock("@/lib/api", () => ({ api: { runs: vi.fn(), me: vi.fn(), run: vi.fn(), plans: vi.fn() } }));
 vi.mock("@/lib/apiWorkspace", () => ({ wsApi: { webhooks: vi.fn(async () => []) } }));

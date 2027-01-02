@@ -31,7 +31,14 @@ export function AppShell({ me, children }: { me: Me; children: React.ReactNode }
       contentPadding={8}
       topNav={
       <TopNav
-        heading={<TopNavHeading heading="Superlite Cloud" headingHref="/runs" />}
+        heading={
+          <TopNavHeading
+            // Empty alt: the name is beside it.
+            logo={<img src="/brand/superlite-cloud-logo.svg" alt="" className={styles.logo} />}
+            heading="Superlite Cloud"
+            headingHref="/runs"
+          />
+        }
         endContent={
           <HStack align="center" gap={2} className={styles.end} data-testid="nav-end">
             <DropdownMenu

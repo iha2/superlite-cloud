@@ -13,6 +13,7 @@ vi.mock("next/navigation", () => ({
 }));
 vi.mock("@/components/AppShell", () => ({
   AppShell: ({ children }: { children: React.ReactNode }) => <main>{children}</main>,
+  CopyBlock: ({ text }: { text: string }) => <code>{text}</code>,
 }));
 vi.mock("@/lib/api", () => ({ api: { me: vi.fn(), run: vi.fn(), plans: vi.fn() } }));
 const feed = vi.fn((..._a: unknown[]) => ({ events: [], open: true }));
@@ -48,6 +49,15 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+// jsdom has no dialog methods.
+const dialog = HTMLDialogElement.prototype as Partial<HTMLDialogElement>;
+dialog.showModal ??= function (this: HTMLDialogElement) {
+  this.setAttribute("open", "");
+};
+dialog.close ??= function (this: HTMLDialogElement) {
+  this.removeAttribute("open");
+};
+
 describe("operator run view", () => {
   it("client_uses_the_workspace_qualified_paths", async () => {
     const c = opRunClient("acme");
@@ -77,6 +87,7 @@ describe("operator run view", () => {
     expect(screen.queryByRole("button", { name: "Give…" })).toBeNull();
     expect(feed).toHaveBeenCalledWith("pat/csv_export", true, "acme", expect.anything());
     fireEvent.click(await screen.findByRole("button", { name: "Cancel run" }));
+    fireEvent.click(screen.getByRole("button", { name: "Stop run" }));
     await waitFor(() => expect(calls.some((x) => x.method === "POST" && x.url.endsWith("/cancel"))).toBe(true));
   });
 

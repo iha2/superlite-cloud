@@ -6,10 +6,11 @@ import type { RunDetail, RunEvent, RunSummary, Status, StatusEvent } from "./typ
 const FINAL: Status[] = ["done", "failed", "cancelled"];
 // EventSource delivers a named event only to a listener registered for that name, so every kind the
 // server emits must be listed: Capture (text, thinking, tool, file, status, agent), the worker (plan,
-// published, nudge, notice, result, question, rename, handback) and runs.give (given).
+// published, nudge, notice, result, question, rename, handback), runs.give (given) and Engine.reopen
+// (reopened).
 export const KINDS = [
   "status", "text", "thinking", "tool", "file", "agent",
-  "plan", "published", "nudge", "notice", "result", "question", "rename", "handback", "given",
+  "plan", "published", "nudge", "notice", "result", "question", "rename", "handback", "given", "reopened",
   "answer", "approve", "error", "share", "message", "preview", "pr",
 ];
 
@@ -152,11 +153,14 @@ export function useRunFeed(
     es.onopen = () => setOpen(true);
     const onEv = (kind: string) => (m: Event) => {
       const me = m as MessageEvent;
-      let data: Record<string, unknown> = {};
+      // EventSource reports a dropped connection as an "error" event too; that one carries no data.
+      if (typeof me.data !== "string") return;
+      let data: Record<string, unknown> = { text: me.data };
       try {
-        data = JSON.parse(me.data) as Record<string, unknown>;
+        const parsed: unknown = JSON.parse(me.data);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) data = parsed as Record<string, unknown>;
       } catch {
-        data = { text: String(me.data) };
+        // not JSON: shown as text
       }
       const id = Number(me.lastEventId);
       if (f.seen.has(id)) return;

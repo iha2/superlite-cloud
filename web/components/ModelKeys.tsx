@@ -5,6 +5,7 @@ import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { HStack } from "@astryxdesign/core/HStack";
 import { Text } from "@astryxdesign/core/Text";
+import { Timestamp } from "@astryxdesign/core/Timestamp";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { VStack } from "@astryxdesign/core/VStack";
 import { Confirm } from "@/components/Confirm";
@@ -50,6 +51,11 @@ export function ModelKeys({ isAdmin }: { isAdmin: boolean }) {
           {isAdmin ? (
             <>
               <Text>{k.masked ?? "not set \u00b7 runs use the factory token"}</Text>
+              {k.tested_at && (
+                <Text color="secondary">
+                  tested <Timestamp value={k.tested_at} />
+                </Text>
+              )}
               <TextInput
                 label={`${k.label} key`}
                 type="password"
@@ -64,7 +70,7 @@ export function ModelKeys({ isAdmin }: { isAdmin: boolean }) {
                 <Button
                   label={`Remove ${k.label}`}
                   variant="destructive"
-                  clickAction={() => setRemoving(k)}
+                  onClick={() => setRemoving(k)}
                 />
               )}
             </>

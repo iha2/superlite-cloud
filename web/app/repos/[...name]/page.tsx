@@ -1,21 +1,40 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { useParams } from "next/navigation";
+import { useParams, useRouter } from "next/navigation";
+import { Badge } from "@astryxdesign/core/Badge";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { Heading } from "@astryxdesign/core/Heading";
 import { HStack } from "@astryxdesign/core/HStack";
+import { Link } from "@astryxdesign/core/Link";
+import { Table } from "@astryxdesign/core/Table";
 import { Text } from "@astryxdesign/core/Text";
+import { Timestamp } from "@astryxdesign/core/Timestamp";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { VStack } from "@astryxdesign/core/VStack";
 import { AppShell } from "@/components/AppShell";
+import cells from "@/components/Cells.module.css";
+import { Confirm } from "@/components/Confirm";
+import { Empty } from "@/components/Empty";
 import { RunsTable } from "@/components/RunsTable";
-import { wsApi } from "@/lib/apiWorkspace";
-import { sameRepo } from "@/lib/repoName";
+import styles from "@/components/StatusBadge.module.css";
+import { wsApi, type RepoBranch } from "@/lib/apiWorkspace";
+import { canonicalRepo, sameRepo } from "@/lib/repoName";
 import { useRuns } from "@/lib/sse";
 import { useMe } from "@/lib/useMe";
 import type { Repo } from "@/lib/types";
+
+function Access({ repo }: { repo: Repo }) {
+  if (repo.error) return <Badge label={repo.error} variant="error" className={styles.square} />;
+  const label = (name: string, value: boolean | null) => `${name} ${value === null ? "unknown" : value ? "ok" : "no"}`;
+  return (
+    <HStack gap={1}>
+      <Badge label={label("read", repo.read)} variant={repo.read ? "success" : "neutral"} className={styles.square} />
+      <Badge label={label("push", repo.push)} variant={repo.push ? "success" : "neutral"} className={styles.square} />
+    </HStack>
+  );
+}
 
 export default function RepoDetailPage() {
   const params = useParams<{ name: string | string[] }>();
@@ -25,6 +44,9 @@ export default function RepoDetailPage() {
   const [repo, setRepo] = useState<Repo | null>(null);
   const [branch, setBranch] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [pushed, setPushed] = useState<{ url: string; list: RepoBranch[] } | null>(null);
+  const [removing, setRemoving] = useState(false);
+  const router = useRouter();
   const team = useRuns("team");
 
   const load = useCallback(() => {
@@ -40,6 +62,32 @@ export default function RepoDetailPage() {
     load();
   }, [load]);
 
+  const repoUrl = repo?.url;
+  useEffect(() => {
+    if (!repoUrl) return;
+    let live = true;
+    Promise.resolve()
+      .then(() => wsApi.repoBranches(repoUrl))
+      .then(
+        (list) => live && setPushed({ url: repoUrl, list }),
+        () => {}, // the section stays away when the list cannot be read
+      );
+    return () => {
+      live = false;
+    };
+  }, [repoUrl]);
+
+  async function recheck(url: string) {
+    const r = await wsApi.recheckRepo(url);
+    setError(r.error ?? null);
+    await load();
+  }
+  async function remove(url: string) {
+    const r = await wsApi.removeRepo(url);
+    if (r.error) setError(r.error);
+    else router.push("/repos");
+  }
+
   async function saveBranch(url: string) {
     const r = await wsApi.setStartBranch(url, branch.trim() || null);
     setError(r.error ?? null);
@@ -51,14 +99,31 @@ export default function RepoDetailPage() {
   return (
     <AppShell me={me}>
       <VStack gap={4}>
+        <HStack>
+          <Link href="/repos">‹ Repos</Link>
+        </HStack>
         <HStack gap={3} justify="between" align="center">
           <Heading level={1}>{name}</Heading>
-          <Button
-            label="New run here"
-            variant="primary"
-            href={`/runs/new?repo=${encodeURIComponent(repo?.url ?? name)}`}
-          />
+          <HStack gap={2}>
+            {repo && repo.source !== "history" && me.role === "admin" && (
+              <>
+                <Button label="Recheck" clickAction={() => recheck(repo.url)} />
+                <Button label="Remove" variant="destructive" onClick={() => setRemoving(true)} />
+              </>
+            )}
+            <Button
+              label="New run here"
+              variant="primary"
+              href={`/runs/new?repo=${encodeURIComponent(repo?.url ?? name)}`}
+            />
+          </HStack>
         </HStack>
+        {repo && <Access repo={repo} />}
+        {repo?.push === false && (
+          <Text color="secondary">
+            Runs cannot push here. Connect a git host in Settings. <Link href="/settings">Open Settings</Link>
+          </Text>
+        )}
         {repo && <Text color="secondary">Default branch {repo.default_branch ?? "unknown"}</Text>}
         {error && <Banner status="error" title={error} />}
         {repo && repo.source !== "history" && me.role === "admin" && (
@@ -77,6 +142,39 @@ export default function RepoDetailPage() {
           <Text color="secondary">Starting branch {repo.start_branch}</Text>
         )}
         <RunsTable runs={runs} />
+        {pushed && pushed.url === repoUrl && (
+          <>
+            <Heading level={2}>Pushed branches</Heading>
+            <div className={cells.wide}>
+              <Table
+                data={pushed.list}
+                idKey={(b: RepoBranch) => `${b.run_id} ${b.branch}`}
+                columns={[
+                  {
+                    key: "branch",
+                    header: "Branch",
+                    renderCell: (b: RepoBranch) => <Link href={`/runs/${encodeURIComponent(b.run_id)}`}>{b.branch}</Link>,
+                  },
+                  { key: "run", header: "Run" },
+                  { key: "at", header: "Pushed", renderCell: (b: RepoBranch) => <Timestamp value={b.at} format="relative" /> },
+                ]}
+                emptyState={<Empty>No pushed branches yet</Empty>}
+              />
+            </div>
+          </>
+        )}
+        {repo && (
+          <Confirm
+            title={removing ? "Remove repo?" : null}
+            message={`${canonicalRepo(repo.url)} leaves the repo list. Past runs stay.`}
+            confirmLabel="Remove"
+            onClose={() => setRemoving(false)}
+            onConfirm={() => {
+              setRemoving(false);
+              void remove(repo.url);
+            }}
+          />
+        )}
       </VStack>
     </AppShell>
   );
