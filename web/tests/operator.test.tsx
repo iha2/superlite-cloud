@@ -104,7 +104,7 @@ describe("operator console", () => {
     expect(screen.getByText("dana")).toBeTruthy();
     expect(screen.getByText("42")).toBeTruthy();
     expect(screen.getByText("17")).toBeTruthy();
-    expect(screen.getByText("2026-12-01")).toBeTruthy();
+    expect(document.querySelector('time[datetime^="2026-12-01"]')).toBeTruthy();
   });
 
   it("create_workspace_invite", async () => {
@@ -121,6 +121,7 @@ describe("operator console", () => {
   });
 
   it("grant_revoke", async () => {
+    polyfill();
     o.grant.mockResolvedValue({});
     o.revoke.mockResolvedValue({ error: "can't revoke the last operator" });
     o.operators.mockResolvedValue(["chris", "pat"]);
@@ -130,6 +131,7 @@ describe("operator console", () => {
     await clickReady("Grant");
     await waitFor(() => expect(o.grant).toHaveBeenCalledWith("pat"));
     await clickReady("Revoke chris");
+    await clickReady("Revoke");
     await waitFor(() => expect(o.revoke).toHaveBeenCalledWith("chris"));
     expect(await screen.findByText("can't revoke the last operator")).toBeTruthy();
   });
@@ -273,7 +275,8 @@ describe("delete and undo", () => {
     await waitFor(() => expect(off(screen.getByRole("button", { name: "Delete" }))).toBe(false));
     await clickReady("Delete");
     await waitFor(() => expect(o.deleteWorkspace).toHaveBeenCalledWith("w_acme", "acme"));
-    expect(await screen.findByText("Deleted · purges 2027-01-10")).toBeTruthy();
+    expect(await screen.findByText("Deleted")).toBeTruthy();
+    expect(document.querySelector('time[datetime^="2027-01-10"]')).toBeTruthy();
     await clickReady("Undo delete acme");
     await waitFor(() => expect(o.restoreWorkspace).toHaveBeenCalledWith("w_acme"));
   });

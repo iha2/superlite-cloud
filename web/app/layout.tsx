@@ -3,7 +3,7 @@ import { ThemeModeProvider } from "@/components/ThemeMode";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Superlite Cloud",
+  title: { template: "%s · Superlite Cloud", default: "Superlite Cloud" },
   description: "Runs dashboard",
 };
 

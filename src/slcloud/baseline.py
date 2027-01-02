@@ -74,6 +74,31 @@ def _push_status(cred: RunCred, url: str, http: Callable) -> int:
     return _push_ask(cred, url, http)[0]
 
 
+def may_push(store: Store, vault: Vault, member: str, repo: str, require_pr: bool, http: Callable) -> bool | None:
+    """Would this member's runs be able to push to the repo? None when it cannot be told: another host or no
+    answer. Without `require_pr` a run whose member may not push is pushed with the worker's own login, which is
+    not asked here, so a refusal is None too. Writes nothing."""
+    no = False if require_pr else None
+    try:
+        url = repos.canonical(repos.expand_shorthand(repo))
+    except Rejected:
+        return None
+    host, to = hostapi.host_for_repo(url), hostapi.push_url(url)
+    if to is None:
+        return None
+    try:
+        cred = GitCreds(store, vault, None).for_run(member, host)
+    except Rejected:  # the saved token cannot be read
+        return no
+    if cred is None:
+        return no
+    try:
+        status = _push_status(cred, to, http)
+    except Rejected:
+        return None
+    return True if status == 200 else None if status in MOVED else no
+
+
 def _new_address(url: str, location) -> str | None:
     """The repo address a redirect of the push question points at, only when it is on the same host."""
     if not isinstance(location, str):

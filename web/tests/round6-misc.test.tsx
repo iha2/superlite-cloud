@@ -1,6 +1,6 @@
 // PR #10 round 6: shared-with-me by summary field, webhook last delivery after reload, README, repo identity.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor, fireEvent, cleanup } from "@testing-library/react";
+import { render, screen, waitFor, fireEvent, cleanup, within } from "@testing-library/react";
 import { Theme } from "@astryxdesign/core/theme";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -12,6 +12,10 @@ vi.mock("next/navigation", () => ({
   usePathname: () => "/runs",
   useParams: () => ({}),
 }));
+// jsdom has no dialog methods.
+HTMLDialogElement.prototype.showModal = function (this: HTMLDialogElement) { this.setAttribute("open", ""); };
+HTMLDialogElement.prototype.close = function (this: HTMLDialogElement) { this.removeAttribute("open"); };
+
 const me = vi.fn();
 vi.mock("@/lib/api", () => ({ api: { me: () => me() } }));
 vi.mock("@/components/AppShell", () => ({
@@ -104,6 +108,7 @@ describe("c4896747700 repos with one owner/name on two hosts", () => {
     fireEvent.click(screen.getAllByRole("button", { name: "Recheck" })[1]);
     await waitFor(() => expect(w.recheckRepo).toHaveBeenCalledWith("https://gitlab.example.com/acme/app"));
     fireEvent.click(screen.getAllByRole("button", { name: "Remove" })[1]);
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Remove" }));
     await waitFor(() => expect(w.removeRepo).toHaveBeenCalledWith("https://gitlab.example.com/acme/app"));
   });
 });

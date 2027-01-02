@@ -25,24 +25,34 @@ export const runsApi = {
     const r = await post(`/${enc(ref)}/give`, { to });
     return r.ok ? { ref: (r.json as { ref?: string } | null)?.ref } : errOf(r);
   },
+  // Handles to suggest when sharing or giving. Empty when they cannot be loaded: the field still takes text.
+  teammates: async (): Promise<string[]> => {
+    const r = await send("/web/api/teammates", "GET");
+    return r.ok && Array.isArray(r.json) ? (r.json as string[]) : [];
+  },
   remove: async (ref: string): Promise<{ error?: string }> => errOf(await send(`${BASE}/${enc(ref)}`, "DELETE")),
-  files: async (ref: string): Promise<RunFile[]> => {
+  // A failed load gives [] and calls `onError`, for a caller that must not read it as "no files".
+  files: async (ref: string, onError?: () => void): Promise<RunFile[]> => {
     try {
       const res = await fetch(`${BASE}/${enc(ref)}/files`, { credentials: "same-origin" });
-      return res.ok ? ((await res.json()) as RunFile[]) : [];
+      if (res.ok) return (await res.json()) as RunFile[];
     } catch {
-      return [];
+      // reported below
     }
+    onError?.();
+    return [];
   },
-  diff: async (ref: string, path: string): Promise<string> => {
+  diff: async (ref: string, path: string, onError?: () => void): Promise<string> => {
     try {
       const res = await fetch(`${BASE}/${enc(ref)}/diff?path=${enc(path)}`, {
         credentials: "same-origin",
       });
-      return res.ok ? await res.text() : "";
+      if (res.ok) return await res.text();
     } catch {
-      return "";
+      // reported below
     }
+    onError?.();
+    return "";
   },
   bundleUrl: (ref: string): string => `${BASE}/${enc(ref)}/bundle`,
 };

@@ -56,6 +56,8 @@ export type RunDetail = RunSummary & {
   question?: string | null;
   /** The newest event's id: it grows when something is added to a finished run. Absent on an older server. */
   last_event?: number;
+  /** The run has a file list to ask for. Absent on an operator's view and on an older server. */
+  has_files?: boolean;
   shares?: Share[];
 };
 
@@ -282,5 +284,6 @@ export type Group = {
   removed?: boolean;
 };
 
-export type Grouped = { groups: Group[]; error?: string };
+/** `failed`: nothing was loaded, so the empty list says nothing about the range. */
+export type Grouped = { groups: Group[]; error?: string; failed?: boolean };
 export type Raw = { rows: RunMetric[]; next: string | null; error?: string };

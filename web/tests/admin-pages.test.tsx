@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
-import { render, screen, fireEvent, waitFor, cleanup } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, cleanup, within } from "@testing-library/react";
 import { Theme } from "@astryxdesign/core/theme";
 import { themes } from "../astryx-themes";
 
@@ -120,11 +120,18 @@ describe("tokens", () => {
   });
 
   it("revoke", async () => {
+    HTMLDialogElement.prototype.showModal = function (this: HTMLDialogElement) {
+      this.setAttribute("open", "");
+    };
+    HTMLDialogElement.prototype.close = function (this: HTMLDialogElement) {
+      this.removeAttribute("open");
+    };
     m.tokens.mockResolvedValue([tk]);
     m.revokeToken.mockResolvedValue({});
     render(wrap(<Tokens />));
     await screen.findByText("ci");
     fireEvent.click(screen.getByRole("button", { name: /revoke/i }));
+    fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Revoke" }));
     await waitFor(() => expect(m.revokeToken).toHaveBeenCalledWith("tk_1"));
     await waitFor(() => expect(screen.queryByText("ci")).toBeNull());
   });
@@ -217,7 +224,8 @@ describe("members", () => {
     await waitFor(() => expect(m.removeMember).toHaveBeenCalledWith("m_1"));
     fireEvent.click(screen.getByRole("button", { name: "Unlock" }));
     await waitFor(() => expect(m.unlockMember).toHaveBeenCalledWith("m_1"));
-    fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Cancel invite" }));
+    fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Cancel invite" }));
     await waitFor(() => expect(m.cancelInvite).toHaveBeenCalledWith("c0de"));
   });
 

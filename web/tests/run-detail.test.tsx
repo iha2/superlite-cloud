@@ -10,6 +10,7 @@ vi.mock("next/navigation", () => ({
 }));
 vi.mock("@/components/AppShell", () => ({
   AppShell: ({ children }: { children: React.ReactNode }) => <main>{children}</main>,
+  CopyBlock: ({ text }: { text: string }) => <code>{text}</code>,
 }));
 vi.mock("@/lib/api", () => ({
   api: {
@@ -53,7 +54,7 @@ const label = (t: HTMLElement) => {
   const h = x.length / 2;
   return x.slice(0, h) === x.slice(h) ? x.slice(0, h) : x;
 };
-const OUTER = ["Overview", "Plan", "Files", "Feed", "Sharing"];
+const OUTER = ["Overview", "Plan", "Files", "Files (0)", "Feed", "Sharing"];
 const tab = async (name: string) => fireEvent.click(await screen.findByRole("tab", { name }));
 const planTabs = () => screen.getAllByRole("tab").filter((t) => !OUTER.includes(label(t)));
 
@@ -153,7 +154,8 @@ describe("run detail", () => {
     await tab("Feed");
     expect(screen.getByText("approval failed")).toBeTruthy();
     m(api.nudge).mockResolvedValue({ error: "nudge failed" });
-    fireEvent.click(await screen.findByRole("button", { name: "Send nudge" }));
+    fireEvent.change(await screen.findByLabelText("Nudge text"), { target: { value: "go" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send nudge" }));
     expect(await screen.findByText("nudge failed")).toBeTruthy();
   });
 

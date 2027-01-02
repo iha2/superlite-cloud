@@ -12,7 +12,7 @@ import { Empty } from "@/components/Empty";
 import { Text } from "@astryxdesign/core/Text";
 import type { RunSummary, Status } from "@/lib/types";
 
-const VARIANT: Record<Status, "neutral" | "info" | "success" | "warning" | "error"> = {
+const VARIANTS: Record<Status, "neutral" | "info" | "success" | "warning" | "error"> = {
   queued: "neutral",
   running: "info",
   waiting: "warning",
@@ -20,6 +20,11 @@ const VARIANT: Record<Status, "neutral" | "info" | "success" | "warning" | "erro
   failed: "error",
   cancelled: "neutral",
 };
+
+/** The badge colour of a run status. */
+export function statusVariant(status: Status) {
+  return VARIANTS[status];
+}
 
 /** The words shown for a run. A server without `phase` gets the status as it is. */
 export function runLabel(run: { status: Status; phase?: string | null; needs_you?: number }): string {
@@ -86,22 +91,48 @@ export function RunsTable({ runs, hrefFor }: { runs: RunSummary[]; hrefFor?: (r:
       renderCell: (r: RunSummary) => <span className={cells.name}>{r.repo}</span>,
     },
     {
+      key: "agent",
+      header: "Agent",
+      width: pixel(88),
+      renderCell: (r: RunSummary) => <span className={cells.name}>{r.agent}</span>,
+    },
+    {
       key: "status",
       header: <div className={styles.center}>Status</div>,
       width: pixel(needsYou ? 176 : narrow ? 112 : 120),
       renderCell: (r: RunSummary) => (
         <div className={styles.center} title={runHint(r)}>
-          <Badge label={runLabel(r)} variant={VARIANT[r.status]} className={`${styles.square} ${styles.nowrap}`} />
+          <Badge label={runLabel(r)} variant={statusVariant(r.status)} className={`${styles.square} ${styles.nowrap}`} />
         </div>
       ),
     },
-    { key: "doing", header: "Doing" },
+    {
+      key: "doing",
+      header: "Doing",
+      width: proportional(1, { minWidth: 120 }),
+      renderCell: (r: RunSummary) => {
+        const doing = r.doing || (r.status === "waiting" ? "waiting" : "");
+        return (
+          <span className={cells.name} title={doing || undefined}>
+            {doing}
+          </span>
+        );
+      },
+    },
+    {
+      key: "started",
+      header: "Started",
+      width: pixel(96),
+      renderCell: (r: RunSummary) => <Text>{relTime(r.created)}</Text>,
+    },
     {
       key: "updated",
       header: "Updated",
+      // Wider than Started: the last column's end padding is larger.
+      width: pixel(120),
       renderCell: (r: RunSummary) => <Text>{relTime(r.updated)}</Text>,
     },
-  ].filter((c) => !(narrow && (c.key === "doing" || c.key === "updated")));
+  ].filter((c) => !(narrow && ["agent", "doing", "started", "updated"].includes(c.key)));
   return (
     <div className={cells.scrollX}>
       <Table

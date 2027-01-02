@@ -34,9 +34,14 @@ def sse_lines(engine, task_id: str, after: int, alive: Callable[[], bool],
               clock: Callable[[], float] = time.monotonic,
               run: str | None = None,
               finished: Callable[[], bool] | None = None,
-              transform: Callable[[dict], dict] | None = None) -> Iterator[str | None]:
+              transform: Callable[[dict], dict] | None = None,
+              stamp: bool = False,
+              name_of: Callable[[str], str | None] | None = None) -> Iterator[str | None]:
     """Yield SSE frames for events after `after` until alive() is False, or until the run is
-    terminal (done, failed, cancelled) and its remaining events are flushed."""
+    terminal (done, failed, cancelled) and its remaining events are flushed.
+
+    `stamp` (cookie streams only) adds the event's stored time as "at"; data that has one keeps it.
+    `name_of` (cookie streams only) turns the member id a `reopened` event stores in `by` into a handle."""
     last = after
     quiet_since = clock()
     ending = False
@@ -56,6 +61,10 @@ def sse_lines(engine, task_id: str, after: int, alive: Callable[[], bool],
                     data = transform(data)
                 if run is not None:
                     data = {"run": run, **data}
+                if name_of is not None and e["kind"] == "reopened" and isinstance(data.get("by"), str):
+                    data["by"] = name_of(data["by"])
+                if stamp:
+                    data.setdefault("at", e.get("at"))
                 last = e["id"]
                 yield f"id: {e['id']}\nevent: {e['kind']}\ndata: {json.dumps(data, separators=(',', ':'))}\n\n"
             quiet_since = clock()
@@ -100,9 +109,12 @@ def async_sse_lines(engine, task_id: str, after: int, alive: Callable[[], bool],
                     keepalive_s: float = 15.0, clock: Callable[[], float] = time.monotonic,
                     run: str | None = None,
                     finished: Callable[[], bool] | None = None,
-                    transform: Callable[[dict], dict] | None = None) -> AsyncIterator[str]:
+                    transform: Callable[[dict], dict] | None = None,
+                    stamp: bool = False,
+                    name_of: Callable[[str], str | None] | None = None) -> AsyncIterator[str]:
     lines = sse_lines(engine, task_id, after, alive, None, keepalive_s=keepalive_s,
-                      clock=clock, run=run, finished=finished, transform=transform)
+                      clock=clock, run=run, finished=finished, transform=transform,
+                      stamp=stamp, name_of=name_of)
     return _async_lines(lines, alive)
 
 
@@ -131,11 +143,12 @@ def _current_who(store, who):
     return Principal(who.workspace, role, who.member, getattr(who, "handle", ""))
 
 
-def run_stream(engine, store, who, ref: str, after: int, session_ok=None):
+def run_stream(engine, store, who, ref: str, after: int, session_ok=None, stamp: bool = False):
     """SSE response for one run the caller may view (404 JSON if not). Closes when access is lost.
 
     `session_ok`, for a cookie stream: a no-argument check that the web session it was opened with still
     exists, so signing out or a password change elsewhere closes it. Bearer streams pass None.
+    `stamp` as in sse_lines: bearer frames stay as they are.
     """
     try:
         task = _get_run(store, who, ref, need="view")
@@ -161,7 +174,8 @@ def run_stream(engine, store, who, ref: str, after: int, session_ok=None):
             return True
 
     # view means full detail and live feed: a sharee gets the same frames as the owner, unmasked
-    gen = async_sse_lines(engine, tid, after, alive, run=task.name, finished=finished)
+    gen = async_sse_lines(engine, tid, after, alive, run=task.name, finished=finished, stamp=stamp,
+                          name_of=handles_of(store) if stamp else None)
     return StreamingResponse(gen, media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
 
 
@@ -172,6 +186,12 @@ def _handle(store, member: str | None, cache: dict) -> str | None:
         rows = store.query("SELECT handle FROM members WHERE id=?", (member,))
         cache[member] = rows[0]["handle"] if rows else member
     return cache[member]
+
+
+def handles_of(store) -> Callable[[str], str | None]:
+    """A cached member id to handle lookup; anything that is no member id ("server") stays as it is."""
+    cache: dict = {}
+    return lambda member: _handle(store, member, cache)
 
 
 def _workspace_lines(store, who, after: int, alive, sleep, keepalive_s: float = 15.0,

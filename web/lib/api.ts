@@ -56,8 +56,13 @@ export const api = {
   },
   register: (code: string, password: string) =>
     write("POST", "/register", { code, password }),
-  runs: (scope: "team" | "mine" | "shared") =>
-    read<RunSummary[]>(`/runs?scope=${enc(scope)}`, []),
+  // A failed load gives [] and calls `onError`, for a caller that must not read it as "no runs".
+  runs: async (scope: "team" | "mine" | "shared", onError?: () => void): Promise<RunSummary[]> => {
+    const r = await call("GET", `/runs?scope=${enc(scope)}`);
+    if (r.ok) return r.json as RunSummary[];
+    onError?.();
+    return [];
+  },
   run: async (ref: string): Promise<RunDetail | null> => {
     const r = await call("GET", `/runs/${enc(ref)}`);
     return r.ok ? (r.json as RunDetail) : null;
@@ -95,10 +100,10 @@ export const api = {
   invites: () => read<Invite[]>("/invites", []),
   cancelInvite: (code: string) => write("DELETE", `/invites/${enc(code)}`),
   setMemberEmail: (id: string, email: string) => write("PUT", `/members/${enc(id)}/email`, { email }),
-  createInvite: async (member: string, email: string): Promise<{ code?: string; url?: string } & Err> => {
+  createInvite: async (member: string, email: string): Promise<{ code?: string; url?: string; row?: string } & Err> => {
     try {
       const r = await call("POST", "/invites", { member, email });
-      return r.ok ? ((r.json ?? {}) as { code?: string; url?: string }) : errOf(r);
+      return r.ok ? ((r.json ?? {}) as { code?: string; url?: string; row?: string }) : errOf(r);
     } catch {
       return { error: "request failed (network error)" };
     }

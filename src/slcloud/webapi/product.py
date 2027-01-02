@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib
+import json
 import re
 import secrets
 import statistics
@@ -11,6 +12,8 @@ from fastapi import Request
 from fastapi.responses import Response
 from starlette.concurrency import run_in_threadpool
 
+from ..repos import _key, display_url
+from ..runs import _level_of
 from ..store import unpurged
 from .common import ApiError, audit, need_admin, need_session
 from .runs import _body, _s, mapped
@@ -45,7 +48,7 @@ def _key_json(k: dict, member: bool = False) -> dict:
     if member:  # members learn only whether a provider is set: no tail, no detail
         masked = "…" if tail else None
     return {"provider": k["provider"], "label": k["provider"], "used_by": k.get("used_by", []),
-            "masked": masked, "tested_at": None if member else k.get("tested_at")}
+            "masked": masked, "tested_at": None if member else k.get("set_at")}  # a key is saved only once its test passed
 
 
 def _all_providers(rows: list[dict], member: bool = False) -> list[dict]:
@@ -68,13 +71,63 @@ def _lesson_json(r: dict) -> dict:
             "from_run": r.get("from_run"), "by": r.get("by"), "at": r.get("at") or r.get("created") or ""}
 
 
+def _agent_events(store, run_ids: list[str]):
+    """(run, data, at) of the runs' `agent` events, oldest first. One query, over the events_agent index; the
+    ids travel as one JSON parameter, so SQLite's parameter limit never applies."""
+    if not run_ids:
+        return
+    for e in store.query("SELECT task, data, at FROM events WHERE kind='agent' AND task IN "
+                         "(SELECT value FROM json_each(?)) ORDER BY id", (json.dumps(run_ids),)):
+        try:
+            data = json.loads(e["data"])
+        except (TypeError, ValueError):
+            continue
+        if isinstance(data, dict) and isinstance(data.get("id"), str):
+            yield e["task"], data, e["at"]
+
+
+def _minutes(start: str | None, end: str | None) -> float | None:
+    try:
+        return (datetime.fromisoformat(end) - datetime.fromisoformat(start)).total_seconds() / 60
+    except (TypeError, ValueError):
+        return None
+
+
+def _by_tier(store, run_ids: list[str]) -> list[dict]:
+    """A task is (run, task label); its tier is that of its first agent. Unlabelled agents are no task."""
+    agents: dict[tuple, dict] = {}  # in order of first appearance
+    for run_id, d, at in _agent_events(store, run_ids):
+        a = agents.setdefault((run_id, d["id"]), {"task": "", "tier": "?", "start": None, "end": None, "done": False})
+        if isinstance(d.get("task"), str) and d["task"]:
+            a["task"] = d["task"]
+        if isinstance(d.get("tier"), str) and d["tier"] not in ("", "?"):  # it may arrive after the start
+            a["tier"] = d["tier"]
+        state = d.get("state")
+        if state == "start":
+            a["start"] = at
+        elif state in ("done", "failed"):
+            a["end"], a["done"] = at, state == "done"
+    tasks: dict[tuple, list[dict]] = {}
+    for (run_id, _), a in agents.items():
+        if a["task"]:
+            tasks.setdefault((run_id, a["task"]), []).append(a)
+    tiers: dict[str, list[list[dict]]] = {}
+    for attempts in tasks.values():
+        tiers.setdefault(attempts[0]["tier"], []).append(attempts)
+    out = []
+    for tier, ts in sorted(tiers.items()):
+        mins = [m for t in ts for a in t if a["done"] and (m := _minutes(a["start"], a["end"])) is not None]
+        out.append({"tier": tier, "tasks": len(ts), "first_pass": round(sum(t[0]["done"] for t in ts) / len(ts), 3),
+                    "avg_min": round(statistics.fmean(mins), 2) if mins else 0})
+    return out
+
+
 def analytics_response(out: dict | str, fmt: str) -> Response:
     """JSON for a dict; a CSV download for format=csv. Shared with the bearer route in api.py."""
     if fmt == "csv":
         text = out if isinstance(out, str) else ""
         return Response(text, media_type="text/csv; charset=utf-8", headers={
             "Content-Disposition": f'attachment; filename="{CSV_NAME}"', "Cache-Control": "no-store"})
-    import json
     return Response(json.dumps(out), media_type="application/json", headers={"Cache-Control": "no-store"})
 
 
@@ -101,11 +154,26 @@ def register(router, deps: dict) -> None:
     @router.post("/repos/check")
     @mapped
     async def repos_check(request: Request):
-        need_session(request)  # the Add repo dialog checks access first, for anyone
+        who = need_session(request)  # the Add repo dialog checks access first, for anyone
         url = _s(await _body(request), "url")
         if not url:
             raise ApiError(400, "url required")
-        return await run_in_threadpool(_mod("repos").check, url)  # git runs off the event loop
+        res = await run_in_threadpool(_mod("repos").check, url)  # git runs off the event loop
+        return {**res, "push": await run_in_threadpool(_may_push, who, url)} if res["read"] else res
+
+    def _may_push(who, url: str) -> bool | None:
+        """Could this member's runs push there? It depends on their own token, so it is never stored on the repo."""
+        from slcloud import baseline, hostapi
+        return baseline.may_push(store, vault, who.member, url, getattr(deps.get("settings"), "require_pr", False),
+                                 deps.get("http") or hostapi.urllib_http)
+
+    @router.get("/repo-push")
+    @mapped
+    async def repo_push(request: Request, url: str = ""):
+        who = need_session(request)
+        if not url:
+            raise ApiError(400, "url required")
+        return {"push": await run_in_threadpool(_may_push, who, url)}
 
     @router.post("/repos/{name:path}/recheck")
     @mapped
@@ -116,7 +184,9 @@ def register(router, deps: dict) -> None:
                  if r.get("source", "added") == "added" and (repo_name(r["url"]) == name or r["url"] == name)]
         if not match:
             raise ApiError(404, "not found")
-        return await run_in_threadpool(m.recheck, store, who.workspace, match[0]["url"])
+        res = await run_in_threadpool(m.recheck, store, who.workspace, match[0]["url"])
+        # also when the read failed: that is asked without a token, and says nothing of the member's own
+        return {**res, "push": await run_in_threadpool(_may_push, who, match[0]["url"])}
 
     @router.put("/repos/{name:path}/start-branch")
     @mapped
@@ -151,6 +221,44 @@ def register(router, deps: dict) -> None:
         m.remove_repo(store, who.workspace, match[0]["url"])
         audit(store, who.member, who.workspace, "repo.remove", match[0]["url"])
         return {}
+
+    @router.get("/repo-branches")
+    @mapped
+    async def repo_branches(request: Request, url: str = ""):
+        who = need_session(request)
+        if not url:
+            raise ApiError(400, "url required")
+        return await run_in_threadpool(_pushed_branches, who, url)  # reads every result in the workspace
+
+    def _pushed_branches(who, url: str) -> list[dict]:
+        want = _key(display_url(url))  # the page holds the display form of a URL with credentials
+        shares = {r["task"]: r["level"] for r in
+                  store.query("SELECT task, level FROM run_shares WHERE member=?", (who.member,))}
+        out, done = [], set()
+        for row in store.query("SELECT id, workspace, owner, name, repo, result, status FROM tasks "
+                               "WHERE workspace=? AND result IS NOT NULL ORDER BY created DESC, rowid DESC",
+                               (who.workspace,)):
+            if _key(display_url(row["repo"] or "")) != want or _level_of(who, row, shares) == "none":
+                continue
+            try:
+                res = json.loads(row["result"])
+            except (TypeError, ValueError):
+                continue
+            if isinstance(res, dict) and res.get("pushed") is True and isinstance(res.get("branch"), str):
+                out.append({"branch": res["branch"], "run_id": row["id"], "run": row["name"], "at": None})
+                if row["status"] == "done":
+                    done.add(row["id"])
+        # The push is a hand back of the run; `updated` also moves on a rename or a give. A done run saved the
+        # result of its last one. Otherwise the last may be a later attempt's, with the result still the one
+        # before, so only a single hand back is sure. Anything else is unknown.
+        times = {r["task"]: r["at"] for r in store.query(
+            "SELECT e.task, e.at, h.n FROM events e JOIN (SELECT MAX(id) AS id, COUNT(*) AS n FROM events "
+            "WHERE kind='handback' AND task IN (SELECT value FROM json_each(?)) GROUP BY task) h ON h.id=e.id",
+            (json.dumps([b["run_id"] for b in out]),)) if r["n"] == 1 or r["task"] in done} if out else {}
+        for b in out:
+            b["at"] = times.get(b["run_id"])
+        out.sort(key=lambda b: b["at"] or "", reverse=True)  # stable: the unknown ones come last, as they were
+        return out
 
     @router.get("/provider-keys")
     @mapped
@@ -201,7 +309,6 @@ def register(router, deps: dict) -> None:
         if named not in (None, []) and not events:  # [] is stored as "every event"
             raise ApiError(400, "unknown events")
         hid = "wh_" + secrets.token_hex(6)
-        import json
         open_, params = unpurged(who.workspace)
         if not store.exec(f"INSERT INTO webhooks(id,workspace,url,secret,events) SELECT ?,?,?,?,? WHERE {open_}",
                           (hid, who.workspace, url, secret, json.dumps([f"run.{e}" for e in events]), *params)):
@@ -294,4 +401,5 @@ def register(router, deps: dict) -> None:
                               "median_min": statistics.median([r.get("total_min") or 0 for r in rs]),
                               "cost_usd": round(sum(r.get("cost_usd") or 0 for r in rs), 4)}
                              for a, rs in sorted(agents.items())],
-                "by_tier": []}
+                # off the event loop: it reads and parses every agent event of the counted runs
+                "by_tier": await run_in_threadpool(_by_tier, store, [r["run_id"] for r in rows if r.get("run_id")])}

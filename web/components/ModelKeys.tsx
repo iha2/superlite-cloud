@@ -5,10 +5,12 @@ import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { HStack } from "@astryxdesign/core/HStack";
 import { Text } from "@astryxdesign/core/Text";
+import { Timestamp } from "@astryxdesign/core/Timestamp";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { VStack } from "@astryxdesign/core/VStack";
 import { Confirm } from "@/components/Confirm";
 import { wsApi } from "@/lib/apiWorkspace";
+import { useSerial } from "@/lib/serial";
 import type { ProviderKey } from "@/lib/types";
 
 export function ModelKeys({ isAdmin }: { isAdmin: boolean }) {
@@ -17,15 +19,18 @@ export function ModelKeys({ isAdmin }: { isAdmin: boolean }) {
   const [error, setError] = useState<string | null>(null);
   const [removing, setRemoving] = useState<ProviderKey | null>(null);
 
+  const serial = useSerial(); // a save tests the key first: a removal that overtook it would be undone
+
   const load = useCallback(() => wsApi.providerKeys().then(setKeys), []);
   useEffect(() => {
     load();
   }, [load]);
 
   async function save(provider: string) {
-    const r = await wsApi.saveProviderKey(provider, drafts[provider] ?? "");
+    setError(null); // here, not on success: a later change must not wipe why an earlier one was refused
+    const r = await serial(() => wsApi.saveProviderKey(provider, drafts[provider] ?? ""));
     setDrafts((d) => ({ ...d, [provider]: "" }));
-    setError(r.error ?? null);
+    if (r.error) setError(r.error);
     if (!r.error) await load();
   }
 
@@ -33,8 +38,9 @@ export function ModelKeys({ isAdmin }: { isAdmin: boolean }) {
     const k = removing;
     setRemoving(null);
     if (!k) return;
-    const r = await wsApi.removeProviderKey(k.provider);
-    setError(r.error ?? null);
+    setError(null);
+    const r = await serial(() => wsApi.removeProviderKey(k.provider));
+    if (r.error) setError(r.error);
     if (!r.error) await load();
   }
 
@@ -50,6 +56,11 @@ export function ModelKeys({ isAdmin }: { isAdmin: boolean }) {
           {isAdmin ? (
             <>
               <Text>{k.masked ?? "not set \u00b7 runs use the factory token"}</Text>
+              {k.tested_at && (
+                <Text color="secondary">
+                  tested <Timestamp value={k.tested_at} />
+                </Text>
+              )}
               <TextInput
                 label={`${k.label} key`}
                 type="password"
@@ -64,7 +75,7 @@ export function ModelKeys({ isAdmin }: { isAdmin: boolean }) {
                 <Button
                   label={`Remove ${k.label}`}
                   variant="destructive"
-                  clickAction={() => setRemoving(k)}
+                  onClick={() => setRemoving(k)}
                 />
               )}
             </>

@@ -6,10 +6,11 @@ import type { RunDetail, RunEvent, RunSummary, Status, StatusEvent } from "./typ
 const FINAL: Status[] = ["done", "failed", "cancelled"];
 // EventSource delivers a named event only to a listener registered for that name, so every kind the
 // server emits must be listed: Capture (text, thinking, tool, file, status, agent), the worker (plan,
-// published, nudge, notice, result, question, rename, handback) and runs.give (given).
+// published, nudge, notice, result, question, rename, handback), runs.give (given) and Engine.reopen
+// (reopened).
 export const KINDS = [
   "status", "text", "thinking", "tool", "file", "agent",
-  "plan", "published", "nudge", "notice", "result", "question", "rename", "handback", "given",
+  "plan", "published", "nudge", "notice", "result", "question", "rename", "handback", "given", "reopened",
   "answer", "approve", "error", "share", "message", "preview", "pr",
 ];
 
@@ -23,10 +24,13 @@ export const IDLE_REFRESH_MS = 30_000;
 export function useRuns(scope: "team" | "mine" | "shared"): {
   runs: RunSummary[];
   live: boolean;
+  /** A list has arrived, so an empty one means no runs. */
+  loaded: boolean;
   refresh: () => void;
 } {
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [live, setLive] = useState(false);
+  const [loaded, setLoaded] = useState(false);
   const reload = useRef<() => void>(() => {});
 
   useEffect(() => {
@@ -46,11 +50,15 @@ export function useRuns(scope: "team" | "mine" | "shared"): {
       }
       loading = true;
       try {
-        const list = await api.runs(scope);
+        let failed = false;
+        const list = await api.runs(scope, () => (failed = true));
         if (dead) return;
-        known = new Set(list.map((r) => r.ref));
-        active = list.some((r) => !FINAL.includes(r.status));
-        setRuns(list);
+        if (!failed) {
+          setLoaded(true);
+          known = new Set(list.map((r) => r.ref));
+          active = list.some((r) => !FINAL.includes(r.status));
+          setRuns(list);
+        } // else what was loaded before still stands
       } finally {
         loading = false;
       }
@@ -115,7 +123,7 @@ export function useRuns(scope: "team" | "mine" | "shared"): {
   }, [scope]);
 
   const refresh = useCallback(() => reload.current(), []);
-  return { runs, live, refresh };
+  return { runs, live, loaded, refresh };
 }
 
 // A run can end more than once (the server's own retry, a PR comment), so a terminal status in the
@@ -152,11 +160,14 @@ export function useRunFeed(
     es.onopen = () => setOpen(true);
     const onEv = (kind: string) => (m: Event) => {
       const me = m as MessageEvent;
-      let data: Record<string, unknown> = {};
+      // EventSource reports a dropped connection as an "error" event too; that one carries no data.
+      if (typeof me.data !== "string") return;
+      let data: Record<string, unknown> = { text: me.data };
       try {
-        data = JSON.parse(me.data) as Record<string, unknown>;
+        const parsed: unknown = JSON.parse(me.data);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) data = parsed as Record<string, unknown>;
       } catch {
-        data = { text: String(me.data) };
+        // not JSON: shown as text
       }
       const id = Number(me.lastEventId);
       if (f.seen.has(id)) return;
