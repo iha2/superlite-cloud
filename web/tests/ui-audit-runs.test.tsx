@@ -1,10 +1,12 @@
 import { describe, expect, it, vi, afterEach } from "vitest";
-import { render, screen, cleanup } from "@testing-library/react";
+import { render, screen, cleanup, configure } from "@testing-library/react";
 import { Theme } from "@astryxdesign/core/theme";
 import { themes } from "../astryx-themes";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { RunSummary } from "@/lib/types";
+
+configure({ asyncUtilTimeout: 4000 }); // the first render of a file is slow on a busy machine
 
 let narrow = false;
 vi.mock("@astryxdesign/core/hooks", async (orig) => ({

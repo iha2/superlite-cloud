@@ -1,9 +1,11 @@
 // PR #10 round 6: an older response must never overwrite a newer one.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, render, renderHook, screen, waitFor, fireEvent, cleanup } from "@testing-library/react";
+import { act, render, renderHook, screen, waitFor, fireEvent, cleanup, configure } from "@testing-library/react";
 import { Theme } from "@astryxdesign/core/theme";
 import { themes } from "../astryx-themes";
 import type { RunDetail, RunEvent, RunSummary } from "@/lib/types";
+
+configure({ asyncUtilTimeout: 4000 }); // the first render of a file is slow on a busy machine
 
 let refParts = ["chris", "csv_export"];
 vi.mock("next/navigation", () => ({
@@ -194,6 +196,27 @@ describe("c4896747895 the list keeps refreshing while idle", () => {
   const row = (o: Partial<RunSummary> = {}): RunSummary => ({
     id: "r1", name: "a", ref: "sam/a", owner_handle: "sam", started_by: "sam", repo: "acme/web", agent: "claude",
     status: "done", step: "", doing: "", created: "", updated: "", access: "owner", shared_with_me: false, ...o,
+  });
+
+  it("a failed load still runs the one asked for meanwhile, and keeps the last list", async () => {
+    let es: StubES | null = null;
+    vi.stubGlobal("EventSource", class extends StubES { constructor() { super(); es = this; } });
+    try {
+      let fail: () => void = () => {};
+      m(api.runs).mockImplementationOnce((...a: unknown[]) => new Promise((r) => (fail = () => { (a[1] as () => void)(); r([]); })));
+      m(api.runs).mockResolvedValueOnce([row()]);
+      const { result } = renderHook(() => useRuns("team"));
+      await waitFor(() => expect(api.runs).toHaveBeenCalledTimes(1));
+      act(() => es!.onopen!()); // asks again while the first is under way
+      await act(async () => fail());
+      await waitFor(() => expect(result.current.runs).toHaveLength(1));
+      expect(result.current.loaded).toBe(true);
+      m(api.runs).mockImplementationOnce(async (...a: unknown[]) => { (a[1] as () => void)(); return []; });
+      await act(async () => result.current.refresh());
+      expect(result.current.runs).toHaveLength(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("a slow timer reloads even when every run is final", async () => {

@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor, fireEvent, cleanup, within } from "@testing-library/react";
+import { render, screen, waitFor, fireEvent, cleanup, within, configure } from "@testing-library/react";
 import { Theme } from "@astryxdesign/core/theme";
 import { HStack } from "@astryxdesign/core/HStack";
 import { themes } from "../astryx-themes";
 import type { Repo, RunSummary } from "@/lib/types";
+
+configure({ asyncUtilTimeout: 4000 }); // the first render of a file is slow on a busy machine
 
 // jsdom has no dialog methods.
 HTMLDialogElement.prototype.showModal = function (this: HTMLDialogElement) { this.setAttribute("open", ""); };

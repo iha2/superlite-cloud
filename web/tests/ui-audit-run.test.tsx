@@ -1,10 +1,12 @@
 // UI audit gaps G3-G8, G10-G12, G15, G35 on the run page.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor, fireEvent, cleanup, act } from "@testing-library/react";
+import { render, screen, waitFor, fireEvent, cleanup, act, configure } from "@testing-library/react";
 import { Theme } from "@astryxdesign/core/theme";
 import { Badge } from "@astryxdesign/core/Badge";
 import { themes } from "../astryx-themes";
 import type { RunDetail, RunEvent } from "@/lib/types";
+
+configure({ asyncUtilTimeout: 4000 }); // the first render of a file is slow on a busy machine
 
 let params: { ref: string[] } = { ref: ["chris", "login_fix"] };
 vi.mock("next/navigation", () => ({

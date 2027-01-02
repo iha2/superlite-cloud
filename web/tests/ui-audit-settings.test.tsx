@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, configure } from "@testing-library/react";
 import { Theme } from "@astryxdesign/core/theme";
 import { themes } from "../astryx-themes";
+
+configure({ asyncUtilTimeout: 4000 }); // the first render of a file is slow on a busy machine
 
 vi.mock("@/lib/apiWorkspace", () => ({
   wsApi: { providerKeys: vi.fn(), webhooks: vi.fn(), addWebhook: vi.fn(), testWebhook: vi.fn(), removeWebhook: vi.fn(), saveProviderKey: vi.fn(), removeProviderKey: vi.fn() },

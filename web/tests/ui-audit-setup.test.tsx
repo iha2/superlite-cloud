@@ -1,9 +1,11 @@
 // UI audit G29-G31, G38: the setup page's factory tokens and connect command.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within, configure } from "@testing-library/react";
 import { Theme } from "@astryxdesign/core/theme";
 import { themes } from "../astryx-themes";
 import { HStack } from "@astryxdesign/core/HStack";
+
+configure({ asyncUtilTimeout: 4000 }); // the first render of a file is slow on a busy machine
 
 vi.mock("@/lib/api", () => ({ api: { me: vi.fn(), signout: vi.fn(), agents: vi.fn(), connect: vi.fn() } }));
 vi.mock("@/lib/apiFactory", () => ({

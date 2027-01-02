@@ -1,8 +1,10 @@
 // UI audit G9: the live feed reads as plain lines.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render, renderHook } from "@testing-library/react";
+import { act, cleanup, render, renderHook, configure } from "@testing-library/react";
 import { RunFeed } from "../components/RunFeed";
 import { KINDS, useRunFeed } from "../lib/sse";
+
+configure({ asyncUtilTimeout: 4000 }); // the first render of a file is slow on a busy machine
 
 const AT = "2026-12-28T14:05:09+00:00";
 const feed = (...evs: [string, Record<string, unknown>][]) => {

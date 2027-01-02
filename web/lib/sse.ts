@@ -52,11 +52,13 @@ export function useRuns(scope: "team" | "mine" | "shared"): {
       try {
         let failed = false;
         const list = await api.runs(scope, () => (failed = true));
-        if (dead || failed) return; // what was loaded before still stands
-        setLoaded(true);
-        known = new Set(list.map((r) => r.ref));
-        active = list.some((r) => !FINAL.includes(r.status));
-        setRuns(list);
+        if (dead) return;
+        if (!failed) {
+          setLoaded(true);
+          known = new Set(list.map((r) => r.ref));
+          active = list.some((r) => !FINAL.includes(r.status));
+          setRuns(list);
+        } // else what was loaded before still stands
       } finally {
         loading = false;
       }
