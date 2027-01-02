@@ -14,7 +14,7 @@ dependencies = [
   "cryptography",
   "httpx",
   "websockets>=14",  # the asyncio client (additional_headers) is the default from 14
-  "superlite @ git+https://github.com/iha2/superlite@v4.6.3",
+  "superlite @ git+https://github.com/iha2/superlite@v5.0.0",
 ]
 
 [project.optional-dependencies]
