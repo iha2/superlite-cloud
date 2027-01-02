@@ -110,17 +110,19 @@ function SetupBody({ operator }: { operator: boolean }) {
   // One queue for all rows, since several agents can share a provider's token.
   async function remove(name: string) {
     setRemoving(null);
+    setError(null); // here, not on success: a later change must not wipe why an earlier one was refused
     const r = await serial(() => factoryApi.removeToken(name));
     if (!mounted.current) return;
-    setError(r.error ?? null);
+    if (r.error) setError(r.error);
     if (!r.error) await load();
   }
 
   async function save(agent: string) {
+    setError(null);
     const r = await serial(() => factoryApi.saveToken(agent, drafts[agent] ?? ""));
     if (!mounted.current) return;
     setDrafts((d) => ({ ...d, [agent]: "" }));
-    setError(r.error ?? null);
+    if (r.error) setError(r.error);
     if (!r.error) {
       setOpen((o) => {
         const n = new Set(o);

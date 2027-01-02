@@ -34,7 +34,7 @@ async function query(p: AnalyticsParams): Promise<Grouped | Raw> {
   } catch {
     // fall through to an empty result
   }
-  return p.group_by ? { groups: [] } : { rows: [], next: null };
+  return p.group_by ? { groups: [], failed: true } : { rows: [], next: null };
 }
 
 export const analyticsApi = {

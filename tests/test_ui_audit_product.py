@@ -233,10 +233,11 @@ def test_push_is_the_members_own_answer(env, monkeypatch, status, require_pr, wa
     assert c.get("/web/api/repo-push", params={"url": REPO}).status_code == 401
 
 
-def test_recheck_answers_push_without_storing_it(env, monkeypatch):
+@pytest.mark.parametrize("read", [True, False])
+def test_recheck_answers_push_without_storing_it(env, monkeypatch, read):
     c, store, ws, ids = env
     c.deps["http"] = lambda *a: (403, {})
-    monkeypatch.setattr(repos, "check", lambda url: {"read": True, "push": None, "default_branch": "main", "error": None})
+    monkeypatch.setattr(repos, "check", lambda url: {"read": read, "push": None, "default_branch": "main", "error": None})
     repos.add_repo(store, ws["acme"], REPO, ids["ada"])
     store.exec("INSERT INTO git_credentials(member,host,ciphertext,login,source,set_at) VALUES(?,?,?,?,?,?)",
                (ids["ada"], "github", c.vault.seal("ghp_x"), "ada", "pat", T0.isoformat()))

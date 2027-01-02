@@ -42,8 +42,8 @@ function InsightsBody({ isAdmin, workspace }: { isAdmin: boolean; workspace: str
   const [range, setRange] = useState<Range>("30d");
   const [by, setBy] = useState<By>("repo");
   // What is on the page, with the range it is for: the parts come from several requests and are never mixed.
-  const [shown, setShown] = useState<{ range: object; stats: Stats | null; agents: Group[]; people: Group[] } | null>(null);
-  const [grouped, setGrouped] = useState<{ range: object; by: By; rows: Group[] } | null>(null);
+  const [shown, setShown] = useState<{ range: object; stats: Stats | null; agents: Group[]; people: Group[]; failed: boolean } | null>(null);
+  const [grouped, setGrouped] = useState<{ range: object; by: By; rows: Group[]; failed: boolean } | null>(null);
   const [lessons, setLessons] = useState<Lesson[]>([]);
   const [denied, setDenied] = useState<string | null>(null);
 
@@ -59,7 +59,7 @@ function InsightsBody({ isAdmin, workspace }: { isAdmin: boolean; workspace: str
     ]).then(([s, a, p]) => {
       if (!live) return;
       setDenied(a.error ?? null);
-      setShown({ range: range_, stats: s, agents: a.groups, people: p.groups });
+      setShown({ range: range_, stats: s, agents: a.groups, people: p.groups, failed: !!(a.failed || p.failed) });
     });
     return () => {
       live = false;
@@ -70,7 +70,7 @@ function InsightsBody({ isAdmin, workspace }: { isAdmin: boolean; workspace: str
     analyticsApi.query({ ...range_, group_by: by }).then((r) => {
       if (!live) return;
       if (r.error) setDenied(r.error);
-      setGrouped({ range: range_, by, rows: r.groups });
+      setGrouped({ range: range_, by, rows: r.groups, failed: !!r.failed });
     });
     return () => {
       live = false;
@@ -87,7 +87,7 @@ function InsightsBody({ isAdmin, workspace }: { isAdmin: boolean; workspace: str
   }
 
   const { stats = null, agents = null, people = [] } = shown ?? {};
-  const rows = shown && grouped?.range === shown.range && grouped.by === by ? grouped.rows : null;
+  const rows = shown && grouped?.range === shown.range && grouped.by === by ? grouped : null;
   const costs = (agents ?? []).map((g) => g.cost_usd).filter((c): c is number => c !== null);
   const totals: [string, string][] = agents
     ? [
@@ -122,7 +122,8 @@ function InsightsBody({ isAdmin, workspace }: { isAdmin: boolean; workspace: str
         </HStack>
       </HStack>
       {denied && <Banner status="error" title={denied} />}
-      {agents && !denied && (
+      {shown?.failed && !denied && <Banner status="error" title="Insights could not be loaded" />}
+      {agents && !shown?.failed && !denied && (
         <>
           {!stats && <Banner status="error" title="Medians and tiers could not be loaded" />}
           <HStack gap={6} wrap="wrap">
@@ -156,7 +157,7 @@ function InsightsBody({ isAdmin, workspace }: { isAdmin: boolean; workspace: str
           <Heading level={2}>{`By ${by}`}</Heading>
           <div className={cells.wide}>
             <Table
-              data={rows ?? []}
+              data={rows?.rows ?? []}
               idKey="key"
               columns={[
                 { key: "key", header: BYS.find((x) => x.value === by)!.label },
@@ -166,7 +167,7 @@ function InsightsBody({ isAdmin, workspace }: { isAdmin: boolean; workspace: str
                 { key: "total_min", header: "Minutes" },
                 { key: "cost_usd", header: "Cost", renderCell: (g: Group) => <Text>{money(g.cost_usd)}</Text> },
               ]}
-              emptyState={<Empty>{rows ? "No runs in this range" : "Loading"}</Empty>}
+              emptyState={<Empty>{!rows ? "Loading" : rows.failed ? "Not loaded" : "No runs in this range"}</Empty>}
             />
           </div>
           <HStack gap={3} align="center">

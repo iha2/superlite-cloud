@@ -284,5 +284,6 @@ export type Group = {
   removed?: boolean;
 };
 
-export type Grouped = { groups: Group[]; error?: string };
+/** `failed`: nothing was loaded, so the empty list says nothing about the range. */
+export type Grouped = { groups: Group[]; error?: string; failed?: boolean };
 export type Raw = { rows: RunMetric[]; next: string | null; error?: string };

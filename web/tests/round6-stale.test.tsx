@@ -151,6 +151,22 @@ describe("c4896747817 FilesPanel ignores an older diff", () => {
     await tick();
     expect(screen.queryByText(/stale-r1/)).toBeNull();
   });
+
+  it("a new list keeps the open diff and asks it again, unless its file is gone", async () => {
+    m(runsApi.diff).mockResolvedValueOnce("+one");
+    const again = deferred<string>();
+    m(runsApi.diff).mockImplementationOnce(() => again.promise);
+    const { rerender } = render(wrap(<FilesPanel runRef="chris/r1" files={files} />));
+    fireEvent.click(await screen.findByRole("button", { name: "a.py" }));
+    await screen.findByText(/one/);
+    rerender(wrap(<FilesPanel runRef="chris/r1" files={[...files]} />));
+    await tick();
+    expect(screen.getByText(/one/)).toBeTruthy();
+    again.resolve("+two");
+    await screen.findByText(/two/);
+    rerender(wrap(<FilesPanel runRef="chris/r1" files={[files[1]]} />));
+    await waitFor(() => expect(screen.queryByText(/two/)).toBeNull());
+  });
 });
 
 describe("c4896747895 the list keeps refreshing while idle", () => {

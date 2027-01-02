@@ -158,4 +158,17 @@ describe("one change at a time", () => {
     saved({});
     await waitFor(() => expect(api.unshare).toHaveBeenCalledWith("me/run", "pat"));
   });
+
+  it("a later success does not wipe why an earlier change was refused", async () => {
+    let refuse: (v: unknown) => void = () => {};
+    m(api.share).mockImplementationOnce(() => new Promise((r) => (refuse = r)));
+    m(api.unshare).mockResolvedValue({});
+    panel();
+    await chooseEdit();
+    await waitFor(() => expect(api.share).toHaveBeenCalled());
+    fireEvent.click(screen.getByRole("button", { name: "Remove pat" }));
+    refuse({ error: "not allowed" });
+    await waitFor(() => expect(onChange).toHaveBeenCalled());
+    expect(screen.getByText("not allowed")).toBeTruthy();
+  });
 });

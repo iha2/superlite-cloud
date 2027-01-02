@@ -185,7 +185,8 @@ def register(router, deps: dict) -> None:
         if not match:
             raise ApiError(404, "not found")
         res = await run_in_threadpool(m.recheck, store, who.workspace, match[0]["url"])
-        return {**res, "push": await run_in_threadpool(_may_push, who, match[0]["url"])} if res["read"] else res
+        # also when the read failed: that is asked without a token, and says nothing of the member's own
+        return {**res, "push": await run_in_threadpool(_may_push, who, match[0]["url"])}
 
     @router.put("/repos/{name:path}/start-branch")
     @mapped

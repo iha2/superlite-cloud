@@ -76,6 +76,7 @@ describe("one token change at a time", () => {
     expect(f.removeToken).not.toHaveBeenCalled();
     await act(async () => saved(answer));
     expect(f.removeToken).toHaveBeenCalledWith("codex");
+    expect(screen.queryByText("token did not work") !== null).toBe("error" in answer);
   });
 });
 

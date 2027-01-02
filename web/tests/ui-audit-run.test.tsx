@@ -297,6 +297,27 @@ describe("run page", () => {
     expect(runsApi.files).toHaveBeenCalledTimes(calls);
   });
 
+  it("a list that fails to load says so and can be asked again", async () => {
+    m(runsApi.files).mockImplementationOnce(async (...a: unknown[]) => { (a[1] as () => void)(); return []; });
+    m(runsApi.files).mockImplementationOnce(async (...a: unknown[]) => { (a[1] as () => void)(); return []; });
+    setup({ status: "done", has_files: true });
+    await waitFor(() => expect(runsApi.files).toHaveBeenCalledTimes(1));
+    await act(async () => {});
+    await tab(/^Files/); // opening the tab asks again
+    expect(await screen.findByText("Files could not be loaded")).toBeTruthy();
+    expect(screen.queryByText("No changed files yet")).toBeNull();
+    await waitFor(() => expect(runsApi.files).toHaveBeenCalledTimes(2));
+    await act(async () => {});
+    fireEvent.click(button("Try again"));
+    expect(await screen.findByText("3 changed files")).toBeTruthy();
+  });
+
+  it("a waiting run's list is asked again when the tab opens: edits leave no event", async () => {
+    setup({ status: "waiting", waiting_on: "plan", has_files: true });
+    await tab(/Files \(3\)/);
+    await waitFor(() => expect(runsApi.files).toHaveBeenCalledTimes(2));
+  });
+
   it("opening the tab asks for no second list", async () => {
     setup({ status: "done", has_files: true });
     await tab(/Files \(3\)/);

@@ -151,6 +151,22 @@ describe("one range at a time", () => {
     expect(screen.queryByText("person-30")).toBeNull();
   });
 
+  it.each(["agent", "person"])("a failed %s query is an error, not zero runs", async (by) => {
+    an.query.mockImplementation(async (p: { group_by: string }) =>
+      p.group_by === by ? { groups: [], failed: true } : { groups: [grp("claude")] });
+    show();
+    expect(await screen.findByText("Insights could not be loaded")).toBeTruthy();
+    expect(screen.queryByText("Total minutes")).toBeNull();
+  });
+
+  it("a failed grouped query does not read as no runs", async () => {
+    an.query.mockImplementation(async (p: { group_by: string }) =>
+      p.group_by === "repo" ? { groups: [], failed: true } : { groups: [grp("claude")] });
+    show();
+    expect(await screen.findByText("Not loaded")).toBeTruthy();
+    expect(screen.queryByText("No runs in this range")).toBeNull();
+  });
+
   it("a failed stats call is an error, not an empty range", async () => {
     w.stats.mockResolvedValue(null);
     show();

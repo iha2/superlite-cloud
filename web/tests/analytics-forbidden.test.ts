@@ -14,5 +14,6 @@ describe("analytics client", () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 500, json: async () => ({}) }));
     const r = await analyticsApi.query({ group_by: "agent" });
     expect(r.error).toBeUndefined();
+    expect(r.failed).toBe(true);
   });
 });

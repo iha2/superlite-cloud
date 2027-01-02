@@ -329,6 +329,13 @@ export function RunView({ ws }: { ws?: string }) {
   // One file list for the Files tab and its count; an operator view has neither. Without the tab open it is asked
   // for only when the server says the run has files: otherwise it answers 404, which the browser logs as an error.
   // The count follows that answer too: a plan's files are gone once the plan is approved.
+  const [filesAsk, setFilesAsk] = useState(0);
+  const filesFailed = run?.has_files === true && files?.ref === ref && files.failed;
+  const openTab = (t: TabId) => {
+    setTab(t);
+    // Edits sent to a waiting run change its files and nothing else on it, so no event tells of them.
+    if (t === "files" && (run?.status === "waiting" || filesFailed)) setFilesAsk((n) => n + 1);
+  };
   const wantFiles = run?.has_files === true || tab === "files";
   useEffect(() => {
     if (ws || !canSee || !wantFiles) return;
@@ -340,7 +347,7 @@ export function RunView({ ws }: { ws?: string }) {
     return () => {
       live = false;
     };
-  }, [ref, ws, canSee, wantFiles, run?.status, run?.updated]);
+  }, [ref, ws, canSee, wantFiles, filesAsk, run?.status, run?.updated]);
 
   const ended = !!run && FINAL.includes(run.status);
   useEffect(() => {
@@ -455,7 +462,7 @@ export function RunView({ ws }: { ws?: string }) {
             ))}
           </Stack>
         ) : null}
-        <TabList value={cur} onChange={(v: string) => setTab(v as TabId)} hasDivider role="tablist">
+        <TabList value={cur} onChange={(v: string) => openTab(v as TabId)} hasDivider role="tablist">
           {tabs.map((t) => (
             <Tab
               key={t}
@@ -543,7 +550,11 @@ export function RunView({ ws }: { ws?: string }) {
           {cur === "files" ? (
             <Stack gap={4}>
               {fetchCommand}
-              <FilesPanel runRef={ref} files={files?.ref === ref ? files.list : null} />
+              <FilesPanel
+                runRef={ref}
+                files={files?.ref === ref ? files.list : null}
+                onRetry={filesFailed ? () => setFilesAsk((n) => n + 1) : undefined}
+              />
             </Stack>
           ) : null}
           {cur === "feed" ? (

@@ -30,8 +30,9 @@ export function SharingPanel({
   const add = async (level: "view" | "edit") => {
     const h = handle.trim();
     if (!h) return;
+    setError(null); // here, not on success: a later change must not wipe why an earlier one was refused
     const r = await serial(() => api.share(runRef, h, level));
-    setError(r.error ?? null);
+    if (r.error) setError(r.error);
     if (!r.error) {
       setHandle("");
       onChange();
@@ -39,13 +40,15 @@ export function SharingPanel({
   };
   // The shown level comes from props, so a refused change leaves the old one in place.
   const change = async (h: string, level: "view" | "edit") => {
+    setError(null);
     const r = await serial(() => api.share(runRef, h, level));
-    setError(r.error ?? null);
+    if (r.error) setError(r.error);
     if (!r.error) onChange();
   };
   const remove = async (h: string) => {
+    setError(null);
     const r = await serial(() => api.unshare(runRef, h));
-    setError(r.error ?? null);
+    if (r.error) setError(r.error);
     if (!r.error) onChange();
   };
 
