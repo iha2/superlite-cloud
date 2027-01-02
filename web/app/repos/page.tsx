@@ -28,14 +28,17 @@ const FINAL: Status[] = ["done", "failed", "cancelled"];
 const NO_PUSH = "Runs cannot push here. Connect a git host in Settings.";
 
 function Access({ repo }: { repo: Repo }) {
-  if (repo.error) return <Badge label={repo.error} variant="error" className={styles.square} />;
   const label = (name: string, value: boolean | null) => `${name} ${value === null ? "unknown" : value ? "ok" : "no"}`;
   return (
     <VStack gap={1}>
-      <HStack gap={1}>
-        <Badge label={label("read", repo.read)} variant={repo.read ? "success" : "neutral"} className={styles.square} />
-        <Badge label={label("push", repo.push)} variant={repo.push ? "success" : "neutral"} className={styles.square} />
-      </HStack>
+      {repo.error ? (
+        <Badge label={repo.error} variant="error" className={styles.square} />
+      ) : (
+        <HStack gap={1}>
+          <Badge label={label("read", repo.read)} variant={repo.read ? "success" : "neutral"} className={styles.square} />
+          <Badge label={label("push", repo.push)} variant={repo.push ? "success" : "neutral"} className={styles.square} />
+        </HStack>
+      )}
       {repo.push === false && (
         <Text color="secondary">
           {NO_PUSH} <Link href="/settings">Open Settings</Link>
@@ -98,7 +101,7 @@ export default function ReposPage() {
 
   // The server's count stands until the team's runs arrive; after that the live stream decides.
   const liveRuns = (repo: Repo) =>
-    team.runs.length
+    team.loaded
       ? team.runs.filter((r) => !FINAL.includes(r.status) && sameRepo(r.repo, repo, repo.name)).length
       : repo.live_runs;
 

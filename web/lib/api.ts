@@ -56,8 +56,13 @@ export const api = {
   },
   register: (code: string, password: string) =>
     write("POST", "/register", { code, password }),
-  runs: (scope: "team" | "mine" | "shared") =>
-    read<RunSummary[]>(`/runs?scope=${enc(scope)}`, []),
+  // A failed load gives [] and calls `onError`, for a caller that must not read it as "no runs".
+  runs: async (scope: "team" | "mine" | "shared", onError?: () => void): Promise<RunSummary[]> => {
+    const r = await call("GET", `/runs?scope=${enc(scope)}`);
+    if (r.ok) return r.json as RunSummary[];
+    onError?.();
+    return [];
+  },
   run: async (ref: string): Promise<RunDetail | null> => {
     const r = await call("GET", `/runs/${enc(ref)}`);
     return r.ok ? (r.json as RunDetail) : null;

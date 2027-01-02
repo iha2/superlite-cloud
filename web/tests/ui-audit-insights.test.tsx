@@ -146,9 +146,11 @@ describe("one range at a time", () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(screen.queryByText("person-7")).toBeNull();
     expect(screen.queryByText("repo-7")).toBeNull();
+    expect(screen.queryByText("Download CSV")).toBeNull(); // it would already be of the new range
     late({ groups: groups({ group_by: "agent" }, 7) });
     for (const t of ["agent-7", "person-7", "repo-7"]) expect(await screen.findByText(t)).toBeTruthy();
     expect(screen.queryByText("person-30")).toBeNull();
+    expect(screen.getByText("Download CSV")).toBeTruthy();
   });
 
   it.each(["agent", "person"])("a failed %s query is an error, not zero runs", async (by) => {

@@ -24,10 +24,13 @@ export const IDLE_REFRESH_MS = 30_000;
 export function useRuns(scope: "team" | "mine" | "shared"): {
   runs: RunSummary[];
   live: boolean;
+  /** A list has arrived, so an empty one means no runs. */
+  loaded: boolean;
   refresh: () => void;
 } {
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [live, setLive] = useState(false);
+  const [loaded, setLoaded] = useState(false);
   const reload = useRef<() => void>(() => {});
 
   useEffect(() => {
@@ -47,8 +50,10 @@ export function useRuns(scope: "team" | "mine" | "shared"): {
       }
       loading = true;
       try {
-        const list = await api.runs(scope);
-        if (dead) return;
+        let failed = false;
+        const list = await api.runs(scope, () => (failed = true));
+        if (dead || failed) return; // what was loaded before still stands
+        setLoaded(true);
         known = new Set(list.map((r) => r.ref));
         active = list.some((r) => !FINAL.includes(r.status));
         setRuns(list);
@@ -116,7 +121,7 @@ export function useRuns(scope: "team" | "mine" | "shared"): {
   }, [scope]);
 
   const refresh = useCallback(() => reload.current(), []);
-  return { runs, live, refresh };
+  return { runs, live, loaded, refresh };
 }
 
 // A run can end more than once (the server's own retry, a PR comment), so a terminal status in the

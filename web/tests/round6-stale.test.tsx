@@ -152,6 +152,21 @@ describe("c4896747817 FilesPanel ignores an older diff", () => {
     expect(screen.queryByText(/stale-r1/)).toBeNull();
   });
 
+  it("a failed diff says so, and never replaces one on screen", async () => {
+    const fail = async (...a: unknown[]) => { (a[2] as () => void)(); return ""; };
+    m(runsApi.diff).mockImplementationOnce(fail);
+    const { rerender } = render(wrap(<FilesPanel runRef="chris/r1" files={files} />));
+    fireEvent.click(await screen.findByRole("button", { name: "a.py" }));
+    await screen.findByText("This diff could not be loaded");
+    m(runsApi.diff).mockResolvedValueOnce("+one");
+    fireEvent.click(screen.getByRole("button", { name: "a.py" }));
+    await screen.findByText(/one/);
+    m(runsApi.diff).mockImplementationOnce(fail);
+    rerender(wrap(<FilesPanel runRef="chris/r1" files={[...files]} />));
+    await tick();
+    expect(screen.getByText(/one/)).toBeTruthy();
+  });
+
   it("a new list keeps the open diff and asks it again, unless its file is gone", async () => {
     m(runsApi.diff).mockResolvedValueOnce("+one");
     const again = deferred<string>();

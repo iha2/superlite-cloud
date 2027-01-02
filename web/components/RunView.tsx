@@ -26,6 +26,7 @@ import { GiveDialog } from "@/components/GiveDialog";
 import { api } from "@/lib/api";
 import { runsApi } from "@/lib/apiRuns";
 import { opRunClient, userRunClient, type RunClient } from "@/lib/runClient";
+import { useSerial } from "@/lib/serial";
 import { useRunFeed } from "@/lib/sse";
 import { useMe } from "@/lib/useMe";
 import type { PlanDoc, RunDetail, RunEvent, RunFile } from "@/lib/types";
@@ -206,7 +207,9 @@ function RunMeta({ run }: { run: RunDetail }) {
 type SentNudge = { key: number; text: string; after: number };
 
 // The sent nudges that no later nudge event answers; each event answers at most one, and a teammate's answers none.
-// The server may change the text (redacted, cut), so an event that matches no text answers the oldest.
+// The server may change the text (redacted, cut), so an event with such a text answers the oldest when it matches none.
+// Any other text that matches none was sent elsewhere, such as from your other tab.
+const CHANGED = /\[redacted\]|\*\*\*|…$/;
 function unanswered(sent: SentNudge[], events: RunEvent[], handle: string): SentNudge[] {
   let left = sent;
   for (const e of events) {
@@ -214,7 +217,7 @@ function unanswered(sent: SentNudge[], events: RunEvent[], handle: string): Sent
     if (e.kind !== "nudge" && e.kind !== "reopened") continue;
     if (e.data.by && e.data.by !== handle) continue;
     const newer = left.filter((n) => e.id > n.after);
-    const hit = newer.find((n) => n.text === e.data.text) ?? newer[0];
+    const hit = newer.find((n) => n.text === e.data.text) ?? (CHANGED.test(String(e.data.text ?? "…")) ? newer[0] : undefined);
     if (hit) left = left.filter((n) => n !== hit);
   }
   return left;
@@ -232,10 +235,11 @@ export function RunView({ ws }: { ws?: string }) {
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [nudge, setNudge] = useState("");
+  const serial = useSerial();
   const [answer, setAnswer] = useState("");
   const [sent, setSent] = useState<SentNudge[]>([]);
   const [asking, setAsking] = useState(false);
-  const [files, setFiles] = useState<{ ref: string; list: RunFile[]; failed: boolean } | null>(null);
+  const [files, setFiles] = useState<{ ref: string; status: string; list: RunFile[]; failed: boolean } | null>(null);
   const [tab, setTab] = useState<TabId>("overview");
   const tabsId = useId();
 
@@ -330,7 +334,9 @@ export function RunView({ ws }: { ws?: string }) {
   // for only when the server says the run has files: otherwise it answers 404, which the browser logs as an error.
   // The count follows that answer too: a plan's files are gone once the plan is approved.
   const [filesAsk, setFilesAsk] = useState(0);
-  const filesFailed = run?.has_files === true && files?.ref === ref && files.failed;
+  // A plan's files and the finished build's are different lists: one never stands in for the other.
+  const filesNow = files && files.ref === ref && files.status === run?.status ? files : null;
+  const filesFailed = run?.has_files === true && !!filesNow?.failed;
   const openTab = (t: TabId) => {
     setTab(t);
     // Edits sent to a waiting run change its files and nothing else on it, so no event tells of them.
@@ -341,8 +347,9 @@ export function RunView({ ws }: { ws?: string }) {
     if (ws || !canSee || !wantFiles) return;
     let live = true;
     let failed = false;
+    const status = run?.status ?? "";
     void Promise.resolve(runsApi.files?.(ref, () => (failed = true))).then((f) => {
-      if (live && Array.isArray(f)) setFiles({ ref, list: f, failed });
+      if (live && Array.isArray(f)) setFiles({ ref, status, list: f, failed });
     });
     return () => {
       live = false;
@@ -467,7 +474,7 @@ export function RunView({ ws }: { ws?: string }) {
             <Tab
               key={t}
               value={t}
-              label={t === "files" && run.has_files === true && files?.ref === ref && !files.failed ? `${TAB_LABEL[t]} (${files.list.length})` : TAB_LABEL[t]}
+              label={t === "files" && run.has_files === true && filesNow && !filesNow.failed ? `${TAB_LABEL[t]} (${filesNow.list.length})` : TAB_LABEL[t]}
               panelId={`${tabsId}-${t}`}
             />
           ))}
@@ -552,7 +559,7 @@ export function RunView({ ws }: { ws?: string }) {
               {fetchCommand}
               <FilesPanel
                 runRef={ref}
-                files={files?.ref === ref ? files.list : null}
+                files={filesNow ? filesNow.list : null}
                 onRetry={filesFailed ? () => setFilesAsk((n) => n + 1) : undefined}
               />
             </Stack>
@@ -576,7 +583,7 @@ export function RunView({ ws }: { ws?: string }) {
             </Stack>
           ) : null}
           {cur === "sharing" ? (
-            <SharingPanel runRef={ref} owner={run.owner_handle} shares={run.shares ?? []} onChange={load} />
+            <SharingPanel runRef={ref} owner={run.owner_handle} shares={run.shares ?? []} onChange={load} serial={serial} />
           ) : null}
         </div>
       </Stack>

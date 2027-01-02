@@ -234,8 +234,8 @@ def register(router, deps: dict) -> None:
         want = _key(display_url(url))  # the page holds the display form of a URL with credentials
         shares = {r["task"]: r["level"] for r in
                   store.query("SELECT task, level FROM run_shares WHERE member=?", (who.member,))}
-        out = []
-        for row in store.query("SELECT id, workspace, owner, name, repo, result FROM tasks "
+        out, done = [], set()
+        for row in store.query("SELECT id, workspace, owner, name, repo, result, status FROM tasks "
                                "WHERE workspace=? AND result IS NOT NULL ORDER BY created DESC, rowid DESC",
                                (who.workspace,)):
             if _key(display_url(row["repo"] or "")) != want or _level_of(who, row, shares) == "none":
@@ -246,10 +246,15 @@ def register(router, deps: dict) -> None:
                 continue
             if isinstance(res, dict) and res.get("pushed") is True and isinstance(res.get("branch"), str):
                 out.append({"branch": res["branch"], "run_id": row["id"], "run": row["name"], "at": None})
-        # The push is the run's last hand back; `updated` also moves on a rename or a give. No record: unknown.
+                if row["status"] == "done":
+                    done.add(row["id"])
+        # The push is a hand back of the run; `updated` also moves on a rename or a give. A done run saved the
+        # result of its last one. Otherwise the last may be a later attempt's, with the result still the one
+        # before, so only a single hand back is sure. Anything else is unknown.
         times = {r["task"]: r["at"] for r in store.query(
-            "SELECT task, at FROM events WHERE id IN (SELECT MAX(id) FROM events WHERE kind='handback' AND task IN "
-            "(SELECT value FROM json_each(?)) GROUP BY task)", (json.dumps([b["run_id"] for b in out]),))} if out else {}
+            "SELECT e.task, e.at, h.n FROM events e JOIN (SELECT MAX(id) AS id, COUNT(*) AS n FROM events "
+            "WHERE kind='handback' AND task IN (SELECT value FROM json_each(?)) GROUP BY task) h ON h.id=e.id",
+            (json.dumps([b["run_id"] for b in out]),)) if r["n"] == 1 or r["task"] in done} if out else {}
         for b in out:
             b["at"] = times.get(b["run_id"])
         out.sort(key=lambda b: b["at"] or "", reverse=True)  # stable: the unknown ones come last, as they were

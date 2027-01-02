@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { renderHook } from "@testing-library/react";
-import { MAX_WAIT_MS, useSerial } from "@/lib/serial";
+import { useSerial } from "@/lib/serial";
 
 beforeEach(() => void vi.useFakeTimers());
 afterEach(() => void vi.useRealTimers());
@@ -13,13 +13,15 @@ it("runs in order, and a failed action does not stop the next", async () => {
   await expect(second).resolves.toBe("yes");
 });
 
-it("an action that never ends holds the next one back only so long", async () => {
+it("the next one waits however long the first takes: its request may still arrive", async () => {
   const serial = renderHook(() => useSerial()).result.current;
   const next = vi.fn(async () => {});
-  void serial(() => new Promise(() => {}));
+  let end: () => void = () => {};
+  void serial(() => new Promise<void>((r) => (end = r)));
   void serial(next);
-  await vi.advanceTimersByTimeAsync(MAX_WAIT_MS - 1);
+  await vi.advanceTimersByTimeAsync(600_000);
   expect(next).not.toHaveBeenCalled();
-  await vi.advanceTimersByTimeAsync(1);
+  end();
+  await vi.advanceTimersByTimeAsync(0);
   expect(next).toHaveBeenCalledTimes(1);
 });

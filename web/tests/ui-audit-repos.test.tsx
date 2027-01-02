@@ -22,7 +22,8 @@ vi.mock("@/components/AppShell", () => ({
   AppShell: ({ children }: { children: React.ReactNode }) => <main>{children}</main>,
 }));
 let data: RunSummary[] = [];
-vi.mock("@/lib/sse", () => ({ useRuns: () => ({ runs: data, live: true, refresh: () => {} }) }));
+let loaded = false;
+vi.mock("@/lib/sse", () => ({ useRuns: () => ({ runs: data, loaded, live: true, refresh: () => {} }) }));
 vi.mock("@/lib/apiWorkspace", () => ({
   wsApi: {
     repos: vi.fn(), checkRepo: vi.fn(), addRepo: vi.fn(), recheckRepo: vi.fn(), removeRepo: vi.fn(),
@@ -63,6 +64,8 @@ beforeEach(() => {
   w.recheckRepo.mockResolvedValue({});
   w.removeRepo.mockResolvedValue({});
   data = [];
+  loaded = false;
+  window.history.replaceState(null, "", "/");
 });
 afterEach(cleanup);
 
@@ -122,6 +125,7 @@ describe("G18 remove confirms", () => {
 
 describe("G19 live counts", () => {
   it("live counts follow the team runs without a reload, matched by repo", async () => {
+    loaded = true;
     data = [
       run({}),
       run({ id: "r2", repo: "git@github.com:acme/web.git", status: "waiting" }),
@@ -143,6 +147,13 @@ describe("G19 live counts", () => {
     wrap(<Repos />);
     await screen.findByRole("link", { name: "acme/web" });
     expect(screen.getByText("7")).toBeTruthy();
+  });
+
+  it("an empty list of runs that did arrive counts as none", async () => {
+    loaded = true;
+    wrap(<Repos />);
+    await screen.findByRole("link", { name: "acme/web" });
+    expect(screen.queryByText("7")).toBeNull();
   });
 });
 
@@ -278,6 +289,40 @@ describe("G20 your own push access", () => {
     await screen.findByText(NO_PUSH);
     fireEvent.click(screen.getByRole("button", { name: "Add" }));
     expect(await screen.findByText("push no")).toBeTruthy();
+  });
+
+  it("the list shows it beside a failed read", async () => {
+    w.repos.mockResolvedValue([repo({ push: null, error: "cannot read" })]);
+    w.recheckRepo.mockResolvedValue({ push: false });
+    wrap(<Repos />);
+    await screen.findByText("cannot read");
+    fireEvent.click(screen.getByRole("button", { name: "Recheck" }));
+    expect(await screen.findByText(NO_PUSH, { exact: false })).toBeTruthy();
+    expect(screen.getByText("cannot read")).toBeTruthy();
+  });
+
+  it("an older answer does not overwrite the recheck's, and a typed branch stays", async () => {
+    let old: (v: unknown) => void = () => {};
+    w.repoPush.mockImplementationOnce(() => new Promise((r) => (old = r)));
+    w.recheckRepo.mockResolvedValue({ push: true });
+    wrap(<RepoDetail />);
+    fireEvent.change(await screen.findByLabelText("Starting branch"), { target: { value: "develop" } });
+    fireEvent.click(screen.getByRole("button", { name: "Recheck" }));
+    await screen.findByText("push ok");
+    await waitFor(() => expect(w.repos).toHaveBeenCalledTimes(2));
+    old(false);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.getByText("push ok")).toBeTruthy();
+    expect((screen.getByLabelText("Starting branch") as HTMLInputElement).value).toBe("develop");
+  });
+
+  it("an address with another URL never offers the repo of the same name", async () => {
+    window.history.replaceState(null, "", "/repos/acme/web?url=" + encodeURIComponent("https://gitlab.example.com/acme/web"));
+    wrap(<RepoDetail />);
+    await screen.findByRole("heading", { name: "acme/web" });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByRole("button", { name: "Recheck" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Remove" })).toBeNull();
   });
 
   it("a push without a recorded time says unknown", async () => {

@@ -170,11 +170,15 @@ function InsightsBody({ isAdmin, workspace }: { isAdmin: boolean; workspace: str
               emptyState={<Empty>{!rows ? "Loading" : rows.failed ? "Not loaded" : "No runs in this range"}</Empty>}
             />
           </div>
-          <HStack gap={3} align="center">
-            <Link href={analyticsApi.csvUrl({ ...range_, group_by: by })}>Download CSV</Link>
-          </HStack>
-          <Heading level={2}>Pull this from a script</Heading>
-          <CopyBlock text={analyticsApi.curl({ ...range_, group_by: by }, origin)} />
+          {rows && !rows.failed && rows.range === range_ && (
+            <>
+              <HStack gap={3} align="center">
+                <Link href={analyticsApi.csvUrl({ ...range_, group_by: by })}>Download CSV</Link>
+              </HStack>
+              <Heading level={2}>Pull this from a script</Heading>
+              <CopyBlock text={analyticsApi.curl({ ...range_, group_by: by }, origin)} />
+            </>
+          )}
           <Heading level={2}>By tier</Heading>
           <Text color="secondary">First pass: finished by the first agent that took the task.</Text>
           <div className={cells.wide}>

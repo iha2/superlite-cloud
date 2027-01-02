@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, useRef } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { Badge } from "@astryxdesign/core/Badge";
 import { Banner } from "@astryxdesign/core/Banner";
@@ -49,13 +49,19 @@ export default function RepoDetailPage() {
   const router = useRouter();
   const team = useRuns("team");
 
+  const saved = useRef<{ url?: string; start: string }>({ start: "" });
   const load = useCallback(() => {
     const url = new URLSearchParams(window.location.search).get("url");
     return wsApi.repos().then((l) => {
       const named = l.filter((r) => r.name === name);
-      const found = (url ? named.find((r) => r.url === url) : undefined) ?? named[0] ?? null;
+      // An address that names a URL means that repo only, never one of the same name on another host.
+      const found = (url ? named.find((r) => r.url === url) : named[0]) ?? null;
       setRepo(found);
-      setBranch(found?.start_branch ?? "");
+      const was = saved.current;
+      const now = { url: found?.url, start: found?.start_branch ?? "" };
+      saved.current = now;
+      // A branch typed but not saved yet outlives a recheck.
+      setBranch((cur) => (cur === was.start || was.url !== now.url ? now.start : cur));
     });
   }, [name]);
   useEffect(() => {
@@ -79,13 +85,15 @@ export default function RepoDetailPage() {
 
   // Whether your own runs could push here; it depends on your token, so the repo itself does not say.
   const [canPush, setCanPush] = useState<{ url: string; push: boolean | null } | null>(null);
+  const answers = useRef(0); // rechecks answered: a question asked before one must not overwrite it
   useEffect(() => {
     if (!repoUrl) return;
     let live = true;
+    const asked = answers.current;
     Promise.resolve()
       .then(() => wsApi.repoPush(repoUrl))
       .then(
-        (push) => live && setCanPush({ url: repoUrl, push }),
+        (push) => live && asked === answers.current && setCanPush({ url: repoUrl, push }),
         () => {}, // unknown, as before
       );
     return () => {
@@ -97,7 +105,10 @@ export default function RepoDetailPage() {
   async function recheck(url: string) {
     const r = await wsApi.recheckRepo(url);
     setError(r.error ?? null);
-    if (!r.error) setCanPush({ url, push: r.push ?? null });
+    if (!r.error) {
+      answers.current += 1;
+      setCanPush({ url, push: r.push ?? null });
+    }
     await load();
   }
   async function remove(url: string) {
@@ -109,7 +120,9 @@ export default function RepoDetailPage() {
   async function saveBranch(url: string) {
     const r = await wsApi.setStartBranch(url, branch.trim() || null);
     setError(r.error ?? null);
-    if (!r.error) await load();
+    if (r.error) return;
+    setBranch(branch.trim());
+    await load();
   }
 
   if (!me) return null;

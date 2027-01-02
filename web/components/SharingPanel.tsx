@@ -9,7 +9,7 @@ import { Banner } from "@astryxdesign/core/Banner";
 import { Selector } from "@astryxdesign/core/Selector";
 import { TeammatePicks } from "@/components/GiveDialog";
 import { api } from "@/lib/api";
-import { useSerial } from "@/lib/serial";
+import { useSerial, type Serial } from "@/lib/serial";
 import type { Share } from "@/lib/types";
 
 export function SharingPanel({
@@ -17,15 +17,19 @@ export function SharingPanel({
   owner,
   shares,
   onChange,
+  serial: given,
 }: {
   runRef: string;
   owner?: string;
   shares: Share[];
   onChange: () => void;
+  /** The page's own queue, which outlives this panel when another tab is opened. */
+  serial?: Serial;
 }) {
   const [handle, setHandle] = useState("");
   const [error, setError] = useState<string | null>(null);
-  const serial = useSerial(); // a level change is an upsert: one still under way would bring a removed share back
+  const own = useSerial();
+  const serial = given ?? own; // a level change is an upsert: one still under way would bring a removed share back
 
   const add = async (level: "view" | "edit") => {
     const h = handle.trim();

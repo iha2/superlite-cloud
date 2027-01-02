@@ -4,7 +4,7 @@ import { Theme } from "@astryxdesign/core/theme";
 import { themes } from "../astryx-themes";
 
 vi.mock("@/lib/apiWorkspace", () => ({
-  wsApi: { providerKeys: vi.fn(), webhooks: vi.fn(), addWebhook: vi.fn(), testWebhook: vi.fn(), removeWebhook: vi.fn(), saveProviderKey: vi.fn() },
+  wsApi: { providerKeys: vi.fn(), webhooks: vi.fn(), addWebhook: vi.fn(), testWebhook: vi.fn(), removeWebhook: vi.fn(), saveProviderKey: vi.fn(), removeProviderKey: vi.fn() },
 }));
 
 import { wsApi } from "@/lib/apiWorkspace";
@@ -29,6 +29,26 @@ beforeEach(() => {
     this.removeAttribute("open");
   };
   w.webhooks.mockResolvedValue([hook]);
+});
+
+// First: a hung action in a later test holds back every later transition.
+describe("one key change at a time", () => {
+  it("a removal waits for a replacement being tested", async () => {
+    let saved: (v: unknown) => void = () => {};
+    w.saveProviderKey.mockImplementationOnce(() => new Promise((r) => (saved = r)));
+    w.removeProviderKey.mockResolvedValue({});
+    w.providerKeys.mockResolvedValue([{ provider: "anthropic", label: "Anthropic", used_by: ["claude"], masked: "****a1b2", tested_at: null }]);
+    wrap(<ModelKeys isAdmin />);
+    fireEvent.change(await screen.findByLabelText("Anthropic key"), { target: { value: "sk-new" } });
+    fireEvent.click(screen.getByRole("button", { name: "Replace Anthropic" }));
+    await waitFor(() => expect(w.saveProviderKey).toHaveBeenCalledWith("anthropic", "sk-new"));
+    fireEvent.click(screen.getByRole("button", { name: "Remove Anthropic" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm remove" }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(w.removeProviderKey).not.toHaveBeenCalled();
+    saved({});
+    await waitFor(() => expect(w.removeProviderKey).toHaveBeenCalledWith("anthropic"));
+  });
 });
 
 describe("webhooks", () => {

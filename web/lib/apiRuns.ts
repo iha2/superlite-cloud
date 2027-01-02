@@ -42,15 +42,17 @@ export const runsApi = {
     onError?.();
     return [];
   },
-  diff: async (ref: string, path: string): Promise<string> => {
+  diff: async (ref: string, path: string, onError?: () => void): Promise<string> => {
     try {
       const res = await fetch(`${BASE}/${enc(ref)}/diff?path=${enc(path)}`, {
         credentials: "same-origin",
       });
-      return res.ok ? await res.text() : "";
+      if (res.ok) return await res.text();
     } catch {
-      return "";
+      // reported below
     }
+    onError?.();
+    return "";
   },
   bundleUrl: (ref: string): string => `${BASE}/${enc(ref)}/bundle`,
 };

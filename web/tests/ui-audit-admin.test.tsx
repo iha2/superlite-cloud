@@ -137,7 +137,11 @@ describe("members", () => {
     fireEvent.click(screen.getByRole("button", { name: "Lock" }));
     await screen.findByText("not now");
     expect(screen.getByText(link)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Lock" }));
+    await waitFor(() => {
+      // a click is ignored while the first one is still ending
+      if (m.lockMember.mock.calls.length < 2) fireEvent.click(screen.getByRole("button", { name: "Lock" }));
+      expect(m.lockMember).toHaveBeenCalledTimes(2);
+    });
     await waitFor(() => expect(screen.queryByText(link)).toBeNull());
   });
 

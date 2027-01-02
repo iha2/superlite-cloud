@@ -75,8 +75,10 @@ def _push_status(cred: RunCred, url: str, http: Callable) -> int:
 
 
 def may_push(store: Store, vault: Vault, member: str, repo: str, require_pr: bool, http: Callable) -> bool | None:
-    """Would the host take this member's push to the repo? None when it cannot be told: another host, no answer,
-    or no token of their own while runs may still go out with the worker's. Writes nothing."""
+    """Would this member's runs be able to push to the repo? None when it cannot be told: another host or no
+    answer. Without `require_pr` a run whose member may not push is pushed with the worker's own login, which is
+    not asked here, so a refusal is None too. Writes nothing."""
+    no = False if require_pr else None
     try:
         url = repos.canonical(repos.expand_shorthand(repo))
     except Rejected:
@@ -87,14 +89,14 @@ def may_push(store: Store, vault: Vault, member: str, repo: str, require_pr: boo
     try:
         cred = GitCreds(store, vault, None).for_run(member, host)
     except Rejected:  # the saved token cannot be read
-        return False
+        return no
     if cred is None:
-        return False if require_pr else None
+        return no
     try:
         status = _push_status(cred, to, http)
     except Rejected:
         return None
-    return True if status == 200 else None if status in MOVED else False
+    return True if status == 200 else None if status in MOVED else no
 
 
 def _new_address(url: str, location) -> str | None:

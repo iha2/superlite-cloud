@@ -182,6 +182,19 @@ def test_provider_key_tested_at_for_admins_only(env):
     assert set(tested("bob").values()) == {None}
 
 
+def test_push_time_is_unknown_when_a_later_attempt_handed_back(env):
+    run(env, "t_1", result={"branch": "superlite/a", "pushed": True})
+    for at in (T0, T0 + timedelta(hours=1)):
+        env[1].exec("INSERT INTO events(task,kind,data,at) VALUES('t_1','handback','{}',?)", (at.isoformat(),))
+    assert branches(env, "ada")[0]["at"] == (T0 + timedelta(hours=1)).isoformat()
+    # reopened: the second hand back is an attempt that has saved no result, or failed before it could
+    for status in ("running", "failed"):
+        env[1].exec("UPDATE tasks SET status=? WHERE id='t_1'", (status,))
+        assert branches(env, "ada")[0]["at"] is None
+    env[1].exec("DELETE FROM events WHERE at=?", ((T0 + timedelta(hours=1)).isoformat(),))
+    assert branches(env, "ada")[0]["at"] == T0.isoformat()
+
+
 def test_event_queries_use_their_index(env):
     store = env[1]
     migrate.apply(store, "", "test")
@@ -204,8 +217,8 @@ def test_no_runs_reads_no_events(env, monkeypatch):
 
 
 @pytest.mark.parametrize("status, require_pr, want", [
-    (200, False, True), (403, False, False), (404, False, False), (401, False, False), (301, False, None),
-    (500, False, None), (None, False, None), (None, True, False)])  # None: the member has no token
+    (200, True, True), (403, True, False), (404, True, False), (401, True, False), (301, True, None),
+    (500, True, None), (None, True, False), (200, False, True), (403, False, None), (None, False, None)])  # None: the member has no token
 def test_push_is_the_members_own_answer(env, monkeypatch, status, require_pr, want):
     c, store, ws, ids = env
     asked = []
@@ -237,6 +250,7 @@ def test_push_is_the_members_own_answer(env, monkeypatch, status, require_pr, wa
 def test_recheck_answers_push_without_storing_it(env, monkeypatch, read):
     c, store, ws, ids = env
     c.deps["http"] = lambda *a: (403, {})
+    c.deps["settings"] = dataclasses.replace(c.deps["settings"], require_pr=True)
     monkeypatch.setattr(repos, "check", lambda url: {"read": read, "push": None, "default_branch": "main", "error": None})
     repos.add_repo(store, ws["acme"], REPO, ids["ada"])
     store.exec("INSERT INTO git_credentials(member,host,ciphertext,login,source,set_at) VALUES(?,?,?,?,?,?)",

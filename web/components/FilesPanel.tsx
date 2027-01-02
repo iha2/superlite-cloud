@@ -11,7 +11,7 @@ import type { RunFile } from "@/lib/types";
 /** `files`: the run's list, loaded by the page for the tab's count too; null while it loads. `onRetry`: given when
  *  that list could not be loaded. */
 export function FilesPanel({ runRef, files, onRetry }: { runRef: string; files: RunFile[] | null; onRetry?: () => void }) {
-  const [open, setOpen] = useState<{ ref: string; path: string; diff: string | null } | null>(null);
+  const [open, setOpen] = useState<{ ref: string; path: string; diff: string | null; failed?: boolean } | null>(null);
   const sel = open?.ref === runRef ? open.path : null;
   const diff = open?.ref === runRef ? open.diff : null;
   const token = useRef(0); // one per diff request; a run change or unmount bumps it so older ones are dropped
@@ -25,8 +25,12 @@ export function FilesPanel({ runRef, files, onRetry }: { runRef: string; files: 
 
   const load = async (path: string) => {
     const mine = ++token.current;
-    const d = await runsApi.diff(runRef, path);
-    if (token.current === mine) setOpen({ ref: runRef, path, diff: d });
+    let failed = false;
+    const d = await runsApi.diff(runRef, path, () => (failed = true));
+    if (token.current !== mine) return;
+    // A refresh that fails leaves the diff that is on screen.
+    if (!failed) setOpen({ ref: runRef, path, diff: d });
+    else setOpen((cur) => (cur && cur.diff !== null ? cur : { ref: runRef, path, diff: null, failed }));
   };
   const pick = (path: string) => {
     setOpen({ ref: runRef, path, diff: null });
@@ -70,7 +74,9 @@ export function FilesPanel({ runRef, files, onRetry }: { runRef: string; files: 
           <Text type="supporting">{`+${f.added} -${f.removed}`}</Text>
         </Stack>
       ))}
-      {sel && diff === null ? <Text type="supporting">Loading…</Text> : null}
+      {sel && diff === null ? (
+        <Text type="supporting">{open?.failed ? "This diff could not be loaded" : "Loading…"}</Text>
+      ) : null}
       {sel && diff !== null ? <CodeBlock code={diff} language="diff" isDiff title={sel} /> : null}
     </Stack>
   );

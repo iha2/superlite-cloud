@@ -98,7 +98,7 @@ describe("run files and give", () => {
     fireEvent.click(await screen.findByRole("button", { name: "src/slcloud/export.py" }));
     await screen.findByText(/<img src=x onerror=alert\(1\)>/);
     expect(container.querySelector("img")).toBeNull();
-    expect(runsApi.diff).toHaveBeenCalledWith("chris/csv_export", "src/slcloud/export.py");
+    expect(runsApi.diff).toHaveBeenCalledWith("chris/csv_export", "src/slcloud/export.py", expect.any(Function));
     expect(screen.getByText("+84 -3")).toBeTruthy();
   });
 

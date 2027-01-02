@@ -21,11 +21,11 @@ vi.mock("@/components/AppShell", () => ({
   ),
 }));
 vi.mock("@/lib/api", () => ({
-  api: { me: vi.fn(), run: vi.fn(), plans: vi.fn(), approve: vi.fn(), respond: vi.fn(), cancel: vi.fn(), nudge: vi.fn() },
+  api: { me: vi.fn(), run: vi.fn(), plans: vi.fn(), approve: vi.fn(), respond: vi.fn(), cancel: vi.fn(), nudge: vi.fn(), share: vi.fn(), unshare: vi.fn() },
 }));
 vi.mock("@/lib/sse", () => ({ useRunFeed: vi.fn() }));
 vi.mock("@/lib/apiRuns", () => ({
-  runsApi: { files: vi.fn(), diff: vi.fn(async () => ""), bundleUrl: () => "/b" },
+  runsApi: { teammates: vi.fn(async () => []), files: vi.fn(), diff: vi.fn(async () => ""), bundleUrl: () => "/b" },
 }));
 
 import { api } from "@/lib/api";
@@ -148,6 +148,15 @@ describe("sent nudge", () => {
     await tab("Feed");
     await send("go");
     events = [{ id: 4, kind: "nudge", data: { by: "sam", text: "go" }, at: "" }];
+    view.rerender(ui());
+    expect(waiting()).toHaveLength(1);
+  });
+
+  it("a nudge of your own with other words, sent from another tab, clears nothing", async () => {
+    const view = setup();
+    await tab("Feed");
+    await send("go");
+    events = [nudged(4, "sent elsewhere")];
     view.rerender(ui());
     expect(waiting()).toHaveLength(1);
   });
@@ -276,6 +285,7 @@ describe("run page", () => {
     m(runsApi.files).mockImplementationOnce(() => new Promise((r) => (release = r)));
     const view = setup({ status: "waiting", waiting_on: "plan", has_files: true });
     await screen.findByRole("tab", { name: "Files" });
+    await waitFor(() => expect(runsApi.files).toHaveBeenCalled());
     await act(async () => release([{ path: "a", added: 1, removed: 0 }]));
     await screen.findByRole("tab", { name: /Files \(1\)/ });
     current = { ...base, status: "done", has_files: true };
@@ -318,6 +328,23 @@ describe("run page", () => {
     await waitFor(() => expect(runsApi.files).toHaveBeenCalledTimes(2));
   });
 
+  it("the plan's list does not stand in for the finished build's while that loads", async () => {
+    const view = setup({ status: "waiting", waiting_on: "plan", has_files: true });
+    await tab(/Files \(3\)/);
+    await screen.findByText("3 changed files");
+    await waitFor(() => expect(runsApi.files).toHaveBeenCalledTimes(2));
+    await act(async () => {});
+    let release: (v: unknown) => void = () => {};
+    m(runsApi.files).mockImplementation(() => new Promise((r) => (release = r)));
+    current = { ...base, status: "done", has_files: true };
+    events = [{ id: 7, kind: "status", data: { to: "done" }, at: "" }];
+    view.rerender(ui());
+    await screen.findByRole("tab", { name: "Files" });
+    expect(screen.queryByText("3 changed files")).toBeNull();
+    await act(async () => release([{ path: "a", added: 1, removed: 0 }]));
+    expect(await screen.findByText("1 changed file")).toBeTruthy();
+  });
+
   it("opening the tab asks for no second list", async () => {
     setup({ status: "done", has_files: true });
     await tab(/Files \(3\)/);
@@ -342,6 +369,7 @@ describe("run page", () => {
     m(runsApi.files).mockImplementation(() => new Promise(() => {}));
     const view = setup({ status: "done", has_files: true });
     await screen.findByRole("tab", { name: "Files" });
+    await waitFor(() => expect(runsApi.files).toHaveBeenCalled());
     params = { ref: ["chris", "other"] };
     view.rerender(ui());
     await act(async () => release([{ path: "a", added: 1, removed: 0 }]));
@@ -457,5 +485,25 @@ describe("run page", () => {
     await tab("Plan");
     const parent = (await screen.findByRole("button", { name: "Approve" })).parentElement!;
     expect(parent.className).not.toContain("xdt5ytf"); // the class of a column stack
+  });
+});
+
+describe("sharing across tabs", () => {
+  it("a removal waits for a level change even after another tab was opened", async () => {
+    let saved: (v: unknown) => void = () => {};
+    m(api.share).mockImplementationOnce(() => new Promise((r) => (saved = r)));
+    m(api.unshare).mockResolvedValue({});
+    setup({ shares: [{ handle: "sam", level: "view" }] });
+    await tab("Sharing");
+    fireEvent.click(await screen.findByRole("combobox", { name: "Level for sam" }));
+    fireEvent.click(await screen.findByRole("option", { name: "edit" }));
+    await waitFor(() => expect(api.share).toHaveBeenCalled());
+    await tab("Feed");
+    await tab("Sharing");
+    fireEvent.click(await screen.findByRole("button", { name: "Remove sam" }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(api.unshare).not.toHaveBeenCalled();
+    await act(async () => saved({}));
+    await waitFor(() => expect(api.unshare).toHaveBeenCalled());
   });
 });
