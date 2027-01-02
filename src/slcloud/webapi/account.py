@@ -374,7 +374,8 @@ async def invite_create(request: Request):
         code = accounts.create_invite(store, mid, time.time(), actor=who.member)
     except Forbidden:
         raise ApiError(403, "forbidden") from None
-    return {"code": code, "url": f"/register?code={code}"}
+    # `row`: how the pending list names this invite, so the page can tell it from an older one
+    return {"code": code, "url": f"/register?code={code}", "row": accounts.invite_row(code)}
 
 
 @router.delete("/invites/{code}")

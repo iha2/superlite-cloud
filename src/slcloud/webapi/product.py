@@ -72,8 +72,10 @@ def _lesson_json(r: dict) -> dict:
 
 
 def _agent_events(store, run_ids: list[str]):
-    """(run, data, at) of the runs' `agent` events, oldest first. One query (`events` has no task index, so
-    each query scans it); the ids travel as one JSON parameter, so SQLite's parameter limit never applies."""
+    """(run, data, at) of the runs' `agent` events, oldest first. One query, over the events_agent index; the
+    ids travel as one JSON parameter, so SQLite's parameter limit never applies."""
+    if not run_ids:
+        return
     for e in store.query("SELECT task, data, at FROM events WHERE kind='agent' AND task IN "
                          "(SELECT value FROM json_each(?)) ORDER BY id", (json.dumps(run_ids),)):
         try:
@@ -152,11 +154,26 @@ def register(router, deps: dict) -> None:
     @router.post("/repos/check")
     @mapped
     async def repos_check(request: Request):
-        need_session(request)  # the Add repo dialog checks access first, for anyone
+        who = need_session(request)  # the Add repo dialog checks access first, for anyone
         url = _s(await _body(request), "url")
         if not url:
             raise ApiError(400, "url required")
-        return await run_in_threadpool(_mod("repos").check, url)  # git runs off the event loop
+        res = await run_in_threadpool(_mod("repos").check, url)  # git runs off the event loop
+        return {**res, "push": await run_in_threadpool(_may_push, who, url)} if res["read"] else res
+
+    def _may_push(who, url: str) -> bool | None:
+        """Could this member's runs push there? It depends on their own token, so it is never stored on the repo."""
+        from slcloud import baseline, hostapi
+        return baseline.may_push(store, vault, who.member, url, getattr(deps.get("settings"), "require_pr", False),
+                                 deps.get("http") or hostapi.urllib_http)
+
+    @router.get("/repo-push")
+    @mapped
+    async def repo_push(request: Request, url: str = ""):
+        who = need_session(request)
+        if not url:
+            raise ApiError(400, "url required")
+        return {"push": await run_in_threadpool(_may_push, who, url)}
 
     @router.post("/repos/{name:path}/recheck")
     @mapped
@@ -167,7 +184,8 @@ def register(router, deps: dict) -> None:
                  if r.get("source", "added") == "added" and (repo_name(r["url"]) == name or r["url"] == name)]
         if not match:
             raise ApiError(404, "not found")
-        return await run_in_threadpool(m.recheck, store, who.workspace, match[0]["url"])
+        res = await run_in_threadpool(m.recheck, store, who.workspace, match[0]["url"])
+        return {**res, "push": await run_in_threadpool(_may_push, who, match[0]["url"])} if res["read"] else res
 
     @router.put("/repos/{name:path}/start-branch")
     @mapped
@@ -216,8 +234,8 @@ def register(router, deps: dict) -> None:
         shares = {r["task"]: r["level"] for r in
                   store.query("SELECT task, level FROM run_shares WHERE member=?", (who.member,))}
         out = []
-        for row in store.query("SELECT id, workspace, owner, name, repo, result, updated FROM tasks "
-                               "WHERE workspace=? AND result IS NOT NULL ORDER BY updated DESC, rowid DESC",
+        for row in store.query("SELECT id, workspace, owner, name, repo, result FROM tasks "
+                               "WHERE workspace=? AND result IS NOT NULL ORDER BY created DESC, rowid DESC",
                                (who.workspace,)):
             if _key(display_url(row["repo"] or "")) != want or _level_of(who, row, shares) == "none":
                 continue
@@ -226,7 +244,14 @@ def register(router, deps: dict) -> None:
             except (TypeError, ValueError):
                 continue
             if isinstance(res, dict) and res.get("pushed") is True and isinstance(res.get("branch"), str):
-                out.append({"branch": res["branch"], "run_id": row["id"], "run": row["name"], "at": row["updated"]})
+                out.append({"branch": res["branch"], "run_id": row["id"], "run": row["name"], "at": None})
+        # The push is the run's last hand back; `updated` also moves on a rename or a give. No record: unknown.
+        times = {r["task"]: r["at"] for r in store.query(
+            "SELECT task, at FROM events WHERE id IN (SELECT MAX(id) FROM events WHERE kind='handback' AND task IN "
+            "(SELECT value FROM json_each(?)) GROUP BY task)", (json.dumps([b["run_id"] for b in out]),))} if out else {}
+        for b in out:
+            b["at"] = times.get(b["run_id"])
+        out.sort(key=lambda b: b["at"] or "", reverse=True)  # stable: the unknown ones come last, as they were
         return out
 
     @router.get("/provider-keys")

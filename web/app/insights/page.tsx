@@ -41,10 +41,9 @@ const minutes = (n: number | undefined) => (n === undefined ? "-" : `${Math.roun
 function InsightsBody({ isAdmin, workspace }: { isAdmin: boolean; workspace: string }) {
   const [range, setRange] = useState<Range>("30d");
   const [by, setBy] = useState<By>("repo");
-  const [stats, setStats] = useState<Stats | null>(null);
-  const [agents, setAgents] = useState<Group[] | null>(null);
-  const [people, setPeople] = useState<Group[]>([]);
-  const [rows, setRows] = useState<Group[]>([]);
+  // What is on the page, with the range it is for: the parts come from several requests and are never mixed.
+  const [shown, setShown] = useState<{ range: object; stats: Stats | null; agents: Group[]; people: Group[] } | null>(null);
+  const [grouped, setGrouped] = useState<{ range: object; by: By; rows: Group[] } | null>(null);
   const [lessons, setLessons] = useState<Lesson[]>([]);
   const [denied, setDenied] = useState<string | null>(null);
 
@@ -52,14 +51,16 @@ function InsightsBody({ isAdmin, workspace }: { isAdmin: boolean; workspace: str
 
   useEffect(() => {
     let live = true;
-    wsApi.stats(range).then((s) => live && setStats(s));
     setDenied(null);
-    analyticsApi.query({ ...range_, group_by: "agent" }).then((r) => {
+    Promise.all([
+      wsApi.stats(range).catch(() => null),
+      analyticsApi.query({ ...range_, group_by: "agent" }),
+      analyticsApi.query({ ...range_, group_by: "person" }),
+    ]).then(([s, a, p]) => {
       if (!live) return;
-      setDenied(r.error ?? null);
-      setAgents(r.groups);
+      setDenied(a.error ?? null);
+      setShown({ range: range_, stats: s, agents: a.groups, people: p.groups });
     });
-    analyticsApi.query({ ...range_, group_by: "person" }).then((r) => live && setPeople(r.groups));
     return () => {
       live = false;
     };
@@ -69,7 +70,7 @@ function InsightsBody({ isAdmin, workspace }: { isAdmin: boolean; workspace: str
     analyticsApi.query({ ...range_, group_by: by }).then((r) => {
       if (!live) return;
       if (r.error) setDenied(r.error);
-      setRows(r.groups);
+      setGrouped({ range: range_, by, rows: r.groups });
     });
     return () => {
       live = false;
@@ -85,6 +86,8 @@ function InsightsBody({ isAdmin, workspace }: { isAdmin: boolean; workspace: str
     await loadLessons();
   }
 
+  const { stats = null, agents = null, people = [] } = shown ?? {};
+  const rows = shown && grouped?.range === shown.range && grouped.by === by ? grouped.rows : null;
   const costs = (agents ?? []).map((g) => g.cost_usd).filter((c): c is number => c !== null);
   const totals: [string, string][] = agents
     ? [
@@ -121,6 +124,7 @@ function InsightsBody({ isAdmin, workspace }: { isAdmin: boolean; workspace: str
       {denied && <Banner status="error" title={denied} />}
       {agents && !denied && (
         <>
+          {!stats && <Banner status="error" title="Medians and tiers could not be loaded" />}
           <HStack gap={6} wrap="wrap">
             {totals.map(([k, v]) => (
               <VStack key={k}>
@@ -152,7 +156,7 @@ function InsightsBody({ isAdmin, workspace }: { isAdmin: boolean; workspace: str
           <Heading level={2}>{`By ${by}`}</Heading>
           <div className={cells.wide}>
             <Table
-              data={rows}
+              data={rows ?? []}
               idKey="key"
               columns={[
                 { key: "key", header: BYS.find((x) => x.value === by)!.label },
@@ -162,7 +166,7 @@ function InsightsBody({ isAdmin, workspace }: { isAdmin: boolean; workspace: str
                 { key: "total_min", header: "Minutes" },
                 { key: "cost_usd", header: "Cost", renderCell: (g: Group) => <Text>{money(g.cost_usd)}</Text> },
               ]}
-              emptyState={<Empty>No runs in this range</Empty>}
+              emptyState={<Empty>{rows ? "No runs in this range" : "Loading"}</Empty>}
             />
           </div>
           <HStack gap={3} align="center">
@@ -186,7 +190,7 @@ function InsightsBody({ isAdmin, workspace }: { isAdmin: boolean; workspace: str
                 },
                 { key: "avg_min", header: "Avg min", renderCell: (t) => <Text>{t.avg_min.toFixed(1)}</Text> },
               ]}
-              emptyState={<Empty>No tiered tasks in this range</Empty>}
+              emptyState={<Empty>{stats ? "No tiered tasks in this range" : "Not loaded"}</Empty>}
             />
           </div>
           <Heading level={2}>People</Heading>

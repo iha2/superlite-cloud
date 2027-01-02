@@ -1,8 +1,8 @@
 import { errOf, send, type Err } from "./http";
 import type { GitHost, GitHostSaved, Lesson, ProviderKey, Repo, RepoCheck, Stats, Webhook, WebhookEvent } from "./types";
 
-/** A branch a run pushed to one repo, newest first. */
-export type RepoBranch = { branch: string; run_id: string; run: string; at: string };
+/** A branch a run pushed to one repo, newest first; `at` is null when the push left no time. */
+export type RepoBranch = { branch: string; run_id: string; run: string; at: string | null };
 
 const BASE = "/web/api";
 const call = (method: string, path: string, body?: unknown) => send(BASE + path, method, body);
@@ -29,8 +29,14 @@ export const wsApi = {
     const r = await call("POST", "/repos", { url });
     return r.ok ? (r.json as { repo: Repo }) : errOf(r);
   },
-  async recheckRepo(name: string): Promise<Err> {
-    return errOf(await call("POST", `/repos/${enc(name)}/recheck`));
+  /** `push`: whether your own runs could push there; null when that cannot be told. */
+  async recheckRepo(name: string): Promise<Err & { push?: boolean | null }> {
+    const r = await call("POST", `/repos/${enc(name)}/recheck`);
+    return r.ok ? { push: (r.json as RepoCheck | null)?.push ?? null } : errOf(r);
+  },
+  async repoPush(url: string): Promise<boolean | null> {
+    const r = await call("GET", `/repo-push?url=${enc(url)}`);
+    return r.ok ? ((r.json as { push?: boolean | null } | null)?.push ?? null) : null;
   },
   async setStartBranch(name: string, branch: string | null): Promise<Err> {
     return errOf(await call("PUT", `/repos/${enc(name)}/start-branch`, { branch }));

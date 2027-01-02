@@ -54,6 +54,13 @@ function Drill({ wid }: { wid: string }) {
     setError(r.error ?? null);
     if (!r.error) await load();
   }
+  async function lock(m: Member) {
+    const r = await opApi.lock(wid, m.id);
+    setError(r.error ?? null);
+    if (r.error) return;
+    setLink((l) => (l?.handle === m.handle ? null : l)); // a lock ends their invites
+    await load();
+  }
   async function invite() {
     const h = handle.trim();
     if (!h) return;
@@ -135,7 +142,7 @@ function Drill({ wid }: { wid: string }) {
                           variant="destructive"
                           size="sm"
                           aria-label={`Lock ${m.handle}`}
-                          clickAction={() => run(() => opApi.lock(wid, m.id))}
+                          clickAction={() => lock(m)}
                         />
                       )}
                       <Button
@@ -206,7 +213,10 @@ function Drill({ wid }: { wid: string }) {
         name={data.name ?? wid}
         open={deleting}
         onClose={() => setDeleting(false)}
-        onDone={load}
+        onDone={() => {
+          setLink(null); // no invite of a deleted workspace works
+          void load();
+        }}
         onError={setError}
       />
     </VStack>

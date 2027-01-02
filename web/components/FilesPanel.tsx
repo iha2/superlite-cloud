@@ -8,23 +8,19 @@ import { CodeBlock } from "@astryxdesign/core/CodeBlock";
 import { runsApi } from "@/lib/apiRuns";
 import type { RunFile } from "@/lib/types";
 
-export function FilesPanel({ runRef, status }: { runRef: string; status: string }) {
-  const [files, setFiles] = useState<RunFile[] | null>(null);
+/** `files`: the run's list, loaded by the page for the tab's count too; null while it loads. */
+export function FilesPanel({ runRef, files }: { runRef: string; files: RunFile[] | null }) {
   const [sel, setSel] = useState<string | null>(null);
   const [diff, setDiff] = useState<string | null>(null);
   const token = useRef(0); // one per diff request; a run change or unmount bumps it so older ones are dropped
 
   useEffect(() => {
-    let live = true;
-    setFiles(null);
     setSel(null);
     setDiff(null);
-    void runsApi.files(runRef).then((f) => live && setFiles(f));
     return () => {
-      live = false;
       token.current += 1;
     };
-  }, [runRef, status]);
+  }, [runRef, files]);
 
   const pick = async (path: string) => {
     const mine = ++token.current;

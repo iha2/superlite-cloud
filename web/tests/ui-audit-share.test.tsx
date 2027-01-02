@@ -143,3 +143,19 @@ describe("runsApi.teammates", () => {
     }
   });
 });
+
+describe("one change at a time", () => {
+  it("a removal waits for a level change under way, which would bring the share back", async () => {
+    let saved: (v: unknown) => void = () => {};
+    m(api.share).mockImplementationOnce(() => new Promise((r) => (saved = r)));
+    m(api.unshare).mockResolvedValue({});
+    panel();
+    await chooseEdit();
+    await waitFor(() => expect(api.share).toHaveBeenCalled());
+    fireEvent.click(screen.getByRole("button", { name: "Remove pat" }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(api.unshare).not.toHaveBeenCalled();
+    saved({});
+    await waitFor(() => expect(api.unshare).toHaveBeenCalledWith("me/run", "pat"));
+  });
+});

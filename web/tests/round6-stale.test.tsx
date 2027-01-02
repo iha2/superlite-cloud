@@ -109,12 +109,11 @@ describe("c4896747817 FilesPanel ignores an older diff", () => {
   const files = [{ path: "a.py", added: 1, removed: 0 }, { path: "b.py", added: 1, removed: 0 }];
 
   it("same filename picked again: the earlier request cannot win", async () => {
-    m(runsApi.files).mockResolvedValue(files);
     const first = deferred<string>();
     m(runsApi.diff).mockImplementationOnce(() => first.promise); // a.py, slow
     m(runsApi.diff).mockResolvedValueOnce("+b-diff");
     m(runsApi.diff).mockResolvedValueOnce("+fresh-a");
-    render(wrap(<FilesPanel runRef="chris/r1" status="running" />));
+    render(wrap(<FilesPanel runRef="chris/r1" files={files} />));
     fireEvent.click(await screen.findByRole("button", { name: "a.py" }));
     fireEvent.click(screen.getByRole("button", { name: "b.py" }));
     fireEvent.click(screen.getByRole("button", { name: "a.py" }));
@@ -126,13 +125,12 @@ describe("c4896747817 FilesPanel ignores an older diff", () => {
   });
 
   it("run changes: the old run's diff of the same filename is dropped", async () => {
-    m(runsApi.files).mockResolvedValue(files);
     const old = deferred<string>();
     m(runsApi.diff).mockImplementationOnce(() => old.promise);
     m(runsApi.diff).mockResolvedValueOnce("+fresh-r2");
-    const { rerender } = render(wrap(<FilesPanel runRef="chris/r1" status="running" />));
+    const { rerender } = render(wrap(<FilesPanel runRef="chris/r1" files={files} />));
     fireEvent.click(await screen.findByRole("button", { name: "a.py" }));
-    rerender(wrap(<FilesPanel runRef="chris/r2" status="running" />));
+    rerender(wrap(<FilesPanel runRef="chris/r2" files={files} />));
     fireEvent.click(await screen.findByRole("button", { name: "a.py" }));
     await screen.findByText(/fresh-r2/);
     old.resolve("+stale-r1");
@@ -141,12 +139,11 @@ describe("c4896747817 FilesPanel ignores an older diff", () => {
   });
 
   it("run changes with nothing picked again: the old diff does not appear", async () => {
-    m(runsApi.files).mockResolvedValue(files);
     const old = deferred<string>();
     m(runsApi.diff).mockImplementationOnce(() => old.promise);
-    const { rerender } = render(wrap(<FilesPanel runRef="chris/r1" status="running" />));
+    const { rerender } = render(wrap(<FilesPanel runRef="chris/r1" files={files} />));
     fireEvent.click(await screen.findByRole("button", { name: "a.py" }));
-    rerender(wrap(<FilesPanel runRef="chris/r2" status="running" />));
+    rerender(wrap(<FilesPanel runRef="chris/r2" files={files} />));
     await screen.findByRole("button", { name: "a.py" });
     m(runsApi.diff).mockResolvedValue("+fresh-r2");
     fireEvent.click(screen.getByRole("button", { name: "a.py" }));

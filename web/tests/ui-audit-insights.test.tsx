@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
-import { render, screen, cleanup, within } from "@testing-library/react";
+import { render, screen, cleanup, fireEvent, waitFor, within } from "@testing-library/react";
 import { Theme } from "@astryxdesign/core/theme";
 import { themes } from "../astryx-themes";
 import { HStack } from "@astryxdesign/core/HStack";
@@ -108,5 +108,54 @@ describe("insights edges", () => {
     const tables = screen.getAllByRole("table");
     expect(tables.length).toBeGreaterThan(2);
     for (const t of tables) expect(t.closest('[class*="wide"]')).toBeTruthy();
+  });
+});
+
+describe("one range at a time", () => {
+  it("totals and medians change together", async () => {
+    let late: (v: unknown) => void = () => {};
+    show();
+    await screen.findByText("12 min");
+    w.stats.mockImplementationOnce(() => new Promise((r) => (late = r)));
+    an.query.mockImplementation(async (p: { group_by: string }) => ({
+      groups: p.group_by === "agent" ? [{ ...grp("claude"), runs: 77 }] : [],
+    }));
+    fireEvent.click(screen.getByRole("combobox", { name: "Range" }));
+    fireEvent.click(await screen.findByRole("option", { name: "Last 7 days" }));
+    await waitFor(() => expect(w.stats).toHaveBeenCalledWith("7d"));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryAllByText("77")).toHaveLength(0);
+    expect(screen.getByText("12 min")).toBeTruthy();
+    late({ ...stats, median_min: 3 });
+    expect(await screen.findByText("3 min")).toBeTruthy();
+    expect(screen.getAllByText("77").length).toBeGreaterThan(0);
+  });
+
+  it("people and the grouped table wait for their range too", async () => {
+    let late: (v: unknown) => void = () => {};
+    const groups = (p: { group_by: string }, n: number) => [{ ...grp(`${p.group_by}-${n}`), runs: n }];
+    an.query.mockImplementation(async (p: { group_by: string }) => ({ groups: groups(p, 30) }));
+    show();
+    await screen.findByText("person-30");
+    await screen.findByText("repo-30");
+    an.query.mockImplementation((p: { group_by: string }) =>
+      p.group_by === "agent" ? new Promise((r) => (late = r)) : Promise.resolve({ groups: groups(p, 7) }));
+    fireEvent.click(screen.getByRole("combobox", { name: "Range" }));
+    fireEvent.click(await screen.findByRole("option", { name: "Last 7 days" }));
+    await waitFor(() => expect(w.stats).toHaveBeenCalledWith("7d"));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByText("person-7")).toBeNull();
+    expect(screen.queryByText("repo-7")).toBeNull();
+    late({ groups: groups({ group_by: "agent" }, 7) });
+    for (const t of ["agent-7", "person-7", "repo-7"]) expect(await screen.findByText(t)).toBeTruthy();
+    expect(screen.queryByText("person-30")).toBeNull();
+  });
+
+  it("a failed stats call is an error, not an empty range", async () => {
+    w.stats.mockResolvedValue(null);
+    show();
+    expect(await screen.findByText("Medians and tiers could not be loaded")).toBeTruthy();
+    expect(screen.queryByText("No tiered tasks in this range")).toBeNull();
+    expect(screen.getByText("claude")).toBeTruthy();
   });
 });

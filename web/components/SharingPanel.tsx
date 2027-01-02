@@ -9,6 +9,7 @@ import { Banner } from "@astryxdesign/core/Banner";
 import { Selector } from "@astryxdesign/core/Selector";
 import { TeammatePicks } from "@/components/GiveDialog";
 import { api } from "@/lib/api";
+import { useSerial } from "@/lib/serial";
 import type { Share } from "@/lib/types";
 
 export function SharingPanel({
@@ -24,11 +25,12 @@ export function SharingPanel({
 }) {
   const [handle, setHandle] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const serial = useSerial(); // a level change is an upsert: one still under way would bring a removed share back
 
   const add = async (level: "view" | "edit") => {
     const h = handle.trim();
     if (!h) return;
-    const r = await api.share(runRef, h, level);
+    const r = await serial(() => api.share(runRef, h, level));
     setError(r.error ?? null);
     if (!r.error) {
       setHandle("");
@@ -37,12 +39,12 @@ export function SharingPanel({
   };
   // The shown level comes from props, so a refused change leaves the old one in place.
   const change = async (h: string, level: "view" | "edit") => {
-    const r = await api.share(runRef, h, level);
+    const r = await serial(() => api.share(runRef, h, level));
     setError(r.error ?? null);
     if (!r.error) onChange();
   };
   const remove = async (h: string) => {
-    const r = await api.unshare(runRef, h);
+    const r = await serial(() => api.unshare(runRef, h));
     setError(r.error ?? null);
     if (!r.error) onChange();
   };

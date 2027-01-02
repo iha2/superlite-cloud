@@ -143,6 +143,46 @@ describe("sent nudge", () => {
     expect(waiting()).toHaveLength(1);
   });
 
+  it("a teammate's nudge with the same text clears nothing", async () => {
+    const view = setup();
+    await tab("Feed");
+    await send("go");
+    events = [{ id: 4, kind: "nudge", data: { by: "sam", text: "go" }, at: "" }];
+    view.rerender(ui());
+    expect(waiting()).toHaveLength(1);
+  });
+
+  it("what is typed while a nudge is under way stays", async () => {
+    let answer: (v: unknown) => void = () => {};
+    setup();
+    await tab("Feed");
+    m(api.nudge).mockImplementationOnce(() => new Promise((r) => (answer = r)));
+    const box = () => screen.getByLabelText("Nudge text") as HTMLTextAreaElement;
+    fireEvent.change(box(), { target: { value: "go" } });
+    fireEvent.click(button("Send nudge"));
+    fireEvent.change(box(), { target: { value: "and then test" } });
+    await act(async () => answer({}));
+    expect(box().value).toBe("and then test");
+  });
+
+  it("a run opened while the nudge reloads the old one keeps its own draft", async () => {
+    let reload: (v: unknown) => void = () => {};
+    const view = setup();
+    await tab("Feed");
+    const box = () => screen.getByLabelText("Nudge text") as HTMLTextAreaElement;
+    fireEvent.change(box(), { target: { value: "go" } });
+    const runs = m(api.run).mock.calls.length;
+    m(api.run).mockImplementationOnce(() => new Promise((r) => (reload = r)));
+    fireEvent.click(button("Send nudge"));
+    await waitFor(() => expect(api.run).toHaveBeenCalledTimes(runs + 1));
+    params = { ref: ["chris", "other"] };
+    view.rerender(ui());
+    await screen.findByLabelText("Nudge text");
+    fireEvent.change(box(), { target: { value: "go" } }); // even the same words
+    await act(async () => reload(base));
+    expect(box().value).toBe("go");
+  });
+
   it("ignores history that replays after the send", async () => {
     const view = setup({ last_event: 9 });
     await tab("Feed");
@@ -257,14 +297,21 @@ describe("run page", () => {
     expect(runsApi.files).toHaveBeenCalledTimes(calls);
   });
 
-  it("a known count stays while the run goes on", async () => {
+  it("opening the tab asks for no second list", async () => {
+    setup({ status: "done", has_files: true });
+    await tab(/Files \(3\)/);
+    await screen.findByText("3 changed files");
+    expect(runsApi.files).toHaveBeenCalledTimes(1);
+  });
+
+  it("the count goes when the run has no files any more", async () => {
     const view = setup({ status: "waiting", waiting_on: "plan", has_files: true });
     await screen.findByRole("tab", { name: /Files \(3\)/ });
     current = { ...base, has_files: false };
     events = [{ id: 7, kind: "status", data: { to: "running" }, at: "" }];
     view.rerender(ui());
-    await act(async () => {});
-    expect(screen.getByRole("tab", { name: /Files \(3\)/ })).toBeTruthy();
+    expect(await screen.findByRole("tab", { name: "Files" })).toBeTruthy();
+    expect(screen.queryByRole("tab", { name: /Files \(/ })).toBeNull();
     expect(runsApi.files).toHaveBeenCalledTimes(1);
   });
 

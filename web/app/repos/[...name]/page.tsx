@@ -77,9 +77,27 @@ export default function RepoDetailPage() {
     };
   }, [repoUrl]);
 
+  // Whether your own runs could push here; it depends on your token, so the repo itself does not say.
+  const [canPush, setCanPush] = useState<{ url: string; push: boolean | null } | null>(null);
+  useEffect(() => {
+    if (!repoUrl) return;
+    let live = true;
+    Promise.resolve()
+      .then(() => wsApi.repoPush(repoUrl))
+      .then(
+        (push) => live && setCanPush({ url: repoUrl, push }),
+        () => {}, // unknown, as before
+      );
+    return () => {
+      live = false;
+    };
+  }, [repoUrl]);
+  const push = repo?.push ?? (canPush && canPush.url === repoUrl ? canPush.push : null);
+
   async function recheck(url: string) {
     const r = await wsApi.recheckRepo(url);
     setError(r.error ?? null);
+    if (!r.error) setCanPush({ url, push: r.push ?? null });
     await load();
   }
   async function remove(url: string) {
@@ -118,8 +136,8 @@ export default function RepoDetailPage() {
             />
           </HStack>
         </HStack>
-        {repo && <Access repo={repo} />}
-        {repo?.push === false && (
+        {repo && <Access repo={{ ...repo, push }} />}
+        {repo && push === false && (
           <Text color="secondary">
             Runs cannot push here. Connect a git host in Settings. <Link href="/settings">Open Settings</Link>
           </Text>
@@ -156,7 +174,7 @@ export default function RepoDetailPage() {
                     renderCell: (b: RepoBranch) => <Link href={`/runs/${encodeURIComponent(b.run_id)}`}>{b.branch}</Link>,
                   },
                   { key: "run", header: "Run" },
-                  { key: "at", header: "Pushed", renderCell: (b: RepoBranch) => <Timestamp value={b.at} format="relative" /> },
+                  { key: "at", header: "Pushed", renderCell: (b: RepoBranch) => (b.at ? <Timestamp value={b.at} format="relative" /> : <Text>unknown</Text>) },
                 ]}
                 emptyState={<Empty>No pushed branches yet</Empty>}
               />

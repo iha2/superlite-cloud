@@ -123,15 +123,18 @@ def _summary(store: Store, who: Principal, row: dict, handles: dict[str, str], s
             "access": access, **({"result": pr} if pr else {})}
 
 
-def team_runs(store: Store, who: Principal, scope: str) -> list[dict]:
-    """Summaries of runs: mine (owner is me), shared (shared with me) or team (the workspace)."""
+def team_runs(store: Store, who: Principal, scope: str,
+              questions: dict[str, str | None] | None = None) -> list[dict]:
+    """Summaries of runs: mine (owner is me), shared (shared with me) or team (the workspace).
+    `questions` (from open_questions) is for a caller that lists several scopes."""
     if scope not in SCOPES:
         raise ValueError("scope must be mine, shared or team")
     rows = store.query("SELECT * FROM tasks WHERE workspace=? ORDER BY created DESC, rowid DESC", (who.workspace,))
     handles = _handles(store, who.workspace)
     # the caller's explicit share rows, read once: an admin's access is "owner" everywhere, so access can't tell
     mine = {r["task"]: r["level"] for r in store.query("SELECT task, level FROM run_shares WHERE member=?", (who.member,))}
-    questions = open_questions(store, who.workspace)
+    if questions is None:
+        questions = open_questions(store, who.workspace)
     if scope == "mine":
         rows = [r for r in rows if r["owner"] == who.member]
     elif scope == "shared":
@@ -146,10 +149,11 @@ def visible_runs(store: Store, who: Principal) -> list[dict]:
     `waiting_on` (plan, question or None) is detail, so like view_run it needs view or more."""
     waiting = {r["id"]: r["waiting_on"] for r in
                store.query("SELECT id, waiting_on FROM tasks WHERE workspace=?", (who.workspace,))}
+    questions = open_questions(store, who.workspace)
     seen: set[str] = set()
     out = []
     for scope in SCOPES:
-        for r in team_runs(store, who, scope):
+        for r in team_runs(store, who, scope, questions):
             if r["id"] in seen:
                 continue
             seen.add(r["id"])

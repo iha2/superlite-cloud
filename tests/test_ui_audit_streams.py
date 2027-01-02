@@ -204,3 +204,23 @@ def test_has_files_says_when_to_ask_for_the_list(env):
     login(env, "bob")
     unshared = env.c.get(url).json()
     assert unshared["access"] == "none" and "has_files" not in unshared
+
+
+def test_visible_runs_reads_the_questions_once(env, monkeypatch):
+    t = submit(env)
+    set_status(env, t, "waiting", "question")
+    add_event(env, t, "question", {"text": "Which port?"})
+    calls = []
+    ask = runviews.open_questions
+    monkeypatch.setattr(runviews, "open_questions", lambda *a: calls.append(a) or ask(*a))
+    assert [r["doing"] for r in runviews.visible_runs(env.store, env.who["ada"])] == ["Which port?"]
+    assert len(calls) == 1
+
+
+def test_a_new_invite_names_its_row_in_the_list(env):
+    login(env, "ada")
+    made = [env.c.post("/web/api/invites", json={"member": "bob", "email": "bob@example.com"}, headers=ORIGIN).json()
+            for _ in range(2)]
+    listed = [i["code"] for i in env.c.get("/web/api/invites").json()]
+    assert sorted(m["row"] for m in made) == sorted(listed) and made[0]["row"] != made[1]["row"]
+    assert env.c.get(f"/web/api/invites/{made[0]['row']}").status_code == 404  # not a way in

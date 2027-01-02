@@ -45,6 +45,11 @@ TABLES = {
 INDEXES = {
     # announced_ports() (previews.py) runs on every preview request and websocket handshake
     "events_preview": "events_preview ON events(task, id) WHERE kind='preview'",
+    # open_questions() (runviews.py) runs on every run list while a question is open
+    "events_question": "events_question ON events(task, id) WHERE kind='question'",
+    # the tier stats and the pushed branches (webapi/product.py)
+    "events_agent": "events_agent ON events(task, id) WHERE kind='agent'",
+    "events_handback": "events_handback ON events(task, id) WHERE kind='handback'",
     # session_live() (previews.py) runs on every preview request and websocket recheck
     "web_sessions_member": "web_sessions_member ON web_sessions(member, expires)",
 }

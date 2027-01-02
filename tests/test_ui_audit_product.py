@@ -1,4 +1,5 @@
 """G21 pushed branches and G23 tier stats, over the real analytics and store."""
+import dataclasses
 import json
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
@@ -7,7 +8,7 @@ import pytest
 from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.testclient import TestClient
 
-from slcloud import accounts, auth, keys, members
+from slcloud import accounts, auth, keys, members, migrate, repos
 from slcloud.config import Settings
 from slcloud.store import Store
 from slcloud.vault import Vault
@@ -40,7 +41,7 @@ def env(tmp_path):
             ids[h] = members.create_member(store, ws[w], h, f"{h}@example.com", role)
             store.exec("UPDATE members SET password=? WHERE id=?", (accounts.hash_password(PW), ids[h]))
     with TestClient(app, base_url="http://testserver") as c:
-        c.vault = deps["vault"]
+        c.vault, c.deps = deps["vault"], deps
         yield c, store, ws, ids
 
 
@@ -133,9 +134,13 @@ def branches(env, handle, url=REPO):
 
 def test_repo_branches(env):
     old, new = T0, T0 + timedelta(hours=1)
-    run(env, "t_1", result={"branch": "superlite/a", "pushed": True}, updated=old)
-    run(env, "t_2", result={"branch": "superlite/b", "pushed": True}, updated=new,
-        repo="HTTPS://GitHub.com/acme/app.git/")
+    # t_1 was renamed or given long after its push: that is no push
+    run(env, "t_1", result={"branch": "superlite/a", "pushed": True}, updated=T0 + timedelta(hours=9))
+    run(env, "t_2", result={"branch": "superlite/b", "pushed": True}, repo="HTTPS://GitHub.com/acme/app.git/")
+    run(env, "t_0", result={"branch": "superlite/z", "pushed": True}, updated=T0 + timedelta(hours=9))  # no record
+    for tid, at in (("t_1", old), ("t_2", T0 - timedelta(hours=3)), ("t_2", new)):  # t_2 was reopened and pushed again
+        env[1].exec("INSERT INTO events(task,kind,data,at) VALUES(?,'handback',?,?)",
+                    (tid, json.dumps({"text": "handed back"}), at.isoformat()))
     run(env, "t_3", result={"branch": "superlite/c", "pushed": False})
     run(env, "t_4", result={"branch": "superlite/d", "pushed": True}, repo="https://github.com/acme/other")
     run(env, "t_5", result=None)
@@ -143,7 +148,8 @@ def test_repo_branches(env):
     run(env, "t_7", result={"pushed": True})
     assert branches(env, "ada") == [
         {"branch": "superlite/b", "run_id": "t_2", "run": "t_2", "at": new.isoformat()},
-        {"branch": "superlite/a", "run_id": "t_1", "run": "t_1", "at": old.isoformat()}]
+        {"branch": "superlite/a", "run_id": "t_1", "run": "t_1", "at": old.isoformat()},
+        {"branch": "superlite/z", "run_id": "t_0", "run": "t_0", "at": None}]
     session(env, "ada")
     assert env[0].get("/web/api/repo-branches").status_code == 400
     env[0].cookies.clear()
@@ -174,3 +180,67 @@ def test_provider_key_tested_at_for_admins_only(env):
     assert set_at and admin.pop("openai") == set_at
     assert set(admin.values()) == {None}  # unset providers
     assert set(tested("bob").values()) == {None}
+
+
+def test_event_queries_use_their_index(env):
+    store = env[1]
+    migrate.apply(store, "", "test")
+
+    def plan(sql):
+        return " ".join(r["detail"] for r in store.query("EXPLAIN QUERY PLAN " + sql, ("[]",)))
+
+    assert "events_agent" in plan("SELECT task, data, at FROM events WHERE kind='agent' AND task IN "
+                                  "(SELECT value FROM json_each(?)) ORDER BY id")
+    assert "events_handback" in plan("SELECT MAX(id) FROM events WHERE kind='handback' AND task IN "
+                                     "(SELECT value FROM json_each(?)) GROUP BY task")
+
+
+def test_no_runs_reads_no_events(env, monkeypatch):
+    seen = []
+    ask = env[1].query
+    monkeypatch.setattr(env[1], "query", lambda sql, *a: seen.append(sql) or ask(sql, *a))
+    assert tiers(env, "bob") == []
+    assert not [s for s in seen if "FROM events" in s]
+
+
+@pytest.mark.parametrize("status, require_pr, want", [
+    (200, False, True), (403, False, False), (404, False, False), (401, False, False), (301, False, None),
+    (500, False, None), (None, False, None), (None, True, False)])  # None: the member has no token
+def test_push_is_the_members_own_answer(env, monkeypatch, status, require_pr, want):
+    c, store, ws, ids = env
+    asked = []
+
+    def http(method, url, headers, body):
+        asked.append((method, url))
+        return status, {}
+
+    c.deps["http"] = http
+    c.deps["settings"] = dataclasses.replace(c.deps["settings"], require_pr=require_pr)
+    monkeypatch.setattr(repos, "check", lambda url: {"read": True, "push": None, "default_branch": "main", "error": None})
+    if status is not None:
+        store.exec("INSERT INTO git_credentials(member,host,ciphertext,login,source,set_at) VALUES(?,?,?,?,?,?)",
+                   (ids["bob"], "github", c.vault.seal("ghp_x"), "bob", "pat", T0.isoformat()))
+    session(env, "bob")
+    h = {"Origin": "http://testserver"}
+    assert c.get("/web/api/repo-push", params={"url": REPO}).json() == {"push": want}
+    assert c.post("/web/api/repos/check", json={"url": REPO}, headers=h).json()["push"] is want
+    assert all(m == "GET" and u.startswith("https://github.com/acme/app.git/") for m, u in asked)
+    assert bool(asked) == (status is not None)
+    assert c.get("/web/api/repo-push", params={"url": "https://git.example.com/a/b"}).json() == {"push": None}
+    assert c.get("/web/api/repo-push", params={"url": "-x"}).json() == {"push": None}
+    assert c.get("/web/api/repo-push").status_code == 400
+    c.cookies.clear()
+    assert c.get("/web/api/repo-push", params={"url": REPO}).status_code == 401
+
+
+def test_recheck_answers_push_without_storing_it(env, monkeypatch):
+    c, store, ws, ids = env
+    c.deps["http"] = lambda *a: (403, {})
+    monkeypatch.setattr(repos, "check", lambda url: {"read": True, "push": None, "default_branch": "main", "error": None})
+    repos.add_repo(store, ws["acme"], REPO, ids["ada"])
+    store.exec("INSERT INTO git_credentials(member,host,ciphertext,login,source,set_at) VALUES(?,?,?,?,?,?)",
+               (ids["ada"], "github", c.vault.seal("ghp_x"), "ada", "pat", T0.isoformat()))
+    session(env, "ada")
+    r = c.post("/web/api/repos/acme%2Fapp/recheck", headers={"Origin": "http://testserver"})
+    assert r.status_code == 200 and r.json()["push"] is False
+    assert store.query("SELECT push_ok FROM repos")[0]["push_ok"] is None  # one member's token says nothing for all

@@ -106,7 +106,7 @@ function Console({ me }: { me: Me }) {
   const [list, setList] = useState<OpWorkspace[]>([]);
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
-  const [link, setLink] = useState<string | null>(null);
+  const [link, setLink] = useState<{ name: string; url: string } | null>(null); // names are unique
   const [error, setError] = useState<string | null>(null);
   const [delErr, setDelErr] = useState<string | null>(null);
   const [target, setTarget] = useState<{ id: string; name: string } | null>(null);
@@ -125,7 +125,7 @@ function Console({ me }: { me: Me }) {
       return;
     }
     setError(null);
-    setLink(`${window.location.origin}${r.invite_url}`);
+    setLink({ name: n, url: `${window.location.origin}${r.invite_url}` });
     setName("");
     setEmail("");
     await load();
@@ -205,7 +205,7 @@ function Console({ me }: { me: Me }) {
         </HStack>
         {link && (
           <>
-            <CopyBlock text={link} />
+            <CopyBlock text={link.url} />
             <Text color="secondary">Valid for 7 days, works once.</Text>
           </>
         )}
@@ -216,7 +216,10 @@ function Console({ me }: { me: Me }) {
         name={target?.name ?? ""}
         open={target !== null}
         onClose={() => setTarget(null)}
-        onDone={load}
+        onDone={() => {
+          setLink((l) => (l?.name === target?.name ? null : l)); // no invite of a deleted workspace works
+          void load();
+        }}
         onError={(e) => {
           setDelErr(e);
         }}

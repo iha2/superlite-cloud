@@ -8,7 +8,7 @@ configure({ asyncUtilTimeout: 4000 });
 
 vi.mock("@/lib/api", () => ({ api: { me: vi.fn(), signout: vi.fn() } }));
 vi.mock("@/lib/apiOperator", () => ({
-  opApi: { workspaces: vi.fn(), createWorkspace: vi.fn(), workspace: vi.fn(), invite: vi.fn(), operators: vi.fn(), revoke: vi.fn(), grant: vi.fn(), setRole: vi.fn(), removeMember: vi.fn() },
+  opApi: { workspaces: vi.fn(), createWorkspace: vi.fn(), workspace: vi.fn(), invite: vi.fn(), operators: vi.fn(), revoke: vi.fn(), grant: vi.fn(), setRole: vi.fn(), removeMember: vi.fn(), lock: vi.fn(), deleteWorkspace: vi.fn() },
 }));
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
@@ -123,6 +123,55 @@ describe("invite validity", () => {
     fireEvent.change(screen.getByLabelText(/invite email/i), { target: { value: "sam@example.com" } });
     fireEvent.click(screen.getByRole("button", { name: "Create invite" }));
     expect(await screen.findByText(VALID)).toBeTruthy();
+  });
+});
+
+describe("an invite that stops working", () => {
+  const drop = async (name: string) => {
+    fireEvent.change(await screen.findByLabelText(`Type ${name} to confirm`), { target: { value: name } });
+    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+  };
+  const invited = async () => {
+    o.workspace.mockResolvedValue({ ...detail, deleted_at: undefined, purge_at: undefined });
+    o.invite.mockResolvedValue({ url: "/register?code=ok" });
+    render(wrap(<Drill />));
+    fireEvent.change(await screen.findByLabelText(/invite handle/i), { target: { value: "dana" } });
+    fireEvent.change(screen.getByLabelText(/invite email/i), { target: { value: "dana@acme.com" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create invite" }));
+    await screen.findByText(VALID);
+  };
+
+  it("goes when its member is locked", async () => {
+    o.lock.mockResolvedValue({});
+    await invited();
+    fireEvent.click(screen.getByRole("button", { name: "Lock dana" }));
+    await waitFor(() => expect(screen.queryByText(VALID)).toBeNull());
+  });
+
+  it("goes when its workspace is deleted on the workspace page", async () => {
+    o.deleteWorkspace.mockResolvedValue({});
+    await invited();
+    fireEvent.click(screen.getByRole("button", { name: "Delete workspace" }));
+    await drop("acme");
+    await waitFor(() => expect(screen.queryByText(VALID)).toBeNull());
+  });
+
+  it.each([["zeta", false], ["acme", true]])("in the workspace list: deleting %s", async (gone, stays) => {
+    const ws = { members: 1, admins: [], live_runs: 0, runs_30d: 0, created: AT };
+    o.workspaces.mockResolvedValue([{ id: "w_acme", name: "acme", ...ws }, { id: "w_zeta", name: "zeta", ...ws }]);
+    o.createWorkspace.mockResolvedValue({ invite_url: "/register?code=c0de" });
+    o.deleteWorkspace.mockResolvedValue({});
+    render(wrap(<Operator />));
+    fireEvent.change(await screen.findByLabelText(/workspace name/i), { target: { value: "zeta" } });
+    fireEvent.change(screen.getByLabelText(/admin email/i), { target: { value: "zed@zeta.io" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create workspace" }));
+    await screen.findByText(VALID);
+    const row = screen.getByRole("link", { name: gone }).closest("tr")!;
+    const loads = o.workspaces.mock.calls.length;
+    fireEvent.click(within(row).getByRole("button", { name: /delete/i }));
+    await drop(gone);
+    await waitFor(() => expect(o.workspaces.mock.calls.length).toBeGreaterThan(loads));
+    expect(screen.queryByText(VALID) !== null).toBe(stays);
   });
 });
 

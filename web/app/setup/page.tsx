@@ -9,6 +9,7 @@ import { Link } from "@astryxdesign/core/Link";
 import { Selector } from "@astryxdesign/core/Selector";
 import { Timestamp } from "@astryxdesign/core/Timestamp";
 import { Table, proportional, useTableRowExpansion } from "@astryxdesign/core/Table";
+import { useSerial } from "@/lib/serial";
 import { Confirm } from "@/components/Confirm";
 import { Empty } from "@/components/Empty";
 import { Text } from "@astryxdesign/core/Text";
@@ -45,6 +46,7 @@ function SetupBody({ operator }: { operator: boolean }) {
   const [noAgents, setNoAgents] = useState(false);
   const [agent, setAgent] = useState<string | null>(null);
   const [connectError, setConnectError] = useState<string | null>(null);
+  const serial = useSerial();
   const [removing, setRemoving] = useState<string | null>(null);
   const picked = useRef(0);
   const inventoryLoad = useRef<AbortController | null>(null);
@@ -104,16 +106,18 @@ function SetupBody({ operator }: { operator: boolean }) {
     };
   }, [load, connect]);
 
+  // A save tests the token first, which takes seconds: a removal waits for it, or the save would bring the token back.
+  // One queue for all rows, since several agents can share a provider's token.
   async function remove(name: string) {
     setRemoving(null);
-    const r = await factoryApi.removeToken(name);
+    const r = await serial(() => factoryApi.removeToken(name));
     if (!mounted.current) return;
     setError(r.error ?? null);
     if (!r.error) await load();
   }
 
   async function save(agent: string) {
-    const r = await factoryApi.saveToken(agent, drafts[agent] ?? "");
+    const r = await serial(() => factoryApi.saveToken(agent, drafts[agent] ?? ""));
     if (!mounted.current) return;
     setDrafts((d) => ({ ...d, [agent]: "" }));
     setError(r.error ?? null);

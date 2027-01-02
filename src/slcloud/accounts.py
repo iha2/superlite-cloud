@@ -68,6 +68,11 @@ def create_invite(store: Store, member_id: str, now: float, *, actor: str | None
     return code
 
 
+def invite_row(code: str) -> str:
+    """The name list_invites gives the invite with this code; it cannot be redeemed."""
+    return _sha(code)
+
+
 def _live_invite(store: Store, code: str, now: float) -> dict | None:
     rows = store.query(
         "SELECT i.member FROM invites i JOIN members m ON m.id=i.member "

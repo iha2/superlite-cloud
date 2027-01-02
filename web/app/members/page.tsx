@@ -23,28 +23,28 @@ function MembersBody({ me }: { me: Me }) {
   const [handle, setHandle] = useState("");
   const [email, setEmail] = useState("");
   const [editing, setEditing] = useState<{ member: Member; value: string } | null>(null);
-  const [link, setLink] = useState<{ handle: string; url: string; code?: string } | null>(null);
+  const [link, setLink] = useState<{ handle: string; url: string; row?: string } | null>(null);
   const [cancelling, setCancelling] = useState<Invite | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [invites, setInvites] = useState<Invite[]>([]);
   const [removing, setRemoving] = useState<Member | null>(null);
 
   const load = useCallback(
-    () =>
-      Promise.all([api.members().then(setMembers), api.invites()]).then(([, list]) => {
-        setInvites(list);
-        return list;
-      }),
+    () => Promise.all([api.members().then(setMembers), api.invites().then(setInvites)]).then(() => undefined),
     [],
   );
   useEffect(() => {
     load();
   }, [load]);
 
-  async function lock(id: string) {
-    const r = await api.lockMember(id);
-    if (r.error) setError(r.error);
-    else await load();
+  async function lock(target: Member) {
+    const r = await api.lockMember(target.id);
+    if (r.error) {
+      setError(r.error);
+      return;
+    }
+    setLink((l) => (l?.handle === target.handle ? null : l)); // a lock ends their invites
+    await load();
   }
 
   async function unlock(id: string) {
@@ -71,7 +71,7 @@ function MembersBody({ me }: { me: Me }) {
     const r = await api.cancelInvite(target.code);
     setError(r.error ?? null);
     if (r.error) return;
-    setLink((l) => (l && (l.code ? l.code === target.code : l.handle === target.handle) ? null : l));
+    setLink((l) => (l && (l.row ? l.row === target.code : l.handle === target.handle) ? null : l));
     await load();
   }
 
@@ -91,13 +91,11 @@ function MembersBody({ me }: { me: Me }) {
     }
     setError(null);
     // The server stores handles lower-cased, and the pending invites come back that way.
-    const shown = { handle: h.toLowerCase(), url: `${window.location.origin}${r.url}` };
-    setLink(shown);
+    // `row` is this invite's own name in the list: one person can have several live invites.
+    setLink({ handle: h.toLowerCase(), url: `${window.location.origin}${r.url}`, row: r.row });
     setHandle("");
     setEmail("");
-    // One person can have several live invites, oldest first: the last one is this link's row.
-    const code = (await load()).filter((i) => i.handle === shown.handle).at(-1)?.code;
-    setLink((l) => (l === shown ? { ...shown, code } : l));
+    await load();
   }
 
   async function saveEmail() {
@@ -151,7 +149,7 @@ function MembersBody({ me }: { me: Me }) {
                         <Button label="Unlock" size="sm" clickAction={() => unlock(x.id)} />
                       </>
                     ) : (
-                      <Button label="Lock" variant="destructive" size="sm" clickAction={() => lock(x.id)} />
+                      <Button label="Lock" variant="destructive" size="sm" clickAction={() => lock(x)} />
                     )}
                     <Button
                       label="Email"

@@ -28,7 +28,7 @@ import { runsApi } from "@/lib/apiRuns";
 import { opRunClient, userRunClient, type RunClient } from "@/lib/runClient";
 import { useRunFeed } from "@/lib/sse";
 import { useMe } from "@/lib/useMe";
-import type { PlanDoc, RunDetail, RunEvent } from "@/lib/types";
+import type { PlanDoc, RunDetail, RunEvent, RunFile } from "@/lib/types";
 
 type TabId = "overview" | "plan" | "files" | "feed" | "sharing";
 const TAB_LABEL: Record<TabId, string> = {
@@ -205,16 +205,16 @@ function RunMeta({ run }: { run: RunDetail }) {
 // A nudge sent from this page; `after` is the newest event id known when it was sent.
 type SentNudge = { key: number; text: string; after: number };
 
-// The sent nudges that no later nudge event answers; each event answers at most one. The server may change the
-// text (redacted, cut), so your own event, or one naming nobody, that matches no text answers the oldest.
+// The sent nudges that no later nudge event answers; each event answers at most one, and a teammate's answers none.
+// The server may change the text (redacted, cut), so an event that matches no text answers the oldest.
 function unanswered(sent: SentNudge[], events: RunEvent[], handle: string): SentNudge[] {
   let left = sent;
   for (const e of events) {
     // A nudge to a run that had just ended reopens it, and the server then says `reopened` instead.
     if (e.kind !== "nudge" && e.kind !== "reopened") continue;
+    if (e.data.by && e.data.by !== handle) continue;
     const newer = left.filter((n) => e.id > n.after);
-    const hit =
-      newer.find((n) => n.text === e.data.text) ?? (!e.data.by || e.data.by === handle ? newer[0] : undefined);
+    const hit = newer.find((n) => n.text === e.data.text) ?? newer[0];
     if (hit) left = left.filter((n) => n !== hit);
   }
   return left;
@@ -235,7 +235,7 @@ export function RunView({ ws }: { ws?: string }) {
   const [answer, setAnswer] = useState("");
   const [sent, setSent] = useState<SentNudge[]>([]);
   const [asking, setAsking] = useState(false);
-  const [fileCount, setFileCount] = useState<{ ref: string; n: number } | null>(null);
+  const [files, setFiles] = useState<{ ref: string; list: RunFile[]; failed: boolean } | null>(null);
   const [tab, setTab] = useState<TabId>("overview");
   const tabsId = useId();
 
@@ -326,20 +326,21 @@ export function RunView({ ws }: { ws?: string }) {
     };
   }, [finished, run?.status, run?.updated, run?.last_event, client, ref, load]);
 
-  // The Files tab's count; an operator view has no Files tab. Asked only when the server says the run has files:
-  // for one without any it answers 404, which the browser logs as an error.
-  const countable = run?.has_files === true;
+  // One file list for the Files tab and its count; an operator view has neither. Without the tab open it is asked
+  // for only when the server says the run has files: otherwise it answers 404, which the browser logs as an error.
+  // The count follows that answer too: a plan's files are gone once the plan is approved.
+  const wantFiles = run?.has_files === true || tab === "files";
   useEffect(() => {
-    if (ws || !canSee || !countable) return;
+    if (ws || !canSee || !wantFiles) return;
     let live = true;
     let failed = false;
     void Promise.resolve(runsApi.files?.(ref, () => (failed = true))).then((f) => {
-      if (live && Array.isArray(f)) setFileCount(failed ? null : { ref, n: f.length });
+      if (live && Array.isArray(f)) setFiles({ ref, list: f, failed });
     });
     return () => {
       live = false;
     };
-  }, [ref, ws, canSee, countable, run?.status]);
+  }, [ref, ws, canSee, wantFiles, run?.status, run?.updated]);
 
   const ended = !!run && FINAL.includes(run.status);
   useEffect(() => {
@@ -376,7 +377,7 @@ export function RunView({ ws }: { ws?: string }) {
     if (mine !== sentFor.current) return { ...r, stale: true };
     setError(r.error ?? null);
     await load();
-    return { ...r, stale: false };
+    return { ...r, stale: mine !== sentFor.current }; // another run may have been opened during the load
   };
 
   const sendNudge = async () => {
@@ -391,7 +392,7 @@ export function RunView({ ws }: { ws?: string }) {
         return res;
       }),
     );
-    if (!r.error && !r.stale) setNudge("");
+    if (!r.error && !r.stale) setNudge((cur) => (cur === nudge ? "" : cur)); // keep what was typed meanwhile
   };
 
   const body = () => {
@@ -459,7 +460,7 @@ export function RunView({ ws }: { ws?: string }) {
             <Tab
               key={t}
               value={t}
-              label={t === "files" && fileCount?.ref === ref ? `${TAB_LABEL[t]} (${fileCount.n})` : TAB_LABEL[t]}
+              label={t === "files" && run.has_files === true && files?.ref === ref && !files.failed ? `${TAB_LABEL[t]} (${files.list.length})` : TAB_LABEL[t]}
               panelId={`${tabsId}-${t}`}
             />
           ))}
@@ -491,7 +492,7 @@ export function RunView({ ws }: { ws?: string }) {
                     isDisabled={!answer.trim()}
                     onClick={async () => {
                       const r = await act(client.respond(ref, answer));
-                      if (!r.error && !r.stale) setAnswer("");
+                      if (!r.error && !r.stale) setAnswer((cur) => (cur === answer ? "" : cur));
                     }}
                   />
                 </Stack>
@@ -542,7 +543,7 @@ export function RunView({ ws }: { ws?: string }) {
           {cur === "files" ? (
             <Stack gap={4}>
               {fetchCommand}
-              <FilesPanel runRef={ref} status={run.status} />
+              <FilesPanel runRef={ref} files={files?.ref === ref ? files.list : null} />
             </Stack>
           ) : null}
           {cur === "feed" ? (

@@ -26,7 +26,7 @@ vi.mock("@/lib/sse", () => ({ useRuns: () => ({ runs: data, live: true, refresh:
 vi.mock("@/lib/apiWorkspace", () => ({
   wsApi: {
     repos: vi.fn(), checkRepo: vi.fn(), addRepo: vi.fn(), recheckRepo: vi.fn(), removeRepo: vi.fn(),
-    setStartBranch: vi.fn(), repoBranches: vi.fn(),
+    setStartBranch: vi.fn(), repoBranches: vi.fn(), repoPush: vi.fn(),
   },
 }));
 
@@ -59,6 +59,7 @@ beforeEach(() => {
   me.mockResolvedValue(admin);
   w.repos.mockResolvedValue([repo()]);
   w.repoBranches.mockResolvedValue([]);
+  w.repoPush.mockResolvedValue(null);
   w.recheckRepo.mockResolvedValue({});
   w.removeRepo.mockResolvedValue({});
   data = [];
@@ -245,5 +246,44 @@ describe("pushed branches that cannot be read", () => {
     await screen.findByText("read ok");
     await waitFor(() => expect(w.repoBranches).toHaveBeenCalled());
     expect(screen.queryByText("No pushed branches yet")).toBeNull();
+  });
+});
+
+describe("G20 your own push access", () => {
+  beforeEach(() => w.repos.mockResolvedValue([repo({ push: null })]));
+
+  it("the repo page asks for it", async () => {
+    w.repoPush.mockResolvedValue(false);
+    wrap(<RepoDetail />);
+    expect(await screen.findByText(NO_PUSH, { exact: false })).toBeTruthy();
+    expect(w.repoPush).toHaveBeenCalledWith(URL_WEB);
+    expect(screen.getByText("push no")).toBeTruthy();
+  });
+
+  it.each([["list", Repos], ["repo", RepoDetail]] as const)("a recheck tells it: %s page", async (_, Page) => {
+    w.recheckRepo.mockResolvedValue({ push: false });
+    wrap(<Page />);
+    await screen.findByText("push unknown");
+    fireEvent.click(screen.getByRole("button", { name: "Recheck" }));
+    expect(await screen.findByText(NO_PUSH, { exact: false })).toBeTruthy();
+  });
+
+  it("what the check said stays with the added repo", async () => {
+    w.repos.mockResolvedValueOnce([]);
+    w.checkRepo.mockResolvedValue({ read: true, push: false, default_branch: "main", error: null });
+    w.addRepo.mockResolvedValue({ repo: repo({ push: null }) });
+    wrap(<Repos />);
+    fireEvent.change(await screen.findByLabelText("Repo URL"), { target: { value: URL_WEB } });
+    fireEvent.click(screen.getByRole("button", { name: "Check access" }));
+    await screen.findByText(NO_PUSH);
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    expect(await screen.findByText("push no")).toBeTruthy();
+  });
+
+  it("a push without a recorded time says unknown", async () => {
+    w.repoBranches.mockResolvedValue([{ branch: "superlite/a", run_id: "t_1", run: "a", at: null }]);
+    wrap(<RepoDetail />);
+    const row = (await screen.findByRole("link", { name: "superlite/a" })).closest("tr")!;
+    expect(within(row).getByText("unknown")).toBeTruthy();
   });
 });

@@ -123,6 +123,24 @@ describe("members", () => {
     expect(screen.queryByText("Valid for 7 days, works once.")).toBeNull();
   });
 
+  it("locking a person hides their link", async () => {
+    m.members.mockResolvedValue([{ id: "m_dana", handle: "dana", email: "d@x.io", role: "member", locked: false }]);
+    m.createInvite.mockResolvedValue({ url: "/register?code=new", row: "c_dana" });
+    m.lockMember = vi.fn().mockResolvedValueOnce({ error: "not now" }).mockResolvedValue({});
+    (api as unknown as Record<string, unknown>).lockMember = m.lockMember;
+    render(wrap(<Members />));
+    fireEvent.change(await screen.findByLabelText(/invite handle/i), { target: { value: "dana" } });
+    fireEvent.change(screen.getByLabelText(/invite email/i), { target: { value: "d@x.io" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create invite" }));
+    const link = `${window.location.origin}/register?code=new`;
+    await screen.findByText(link);
+    fireEvent.click(screen.getByRole("button", { name: "Lock" }));
+    await screen.findByText("not now");
+    expect(screen.getByText(link)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Lock" }));
+    await waitFor(() => expect(screen.queryByText(link)).toBeNull());
+  });
+
   it("invite dates", async () => {
     m.invites.mockResolvedValue([dana]);
     const { container } = render(wrap(<Members />));
@@ -166,7 +184,7 @@ describe("two invites for one person", () => {
   it("cancelling the older one keeps the newer link", async () => {
     const old = { code: "c_old", handle: "dana", created: "2026-12-10T10:00:00Z" };
     m.invites.mockResolvedValueOnce([old]).mockResolvedValue([old, dana]);
-    m.createInvite.mockResolvedValue({ url: "/register?code=new" });
+    m.createInvite.mockResolvedValue({ url: "/register?code=new", row: "c_dana" });
     m.cancelInvite.mockResolvedValue({});
     render(wrap(<Members />));
     await screen.findByRole("cell", { name: "dana" });

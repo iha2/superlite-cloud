@@ -61,6 +61,24 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
+// First: a hung action in a later test holds back every later transition.
+describe("one token change at a time", () => {
+  it.each([["a saved", {}], ["a refused", { error: "token did not work" }]])("a removal waits for %s token", async (_what, answer) => {
+    let saved: (v: unknown) => void = () => {};
+    f.saveToken.mockImplementationOnce(() => new Promise((r) => (saved = r)));
+    await page();
+    await click(screen.getByRole("button", { name: "Replace token for claude" }));
+    fireEvent.change(screen.getByLabelText("Replace claude token"), { target: { value: "sk-new" } });
+    await click(screen.getByRole("button", { name: "Test and save claude" }));
+    expect(f.saveToken).toHaveBeenCalledWith("claude", "sk-new");
+    await click(screen.getByRole("button", { name: "Remove token for codex" }));
+    await click(screen.getByRole("button", { name: "Remove" }));
+    expect(f.removeToken).not.toHaveBeenCalled();
+    await act(async () => saved(answer));
+    expect(f.removeToken).toHaveBeenCalledWith("codex");
+  });
+});
+
 describe("setup page audit", () => {
   it("token details", async () => {
     await page();

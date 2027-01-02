@@ -54,6 +54,8 @@ export default function ReposPage() {
   const [error, setError] = useState<string | null>(null);
   const [addError, setAddError] = useState<string | null>(null);
 
+  // What a check in this page said about your own runs' pushes, by repo URL: it depends on your token, so the list has no answer.
+  const [pushes, setPushes] = useState<Record<string, boolean | null>>({});
   const [removing, setRemoving] = useState<Repo | null>(null);
   const team = useRuns("team");
 
@@ -75,6 +77,8 @@ export default function ReposPage() {
       setAddError(r.error);
       return;
     }
+    const added = r.repo?.url;
+    if (added && check) setPushes((p) => ({ ...p, [added]: check.push }));
     setUrl("");
     setCheck(null);
     await load();
@@ -82,6 +86,7 @@ export default function ReposPage() {
   async function recheck(url: string) {
     const r = await wsApi.recheckRepo(url);
     if (r.error) setError(r.error);
+    else setPushes((p) => ({ ...p, [url]: r.push ?? null }));
     await load();
   }
   async function remove(url: string) {
@@ -130,7 +135,7 @@ export default function ReposPage() {
                 header: "Last run",
                 renderCell: (r: Repo) => <Text>{r.last_run ? relTime(r.last_run) : "never"}</Text>,
               },
-              { key: "read", header: "Access", renderCell: (r: Repo) => <Access repo={r} /> },
+              { key: "read", header: "Access", renderCell: (r: Repo) => <Access repo={{ ...r, push: r.push ?? pushes[r.url] ?? null }} /> },
               {
                 key: "url",
                 header: "",

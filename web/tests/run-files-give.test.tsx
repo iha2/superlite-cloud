@@ -106,7 +106,7 @@ describe("run files and give", () => {
     const view = setup({});
     await tab("Files");
     await screen.findByText("2 changed files");
-    expect(runsApi.files).toHaveBeenCalledTimes(1); // the panel's list; this run has no files to count yet
+    expect(runsApi.files).toHaveBeenCalledTimes(1); // one list, for the panel and the count
 
     m(api.run).mockResolvedValue({ ...base, status: "done", has_files: true });
     m(useRunFeed).mockReturnValue({
@@ -119,7 +119,7 @@ describe("run files and give", () => {
       </Theme>,
     );
 
-    await waitFor(() => expect(runsApi.files).toHaveBeenCalledTimes(3)); // the list again, and now the count
+    await waitFor(() => expect(runsApi.files).toHaveBeenCalledTimes(2)); // asked again, once
   });
 
   it("diff_stale_response_ignored", async () => {
