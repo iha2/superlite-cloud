@@ -76,8 +76,13 @@ RUN ARCH="$(dpkg --print-architecture)" \
  && ln -sf "$DEST/cursor-agent" /root/.local/bin/cursor-agent \
  && ln -sf "$DEST/cursor-agent" /root/.local/bin/agent
 
-# superlite plugin, from its git tag.
-RUN git clone --depth 1 --branch ${SUPERLITE_VERSION} ${SUPERLITE_REPO} /opt/superlite
+# superlite plugin, from its git tag. Only its release tree: `git archive` leaves out .git and what
+# superlite marks export-ignore (bench, tests, plans, CI), about 21 MB down to 3 MB.
+RUN git clone --depth 1 --branch ${SUPERLITE_VERSION} ${SUPERLITE_REPO} /tmp/superlite \
+ && git -C /tmp/superlite archive --output=/tmp/superlite.tar HEAD \
+ && mkdir -p /opt/superlite \
+ && tar -xf /tmp/superlite.tar -C /opt/superlite \
+ && rm -rf /tmp/superlite /tmp/superlite.tar
 # Agents run bare `superlite-cli preview <port>`: put the plugin CLI on PATH.
 RUN printf '#!/usr/bin/env bash\nexec bash /opt/superlite/skills/swarm/scripts/superlite-cli "$@"\n' \
       > /usr/local/bin/superlite-cli \

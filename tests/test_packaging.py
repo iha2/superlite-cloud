@@ -35,6 +35,16 @@ def test_pinned():
         assert "latest" not in (ROOT / name).read_text().lower(), name
 
 
+def test_superlite_release_tree_only():
+    """The image holds superlite's export tree: no .git, and none of its export-ignore paths (bench, tests...)."""
+    text = (ROOT / "Dockerfile.worker").read_text()
+    step, = [s for s in re.split(r"^(?=[A-Z]+ )", text, flags=re.MULTILINE) if "${SUPERLITE_REPO}" in s and "clone" in s]
+    assert "git clone --depth 1 --branch ${SUPERLITE_VERSION} ${SUPERLITE_REPO} /tmp/superlite" in step
+    assert "git -C /tmp/superlite archive" in step
+    assert "-C /opt/superlite" in step
+    assert "rm -rf /tmp/superlite " in step  # in the same layer, or the clone still takes space
+
+
 def test_sandbox_image_no_sock():
     services = _compose()["services"]
     mounting = [
