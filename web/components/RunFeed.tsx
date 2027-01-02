@@ -43,7 +43,19 @@ function agentLine(d: Record<string, unknown>): string | null {
   return parts && parts.filter(Boolean).join(" ");
 }
 
-/** The text of one feed line; null shows nothing. Data is never printed raw: it may hold ids and emails. */
+const MAX_ODD = 120;
+// What an unknown event says: its text, else its data as short JSON without the run, the time, member ids and emails.
+function odd(d: Record<string, unknown>): string {
+  if (str(d.text)) return str(d.text);
+  const rest = Object.entries(d).filter(
+    ([k, v]) => !["run", "at", "text"].includes(k) && !/\bm_[0-9a-f]{6,}|@/.test(JSON.stringify(v) ?? ""),
+  );
+  if (rest.length === 0) return "";
+  const json = JSON.stringify(Object.fromEntries(rest));
+  return json.length > MAX_ODD ? `${json.slice(0, MAX_ODD)}\u2026` : json;
+}
+
+/** The text of one feed line; null shows nothing. Every kind the server writes reads as words, never as its data. */
 function line(ev: RunEvent): string | null {
   const d = ev.data;
   const join = (...parts: string[]) => parts.filter(Boolean).join(" ");
@@ -51,7 +63,7 @@ function line(ev: RunEvent): string | null {
   switch (ev.kind) {
     case "agent":
       if (d.state === "update") return null;
-      return agentLine(d) ?? join(ev.kind, text);
+      return agentLine(d) ?? join(ev.kind, odd(d));
     case "status":
       return join(ev.kind, str(d.to) || str(d.status) || text);
     case "reopened":
@@ -93,7 +105,7 @@ function line(ev: RunEvent): string | null {
     case "message":
       return join(ev.kind, text);
     default:
-      return ev.kind;
+      return join(ev.kind, odd(d));
   }
 }
 

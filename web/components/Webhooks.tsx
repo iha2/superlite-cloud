@@ -18,13 +18,20 @@ import type { Webhook, WebhookEvent } from "@/lib/types";
 
 const EVENTS: WebhookEvent[] = ["started", "waiting", "complete", "done", "failed"];
 
+/** The last delivery in words; the server keeps a delivery that got no answer as a time without a status. */
+function lastResult(h: Webhook, test?: { status: number; error?: string }): string {
+  if (test) return test.status === 0 ? `test failed: ${test.error ?? "no answer"}` : `test ${test.status}`;
+  const status = h.last_status ?? (h.last_at ? "no answer" : "never");
+  return h.last_at ? `${status} · ${relTime(h.last_at)}` : String(status);
+}
+
 export function Webhooks() {
   const [hooks, setHooks] = useState<Webhook[]>([]);
   const [url, setUrl] = useState("");
   const [secret, setSecret] = useState("");
   const [events, setEvents] = useState<WebhookEvent[]>(["done", "failed"]);
   const [error, setError] = useState<string | null>(null);
-  const [tested, setTested] = useState<Record<string, number>>({});
+  const [tested, setTested] = useState<Record<string, { status: number; error?: string }>>({});
 
   const [removing, setRemoving] = useState<Webhook | null>(null);
 
@@ -46,7 +53,7 @@ export function Webhooks() {
   }
   async function test(id: string) {
     const r = await wsApi.testWebhook(id);
-    setTested((t) => ({ ...t, [id]: r.status }));
+    setTested((t) => ({ ...t, [id]: r }));
   }
   async function remove() {
     const h = removing;
@@ -72,15 +79,7 @@ export function Webhooks() {
               header: "Last status",
               renderCell: (h: Webhook) => (
                 <Text>
-                  {tested[h.id] === 0
-                    ? "test failed: no answer"
-                    : tested[h.id] !== undefined
-                    ? `test ${tested[h.id]}`
-                    : h.last_status === null || h.last_status === undefined
-                      ? "never"
-                      : h.last_at
-                        ? `${h.last_status} · ${relTime(h.last_at)}`
-                        : String(h.last_status)}
+                  {lastResult(h, tested[h.id])}
                 </Text>
               ),
             },

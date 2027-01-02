@@ -227,3 +227,23 @@ describe("F-T14-1 add form on a phone", () => {
     for (const c of only) expect(row.classList.contains(c)).toBe(true);
   });
 });
+
+describe("pushed branches that cannot be read", () => {
+  it.each([["a refusal", async () => new Response("{}", { status: 500 })], ["no network", async () => { throw new TypeError("x"); }]])(
+    "the client rejects on %s",
+    async (_what, answer) => {
+      vi.stubGlobal("fetch", vi.fn(answer));
+      const real = await vi.importActual<typeof import("@/lib/apiWorkspace")>("@/lib/apiWorkspace");
+      await expect(real.wsApi.repoBranches(URL_WEB)).rejects.toThrow();
+      vi.unstubAllGlobals();
+    },
+  );
+
+  it("the page never calls that no branches", async () => {
+    w.repoBranches.mockRejectedValue(new Error("x"));
+    wrap(<RepoDetail />);
+    await screen.findByText("read ok");
+    await waitFor(() => expect(w.repoBranches).toHaveBeenCalled());
+    expect(screen.queryByText("No pushed branches yet")).toBeNull();
+  });
+});

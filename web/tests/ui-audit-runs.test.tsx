@@ -53,8 +53,8 @@ describe("runs table audit", () => {
   it("the runs table does not bleed, and names end in an ellipsis", () => {
     const css = readFileSync(join(process.cwd(), "components/Cells.module.css"), "utf8");
     const scroll = css.match(/^\.scrollX \{[^}]*\}/m)![0];
-    expect(scroll).toContain("--container-padding-inline-start: 0px");
-    expect(scroll).toContain("--container-padding-inline-end: 0px");
+    expect(scroll).toContain("--container-padding-inline-start: 0rem");
+    expect(scroll).toContain("--container-padding-inline-end: 0rem");
     expect(css).toMatch(/^\.name a \{[^}]*display: inline;/m);
     expect(css).toMatch(/\.scrollX table \{[^}]*table-layout: auto !important;/);
   });

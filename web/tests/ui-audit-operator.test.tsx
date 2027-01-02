@@ -8,7 +8,7 @@ configure({ asyncUtilTimeout: 4000 });
 
 vi.mock("@/lib/api", () => ({ api: { me: vi.fn(), signout: vi.fn() } }));
 vi.mock("@/lib/apiOperator", () => ({
-  opApi: { workspaces: vi.fn(), createWorkspace: vi.fn(), workspace: vi.fn(), invite: vi.fn(), operators: vi.fn(), revoke: vi.fn(), grant: vi.fn(), setRole: vi.fn() },
+  opApi: { workspaces: vi.fn(), createWorkspace: vi.fn(), workspace: vi.fn(), invite: vi.fn(), operators: vi.fn(), revoke: vi.fn(), grant: vi.fn(), setRole: vi.fn(), removeMember: vi.fn() },
 }));
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
@@ -123,6 +123,42 @@ describe("invite validity", () => {
     fireEvent.change(screen.getByLabelText(/invite email/i), { target: { value: "sam@example.com" } });
     fireEvent.click(screen.getByRole("button", { name: "Create invite" }));
     expect(await screen.findByText(VALID)).toBeTruthy();
+  });
+});
+
+describe("G38 wide wrapper", () => {
+  it("operator pages", async () => {
+    const inWide = () => {
+      const tables = screen.getAllByRole("table");
+      for (const t of tables) expect(t.closest('[class*="wide"]')).toBeTruthy();
+      return tables.length;
+    };
+    render(wrap(<Operator />));
+    await screen.findByRole("button", { name: "Revoke pat" });
+    expect(inWide()).toBe(2);
+    cleanup();
+    render(wrap(<Drill />));
+    await screen.findByRole("button", { name: "Remove dana" });
+    expect(inWide()).toBe(1);
+    fireEvent.click(screen.getByRole("tab", { name: "Audit" }));
+    await screen.findByText("t_old");
+    expect(inWide()).toBe(1);
+  });
+});
+
+describe("a removed member's invite link", () => {
+  it("goes away", async () => {
+    o.invite.mockResolvedValue({ url: "/register?code=ok" });
+    o.removeMember.mockResolvedValue({});
+    render(wrap(<Drill />));
+    fireEvent.change(await screen.findByLabelText(/invite handle/i), { target: { value: "Dana" } });
+    fireEvent.change(screen.getByLabelText(/invite email/i), { target: { value: "dana@acme.com" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create invite" }));
+    await screen.findByText(VALID);
+    fireEvent.click(screen.getByRole("button", { name: "Remove dana" }));
+    const d = await screen.findByRole("dialog");
+    fireEvent.click(within(d).getAllByRole("button").find((b) => /remove/i.test(b.textContent ?? ""))!);
+    await waitFor(() => expect(screen.queryByText(VALID)).toBeNull());
   });
 });
 

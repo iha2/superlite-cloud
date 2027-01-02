@@ -38,6 +38,3 @@ web/next-env.d.ts
 
 # superlite: dependency, build and cache folders
 *.sqlite
-
-# superlite: dependency, build and cache folders
-web/.next/

@@ -234,34 +234,33 @@ describe("run page", () => {
   it("file count, refreshed on a status change", async () => {
     let release: (v: unknown) => void = () => {};
     m(runsApi.files).mockImplementationOnce(() => new Promise((r) => (release = r)));
-    const view = setup({ status: "waiting", waiting_on: "plan" });
+    const view = setup({ status: "waiting", waiting_on: "plan", has_files: true });
     await screen.findByRole("tab", { name: "Files" });
     await act(async () => release([{ path: "a", added: 1, removed: 0 }]));
     await screen.findByRole("tab", { name: /Files \(1\)/ });
-    current = { ...base, status: "done" };
+    current = { ...base, status: "done", has_files: true };
     events = [{ id: 7, kind: "status", data: { to: "done" }, at: "" }];
     view.rerender(ui());
     await screen.findByRole("tab", { name: /Files \(3\)/ });
   });
 
   it.each([
-    ["running", {}, 0],
-    ["failed", { status: "failed" }, 0],
-    ["cancelled", { status: "cancelled" }, 0],
-    ["waiting on a question", { status: "waiting", waiting_on: "question" }, 0],
-    ["done", { status: "done" }, 1],
-    ["waiting on a plan", { status: "waiting", waiting_on: "plan" }, 1],
-  ] as const)("asks for the file count of a %s run %#", async (_name, run, calls) => {
+    ["running run without files", { has_files: false }, 0],
+    ["failed run without files", { status: "failed", has_files: false }, 0],
+    ["run of an older server", { status: "done" }, 0],
+    ["failed run with files", { status: "failed", has_files: true }, 1],
+    ["running run with files", { has_files: true }, 1],
+  ] as const)("asks for the file count only when there are files: %s", async (_name, run, calls) => {
     setup(run);
-    await screen.findByRole("tab", { name: /^Files/ });
+    await screen.findByRole("tab", { name: calls ? /Files \(3\)/ : /^Files/ });
     await act(async () => {});
     expect(runsApi.files).toHaveBeenCalledTimes(calls);
   });
 
   it("a known count stays while the run goes on", async () => {
-    const view = setup({ status: "waiting", waiting_on: "plan" });
+    const view = setup({ status: "waiting", waiting_on: "plan", has_files: true });
     await screen.findByRole("tab", { name: /Files \(3\)/ });
-    current = base;
+    current = { ...base, has_files: false };
     events = [{ id: 7, kind: "status", data: { to: "running" }, at: "" }];
     view.rerender(ui());
     await act(async () => {});
@@ -273,7 +272,7 @@ describe("run page", () => {
     let release: (v: unknown) => void = () => {};
     m(runsApi.files).mockImplementationOnce(() => new Promise((r) => (release = r)));
     m(runsApi.files).mockImplementation(() => new Promise(() => {}));
-    const view = setup({ status: "done" });
+    const view = setup({ status: "done", has_files: true });
     await screen.findByRole("tab", { name: "Files" });
     params = { ref: ["chris", "other"] };
     view.rerender(ui());
@@ -286,7 +285,7 @@ describe("run page", () => {
       (onError as () => void)();
       return [];
     });
-    setup({ status: "done" });
+    setup({ status: "done", has_files: true });
     await screen.findByRole("tab", { name: "Files" });
     await act(async () => {});
     expect(screen.queryByRole("tab", { name: /Files \(/ })).toBeNull();

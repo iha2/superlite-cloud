@@ -326,9 +326,9 @@ export function RunView({ ws }: { ws?: string }) {
     };
   }, [finished, run?.status, run?.updated, run?.last_event, client, ref, load]);
 
-  // The Files tab's count; an operator view has no Files tab. Asked only when the run has files to show (done, or
-  // waiting on its plan): for one without any the server answers 404, which the browser logs as an error.
-  const countable = run?.status === "done" || (run?.status === "waiting" && run.waiting_on === "plan");
+  // The Files tab's count; an operator view has no Files tab. Asked only when the server says the run has files:
+  // for one without any it answers 404, which the browser logs as an error.
+  const countable = run?.has_files === true;
   useEffect(() => {
     if (ws || !canSee || !countable) return;
     let live = true;

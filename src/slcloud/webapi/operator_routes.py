@@ -238,7 +238,8 @@ async def op_run_events(request: Request, wid: str, ref: str = "", after: int = 
         rows = store.query("SELECT status FROM tasks WHERE id=?", (tid,))
         return not rows or rows[0]["status"] in stream.TERMINAL
 
-    gen = stream.async_sse_lines(engine, tid, after, alive, run=task.name, finished=finished, stamp=True)
+    gen = stream.async_sse_lines(engine, tid, after, alive, run=task.name, finished=finished, stamp=True,
+                                 name_of=stream.handles_of(store))
     return StreamingResponse(gen, media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
 
 

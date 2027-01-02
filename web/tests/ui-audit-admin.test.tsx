@@ -142,6 +142,54 @@ function expectWraps(el: Element) {
   for (const c of added) expect(el.classList.contains(c)).toBe(true);
 }
 
+const inWide = () => {
+  const tables = screen.getAllByRole("table");
+  for (const t of tables) expect(t.closest('[class*="wide"]')).toBeTruthy();
+  return tables.length;
+};
+
+describe("G38 wide wrapper", () => {
+  it("tokens and members", async () => {
+    m.tokens.mockResolvedValue([tk]);
+    render(wrap(<Tokens />));
+    await screen.findByText("laptop-key");
+    expect(inWide()).toBe(1);
+    cleanup();
+    m.invites.mockResolvedValue([dana]);
+    render(wrap(<Members />));
+    await screen.findByRole("cell", { name: "dana" });
+    expect(inWide()).toBe(2);
+  });
+});
+
+describe("two invites for one person", () => {
+  it("cancelling the older one keeps the newer link", async () => {
+    const old = { code: "c_old", handle: "dana", created: "2026-12-10T10:00:00Z" };
+    m.invites.mockResolvedValueOnce([old]).mockResolvedValue([old, dana]);
+    m.createInvite.mockResolvedValue({ url: "/register?code=new" });
+    m.cancelInvite.mockResolvedValue({});
+    render(wrap(<Members />));
+    await screen.findByRole("cell", { name: "dana" });
+    fireEvent.change(screen.getByLabelText(/invite handle/i), { target: { value: "dana" } });
+    fireEvent.change(screen.getByLabelText(/invite email/i), { target: { value: "d@x.io" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create invite" }));
+    const link = `${window.location.origin}/register?code=new`;
+    await screen.findByText(link);
+    await waitFor(() => expect(screen.getAllByRole("button", { name: "Cancel invite" })).toHaveLength(2));
+    const cancel = async (n: number, calls: number) => {
+      fireEvent.click(screen.getAllByRole("button", { name: "Cancel invite" })[n]);
+      await opened();
+      fireEvent.click(within(dialog()).getByRole("button", { name: "Cancel invite" }));
+      await waitFor(() => expect(m.invites).toHaveBeenCalledTimes(calls));
+    };
+    await cancel(0, 3);
+    expect(m.cancelInvite).toHaveBeenLastCalledWith("c_old");
+    expect(screen.getByText(link)).toBeTruthy();
+    await cancel(1, 4);
+    expect(screen.queryByText(link)).toBeNull();
+  });
+});
+
 // Before the hung tests below: their actions never end, which holds back every later transition.
 describe("F-T14-3 form rows on a phone", () => {
   const rowOf = (el: Element) => el.closest(".astryx-stack:has(button)")!;

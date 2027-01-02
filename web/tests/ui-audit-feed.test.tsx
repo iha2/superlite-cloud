@@ -90,11 +90,22 @@ describe("live feed", () => {
     const c = feed(
       ["handback", { text: "handed back on x" }],
       ["mystery", { run: "r", step: 3, at: AT, a: 1 }],
-      ["mystery", { text: "secret" }],
+      ["mystery", { text: "in words", a: 1 }],
+      ["mystery", { run: "r", at: AT, by: "m_630bb481", list: ["pat@example.com"] }],
+      ["mystery", { long: "x".repeat(500) }],
       ["notice", { run: "r", at: AT }],
       ["agent", { state: "weird", at: AT }],
     );
-    expect(lines(c)).toEqual(["handback handed back on x", "mystery", "mystery", "notice", "agent"]);
+    expect(lines(c)).toEqual([
+      "handback handed back on x",
+      'mystery {"step":3,"a":1}',
+      "mystery in words",
+      "mystery",
+      expect.stringMatching(/^mystery \{"long":"x+\u2026$/),
+      "notice",
+      'agent {"state":"weird"}',
+    ]);
+    expect(lines(c)[4].length).toBeLessThan(140);
   });
 
   // F-T5-1: no event kind the server writes may print its data as JSON, ids or emails.

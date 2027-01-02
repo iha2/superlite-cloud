@@ -90,3 +90,23 @@ describe("F-T14-3 summary row on a phone", () => {
     expectWraps(label.parentElement!.parentElement!);
   });
 });
+
+describe("insights edges", () => {
+  it("a failed stats answer leaves the page standing", async () => {
+    const real = await vi.importActual<typeof import("@/lib/apiWorkspace")>("@/lib/apiWorkspace");
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ detail: "boom" }, { status: 500 })));
+    w.stats.mockImplementation((r: "30d") => real.wsApi.stats(r));
+    show();
+    expect(await screen.findByRole("row", { name: /^claude/ })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Insights" })).toBeTruthy();
+    vi.unstubAllGlobals();
+  });
+
+  it("every table scrolls sideways on a phone", async () => {
+    show();
+    await screen.findByText("haiku");
+    const tables = screen.getAllByRole("table");
+    expect(tables.length).toBeGreaterThan(2);
+    for (const t of tables) expect(t.closest('[class*="wide"]')).toBeTruthy();
+  });
+});

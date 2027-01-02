@@ -69,8 +69,11 @@ describe("G38 wide class", () => {
   it("wide class", () => {
     const css = readFileSync(join(process.cwd(), "components/Cells.module.css"), "utf8");
     expect(css).toMatch(/\.wide\s*\{[^}]*overflow-x:\s*auto/);
-    expect(css).toMatch(/@media \(max-width: 639px\)\s*\{\s*\.wide table\s*\{[^}]*min-width:\s*44rem/);
-    expect(css).toMatch(/\.wide :is\(th, td\)[^{]*\{[^}]*word-break:\s*keep-all[^}]*overflow-wrap:\s*normal/);
+    const phone = css.slice(css.indexOf("@media (max-width: 639px)"));
+    expect(phone).toMatch(/\.wide table\s*\{[^}]*min-width:\s*44rem/);
+    expect(phone).toMatch(/\.wide :is\(th, td\)[^{]*\{[^}]*word-break:\s*keep-all[^}]*overflow-wrap:\s*normal/);
+    // On a desktop the columns are fixed, so a long url or email must still wrap instead of being cut off.
+    expect(css.slice(0, css.indexOf("@media"))).not.toMatch(/\.wide :is\(th, td\)/);
     expect(css).toMatch(/\.wide button[^{]*\{[^}]*overflow:\s*visible[^}]*text-overflow:\s*clip[^}]*max-width:\s*none/);
   });
 });
@@ -100,6 +103,6 @@ describe("F-T14-2 desktop tables", () => {
   it("removes the bleed at every width, so the wrapper has nothing to scroll", () => {
     const css = readFileSync(join(process.cwd(), "components/Cells.module.css"), "utf8");
     const everyWidth = css.slice(0, css.indexOf("@media"));
-    expect(everyWidth).toMatch(/\.wide\s*\{[^}]*--container-padding-inline-start:\s*0px[^}]*--container-padding-inline-end:\s*0px/);
+    expect(everyWidth).toMatch(/\.wide\s*\{[^}]*--container-padding-inline-start:\s*0rem[^}]*--container-padding-inline-end:\s*0rem/);
   });
 });

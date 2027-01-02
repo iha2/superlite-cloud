@@ -7,7 +7,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from repo_helpers import register_repo
-from slcloud import accounts, auth, keys, members, migrate, operator, runs, runviews, stream, webapi
+from slcloud import accounts, auth, filestore, keys, members, migrate, operator, runs, runviews, stream, webapi
 from slcloud.auth import Principal
 from slcloud.config import Settings
 from slcloud.engine import Engine
@@ -172,3 +172,35 @@ def test_token_set_by_name(env, monkeypatch):
     assert rows["gemini"] == (None, None)
     login(env, "ada")
     assert set(got().values()) == {(None, None)}
+
+
+def test_reopened_by_is_a_handle_on_cookie_feeds_only(env):
+    t = submit(env)
+    set_status(env, t, "done")
+    env.eng.reopen(t.id, env.ids["bob"], "add a test")  # as the nudge route calls it
+    add_event(env, t, "reopened", {"from": "done", "by": "server", "text": "x"})
+    set_status(env, t, "done")
+
+    def by(r):
+        return [d["by"] for _, kind, d in frames(r.text) if kind == "reopened"]
+
+    assert by(env.c.get(f"/api/runs/{t.id}/events")) == [env.ids["bob"], "server"]  # frozen
+    login(env, "ada")
+    assert by(env.c.get("/web/api/run-events", params={"ref": t.id})) == ["bob", "server"]
+    login(env, "op1")
+    r = env.c.get(f"/web/api/operator/workspaces/{env.ws}/run-events", params={"ref": t.id})
+    assert by(r) == ["bob", "server"]
+
+
+def test_has_files_says_when_to_ask_for_the_list(env):
+    t = submit(env)
+    login(env, "ada")
+    url = f"/web/api/runs/{t.id}"
+    set_status(env, t, "failed")
+    assert env.c.get(url).json()["has_files"] is False
+    filestore.set_gate_sha(env.store, t.id, "a" * 40, [])
+    assert env.c.get(url).json()["has_files"] is True  # a failed run keeps what its plan gate stored
+    assert "has_files" not in env.c.get(f"/api/runs/{t.id}").json()  # frozen
+    login(env, "bob")
+    unshared = env.c.get(url).json()
+    assert unshared["access"] == "none" and "has_files" not in unshared

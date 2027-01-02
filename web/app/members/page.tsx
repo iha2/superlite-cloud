@@ -23,14 +23,18 @@ function MembersBody({ me }: { me: Me }) {
   const [handle, setHandle] = useState("");
   const [email, setEmail] = useState("");
   const [editing, setEditing] = useState<{ member: Member; value: string } | null>(null);
-  const [link, setLink] = useState<{ handle: string; url: string } | null>(null);
+  const [link, setLink] = useState<{ handle: string; url: string; code?: string } | null>(null);
   const [cancelling, setCancelling] = useState<Invite | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [invites, setInvites] = useState<Invite[]>([]);
   const [removing, setRemoving] = useState<Member | null>(null);
 
   const load = useCallback(
-    () => Promise.all([api.members().then(setMembers), api.invites().then(setInvites)]).then(() => undefined),
+    () =>
+      Promise.all([api.members().then(setMembers), api.invites()]).then(([, list]) => {
+        setInvites(list);
+        return list;
+      }),
     [],
   );
   useEffect(() => {
@@ -67,7 +71,7 @@ function MembersBody({ me }: { me: Me }) {
     const r = await api.cancelInvite(target.code);
     setError(r.error ?? null);
     if (r.error) return;
-    setLink((l) => (l?.handle === target.handle ? null : l));
+    setLink((l) => (l && (l.code ? l.code === target.code : l.handle === target.handle) ? null : l));
     await load();
   }
 
@@ -87,10 +91,13 @@ function MembersBody({ me }: { me: Me }) {
     }
     setError(null);
     // The server stores handles lower-cased, and the pending invites come back that way.
-    setLink({ handle: h.toLowerCase(), url: `${window.location.origin}${r.url}` });
+    const shown = { handle: h.toLowerCase(), url: `${window.location.origin}${r.url}` };
+    setLink(shown);
     setHandle("");
     setEmail("");
-    await load();
+    // One person can have several live invites, oldest first: the last one is this link's row.
+    const code = (await load()).filter((i) => i.handle === shown.handle).at(-1)?.code;
+    setLink((l) => (l === shown ? { ...shown, code } : l));
   }
 
   async function saveEmail() {

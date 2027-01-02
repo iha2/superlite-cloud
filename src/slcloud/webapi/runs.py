@@ -376,11 +376,23 @@ async def share_delete(request: Request, ref: str, handle: str):
     return {}
 
 
+def _detail(store, who, ref: str, settings) -> dict:
+    """The run for the page; `has_files` (not on /api) tells it whether asking for the file list makes sense."""
+    out = runviews.view_run(store, who, ref, settings)
+    if out.get("access") != "none":
+        try:
+            _artifact(store, runs.get_run(store, who, out["id"], need="view"))
+            out["has_files"] = True
+        except NotFound:
+            out["has_files"] = False
+    return out
+
+
 @router.get("/runs/{ref:path}")
 @mapped
 async def run_get(request: Request, ref: str):
-    return await run_in_threadpool(runviews.view_run, deps_of(request)["store"], need_session(request), ref,
-                                     deps_of(request)["settings"])
+    d = deps_of(request)
+    return await run_in_threadpool(_detail, d["store"], need_session(request), ref, d["settings"])
 
 
 @router.delete("/runs/{ref:path}")

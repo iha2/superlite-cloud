@@ -106,3 +106,26 @@ describe("model keys", () => {
     expect(document.querySelector("time")).toBeTruthy();
   });
 });
+
+describe("webhook results", () => {
+  it("says why a test was refused", async () => {
+    w.testWebhook.mockResolvedValue({ status: 0, error: "host does not resolve" });
+    wrap(<Webhooks />);
+    fireEvent.click(await screen.findByRole("button", { name: "Test" }));
+    expect(await screen.findByText("test failed: host does not resolve")).toBeTruthy();
+  });
+
+  it("the client passes the reason on", async () => {
+    const real = await vi.importActual<typeof import("@/lib/apiWorkspace")>("@/lib/apiWorkspace");
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ error: "host does not resolve" }, { status: 400 })));
+    expect(await real.wsApi.testWebhook("wh_1")).toEqual({ status: 0, error: "host does not resolve" });
+    vi.unstubAllGlobals();
+  });
+
+  it("a delivery without an answer is not never", async () => {
+    w.webhooks.mockResolvedValue([{ ...hook, last_at: new Date(Date.now() - 120_000).toISOString() }]);
+    wrap(<Webhooks />);
+    expect(await screen.findByText(/^no answer · /)).toBeTruthy();
+    expect(screen.queryByText("never")).toBeNull();
+  });
+});

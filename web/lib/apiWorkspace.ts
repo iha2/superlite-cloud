@@ -14,7 +14,12 @@ const enc = encodeURIComponent;
 
 export const wsApi = {
   repos: () => list<Repo>("/repos"),
-  repoBranches: (url: string) => list<RepoBranch>(`/repo-branches?url=${enc(url)}`),
+  /** Rejects when the list cannot be read, so a failure never looks like "no branches". */
+  async repoBranches(url: string): Promise<RepoBranch[]> {
+    const r = await call("GET", `/repo-branches?url=${enc(url)}`);
+    if (!r.ok || !Array.isArray(r.json)) throw new Error("could not read the pushed branches");
+    return r.json as RepoBranch[];
+  },
   async checkRepo(url: string): Promise<RepoCheck> {
     const r = await call("POST", "/repos/check", { url });
     if (r.ok) return r.json as RepoCheck;
@@ -52,9 +57,9 @@ export const wsApi = {
   async addWebhook(url: string, secret: string, events: WebhookEvent[]): Promise<Err> {
     return errOf(await call("POST", "/webhooks", { url, secret, events }));
   },
-  async testWebhook(id: string): Promise<{ status: number }> {
+  async testWebhook(id: string): Promise<{ status: number; error?: string }> {
     const r = await call("POST", `/webhooks/${enc(id)}/test`);
-    return r.ok ? (r.json as { status: number }) : { status: 0 };
+    return r.ok ? (r.json as { status: number }) : { status: 0, error: errOf(r).error ?? "request failed" };
   },
   async removeWebhook(id: string): Promise<Err> {
     return errOf(await call("DELETE", `/webhooks/${enc(id)}`));
@@ -66,8 +71,8 @@ export const wsApi = {
   async withdrawLesson(id: string): Promise<Err> {
     return errOf(await call("POST", `/lessons/${enc(id)}/withdraw`));
   },
-  async stats(range: "7d" | "30d" | "90d"): Promise<Stats> {
+  async stats(range: "7d" | "30d" | "90d"): Promise<Stats | null> {
     const r = await call("GET", `/stats?range=${range}`);
-    return r.json as Stats;
+    return r.ok ? (r.json as Stats) : null;
   },
 };

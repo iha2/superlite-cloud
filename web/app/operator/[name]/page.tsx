@@ -41,7 +41,7 @@ function Drill({ wid }: { wid: string }) {
   const [error, setError] = useState<string | null>(null);
   const [handle, setHandle] = useState("");
   const [email, setEmail] = useState("");
-  const [link, setLink] = useState<string | null>(null);
+  const [link, setLink] = useState<{ handle: string; url: string } | null>(null);
   const [removing, setRemoving] = useState<Member | null>(null);
   const [deleting, setDeleting] = useState(false);
   const load = useCallback(() => opApi.workspace(wid).then(setData), [wid]);
@@ -69,7 +69,7 @@ function Drill({ wid }: { wid: string }) {
       return;
     }
     setError(null);
-    setLink(`${window.location.origin}${r.url}`);
+    setLink({ handle: h.toLowerCase(), url: `${window.location.origin}${r.url}` });
     setHandle("");
     setEmail("");
   }
@@ -159,7 +159,7 @@ function Drill({ wid }: { wid: string }) {
           </HStack>
           {link && (
             <>
-              <CopyBlock text={link} />
+              <CopyBlock text={link.url} />
               <Text color="secondary">Valid for 7 days, works once.</Text>
             </>
           )}
@@ -193,9 +193,12 @@ function Drill({ wid }: { wid: string }) {
         member={removing}
         onClose={() => setRemoving(null)}
         onDone={async (e) => {
+          const gone = removing?.handle;
           setRemoving(null);
           setError(e ?? null);
-          if (!e) await load();
+          if (e) return;
+          setLink((l) => (l?.handle === gone ? null : l));
+          await load();
         }}
       />
       <DeleteWorkspaceDialog
